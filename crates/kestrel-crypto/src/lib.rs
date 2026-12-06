@@ -224,6 +224,7 @@ impl ReplayWindow {
 /// Established session with directional keys/salts and replay protection.
 #[derive(Debug)]
 pub struct Session {
+    master: Zeroizing<[u8; 32]>,
     tx: Cipher,
     cipher_rx: Cipher,
     salt_tx: Zeroizing<[u8; 16]>,
@@ -256,6 +257,8 @@ impl Session {
     }
 
     pub fn tx_seq(&self) -> u64 { self.tx_seq }
+    /// Session master secret: source of the v1.1 header-mask and hop keys.
+    pub fn master_secret(&self) -> &[u8; 32] { &self.master }
 }
 
 pub struct KemKeypair {
@@ -364,6 +367,7 @@ fn derive(ss_x: SharedSecret, pqss: &Zeroizing<[u8; 32]>, transcript: &[u8], ini
     salt_tx.copy_from_slice(&st[..16]);
     salt_rx.copy_from_slice(&sr[..16]);
     Ok(Session {
+        master: Zeroizing::new(*master),
         tx: Cipher::new(&tx_key)?,
         cipher_rx: Cipher::new(&rx_key)?,
         salt_tx: Zeroizing::new(salt_tx), salt_rx: Zeroizing::new(salt_rx),

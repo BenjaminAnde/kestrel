@@ -40,8 +40,9 @@ site for active probers.
    BLAKE3 tag keyed by a pre-shared `stealth_psk` (distributed in the URI), not
    by the public EK; a 16 384-entry ring cache rejects valid-but-replayed tags
    with constant-time comparison and a 90 s TTL.
-4. **Masked data plane.** The 17-byte UDP header is XOR-masked with
-   `BLAKE3(server_ek || "kestrel-hdr-mask" || ct[0..16])`, three high-entropy junk
+4. **Masked data plane.** The 17-byte UDP header is XOR-masked with a per-session
+   key derived from the master secret (`Kestrel-v1.1/hdr`), not from the public EK;
+   three high-entropy junk
    packets precede the first datagram, and BLAKE3-derived destination ports hop
    every 45 s within a configurable window (server-side nftables redirect).
 5. **Resilient transport.** XOR-FEC (8+1) reconstructs one lost packet per group

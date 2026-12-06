@@ -81,7 +81,12 @@ pub fn migrate_aad(conn_id: u64, seq: u64) -> Vec<u8> {
     out
 }
 
-fn header_mask(key: &[u8; 32], ct: &[u8]) -> [u8; HEADER_LEN] {
+/// v1.1 header-mask key: derived from the session master, never from the public EK.
+pub fn header_key(master: &[u8; 32]) -> [u8; 32] {
+    blake3::derive_key("Kestrel-v1.1/hdr", master)
+}
+
+pub fn header_mask(key: &[u8; 32], ct: &[u8]) -> [u8; HEADER_LEN] {
     let mut h = blake3::Hasher::new();
     h.update(key);
     h.update(b"kestrel-hdr-mask");
@@ -93,7 +98,7 @@ fn header_mask(key: &[u8; 32], ct: &[u8]) -> [u8; HEADER_LEN] {
     mask
 }
 
-fn apply_mask(hdr: &mut [u8], mask: &[u8; HEADER_LEN]) {
+pub fn apply_mask(hdr: &mut [u8], mask: &[u8; HEADER_LEN]) {
     for (b, m) in hdr.iter_mut().zip(mask.iter()) { *b ^= *m; }
 }
 
@@ -434,6 +439,7 @@ impl ClientTransport {
             b.resize(BUF_SIZE, 0);
             b
         }).collect();
+        let hdr_key = header_key(session.master_secret());
         Ok(Self {
             conn_id, server_udp, server_tcp, hopper,
             session: Arc::new(Mutex::new(session)),
@@ -441,7 +447,7 @@ impl ClientTransport {
             fec_enc: FecEncoder::default(), fec_dec: FecDecoder::default(),
             pacer: Pacer::new(mbps), quality: QualityMonitor::default(),
             tcp_write: None, tcp_rx: None, buffers, udp_blocked: false, udp_conn_id: conn_id,
-            hop_base: server_udp, hdr_key: [0u8; 32], junk_sent: false,
+            hop_base: server_udp, hdr_key, junk_sent: false,
         })
     }
 
@@ -760,6 +766,7 @@ fn kestrel_stealth_now() -> u64 {
 pub struct PeerState {
     pub addr: SocketAddr,
     pub session: Arc<Mutex<Session>>,
+    pub hdr_key: [u8; 32],
     pub last_seen: Instant,
 }
 
@@ -782,9 +789,23 @@ impl ServerTransport {
         Ok(Self { peers: Arc::new(RwLock::new(HashMap::new())), fec: FecDecoder::default(), socket: Arc::new(UdpSocket::from_std(std)?), hdr_key: [0u8; 32], probe_replies: Mutex::new(HashMap::new()) })
     }
     pub fn register(&self, conn_id: u64, addr: SocketAddr, session: Session) {
+        let hdr_key = header_key(session.master_secret());
         if let Ok(mut p) = self.peers.write() {
-            p.insert(conn_id, PeerState { addr, session: Arc::new(Mutex::new(session)), last_seen: Instant::now() });
+            p.insert(conn_id, PeerState { addr, session: Arc::new(Mutex::new(session)), hdr_key, last_seen: Instant::now() });
         }
+    }
+
+    /// Unmask with each peer's own session key: a single global key cannot work
+    /// once every handshake has a different master secret.
+    fn unmask_peer<'a>(&self, raw: &'a [u8]) -> Option<(u64, UdpHeader, &'a [u8], [u8; 32])> {
+        let peers = self.peers.read().ok()?;
+        for (cid, peer) in peers.iter() {
+            if let Some((h, payload)) = unmask_header(raw, &peer.hdr_key)
+                && h.conn_id == *cid {
+                return Some((*cid, h, payload, peer.hdr_key));
+            }
+        }
+        None
     }
     pub fn session(&self, conn_id: u64) -> Option<Arc<Mutex<Session>>> {
         let p = self.peers.read().ok()?;
@@ -792,7 +813,7 @@ impl ServerTransport {
     }
     /// Returns (conn_id, peer_addr, plaintext) after AEAD + roaming update.
     pub fn handle_datagram(&mut self, raw: &[u8], from: SocketAddr) -> Result<Option<(u64, SocketAddr, Vec<u8>)>, TransportError> {
-        let (hdr, payload) = match unmask_header(raw, &self.hdr_key) {
+        let (_, hdr, payload, _) = match self.unmask_peer(raw) {
             Some(v) => v,
             None => {   return Ok(None); }
         };
@@ -846,8 +867,8 @@ impl ServerTransport {
 
     /// Accept a probe only with a valid AEAD tag and at most 4 replies / 30 s / peer.
     pub fn check_probe(&self, raw: &[u8]) -> Option<UdpHeader> {
-        let hdr = ServerTransport::is_probe(raw, &self.hdr_key)?;
-        let (_, payload) = unmask_header(raw, &self.hdr_key)?;
+        let (_, _, payload, key) = self.unmask_peer(raw)?;
+        let hdr = ServerTransport::is_probe(raw, &key)?;
         let shared = self.session(hdr.conn_id)?;
         let mut buf = BytesMut::from(payload);
         let mut aad = [0u8; HEADER_LEN];
@@ -868,7 +889,8 @@ impl ServerTransport {
 
     /// Build a sealed Pong datagram without performing network I/O.
     pub fn build_probe_reply(&self, hdr: UdpHeader) -> Option<Vec<u8>> {
-        let shared = self.peers.read().ok().and_then(|p| p.get(&hdr.conn_id).map(|v| v.session.clone()))?;
+        let (shared, hdr_key) = self.peers.read().ok()
+            .and_then(|p| p.get(&hdr.conn_id).map(|v| (v.session.clone(), v.hdr_key)))?;
         let mut b = alloc(0);
         let pong_seq = {
             let mut s = shared.lock().ok()?;
@@ -883,7 +905,7 @@ impl ServerTransport {
             write_header(h, UdpHeader { flags: FLAG_PROBE | PROBE_REPLY, conn_id: hdr.conn_id, seq: pong_seq }).ok()?;
         }
         b.advance(off);
-        let hmask = header_mask(&self.hdr_key, b.get(HEADER_LEN..).unwrap_or_default());
+        let hmask = header_mask(&hdr_key, b.get(HEADER_LEN..).unwrap_or_default());
         if let Some(h) = b.get_mut(..HEADER_LEN) { apply_mask(h, &hmask); }
         Some(b.to_vec())
     }
@@ -913,6 +935,7 @@ impl ServerTransport {
     }
     pub fn socket(&self) -> Arc<UdpSocket> { self.socket.clone() }
     pub fn set_header_key(&mut self, key: [u8; 32]) { self.hdr_key = key; }
+    pub fn header_key(&self) -> [u8; 32] { self.hdr_key }
     pub fn contains(&self, conn_id: u64) -> bool {
         self.peers.read().map(|p| p.contains_key(&conn_id)).unwrap_or(false)
     }
@@ -925,10 +948,10 @@ impl ServerTransport {
 
     /// Seal one plaintext and send it to the peer's active UDP address.
     pub async fn send(&self, conn_id: u64, plain: &[u8]) -> Result<(), TransportError> {
-        let (addr, shared) = {
+        let (addr, shared, hdr_key) = {
             let peers = match self.peers.read() { Ok(v) => v, Err(_) => return Err(TransportError::Lock) };
             let peer = peers.get(&conn_id).ok_or(TransportError::Length)?;
-            (peer.addr, peer.session.clone())
+            (peer.addr, peer.session.clone(), peer.hdr_key)
         };
         let mut b = alloc(plain.len());
         if let Some(dst) = b.get_mut(HEADROOM..) { dst.copy_from_slice(plain); }
@@ -941,7 +964,7 @@ impl ServerTransport {
             if let Some(h) = b.get_mut(off..off + HEADER_LEN) { write_header(h, UdpHeader { flags: 0, conn_id, seq })?; }
             b.advance(off);
         }
-        let hmask = header_mask(&self.hdr_key, b.get(HEADER_LEN..).unwrap_or_default());
+        let hmask = header_mask(&hdr_key, b.get(HEADER_LEN..).unwrap_or_default());
         if let Some(h) = b.get_mut(..HEADER_LEN) { apply_mask(h, &hmask); }
         let datagram = b.to_vec();
         
@@ -1153,6 +1176,7 @@ mod tests {
         let srv_addr = match srv.socket().local_addr() { Ok(v) => v, Err(e) => panic!("{e:?}") };
         let cid = 0xC1C2C3C4C5C6C7C8u64;
         srv.register(cid, srv_addr, server_s);
+        let hkey = header_key(client_s.master_secret());
         let mut c = match ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), srv_addr, srv_addr, cid, client_s, None) { Ok(v) => v, Err(e) => panic!("{e:?}") };
         ok(c.send(b"legit").await);
         let mut buf = BytesMut::with_capacity(2048);
@@ -1161,7 +1185,7 @@ mod tests {
         assert!(ok(srv.handle_datagram(&raw, from)).is_some());
         let fake: SocketAddr = "127.0.0.1:54321".parse().unwrap_or_else(|_| unreachable!());
         let before = srv.addr_of(cid);
-        let (h, _) = match unmask_header(&raw, &[0u8; 32]) { Some(v) => v, None => panic!("header") };
+        let (h, _) = match unmask_header(&raw, &hkey) { Some(v) => v, None => panic!("header") };
         assert_eq!(data_aad(h), data_aad(h)); // AAD is address-independent (NAT-safe)
         assert!(matches!(srv.handle_datagram(&raw, fake),
             Err(TransportError::Crypto(kestrel_crypto::CryptoError::Replay))));
@@ -1174,11 +1198,12 @@ mod tests {
         let srv = match ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())) { Ok(v) => v, Err(e) => panic!("{e:?}") };
         let addr = match srv.socket.local_addr() { Ok(v) => v, Err(e) => panic!("{e:?}") };
         let cid = 0x5151u64;
+        let hkey = header_key(server_s.master_secret());
         srv.register(cid, addr, server_s);
         let mut raw = vec![0u8; HEADER_LEN + 16];
         ok(write_header(&mut raw, UdpHeader { flags: FLAG_PROBE, conn_id: cid, seq: u64::MAX }));
-        mask_raw(&mut raw, &[0u8; 32]);
-        assert!(ServerTransport::is_probe(&raw, &[0u8; 32]).is_some());
+        mask_raw(&mut raw, &hkey);
+        assert!(ServerTransport::is_probe(&raw, &hkey).is_some());
         assert!(srv.check_probe(&raw).is_none());
     }
 
@@ -1190,6 +1215,7 @@ mod tests {
         let cid = 0x1234567887654321u64;
         let stale: SocketAddr = "127.0.0.1:40000".parse().unwrap_or_else(|_| unreachable!());
         srv.register(cid, stale, server_s);
+        let hkey = header_key(client_s.master_secret());
         let c = match ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), srv_addr, srv_addr, cid, client_s, None) { Ok(v) => v, Err(e) => panic!("{e:?}") };
 
         let mut b = alloc(4);
@@ -1209,7 +1235,7 @@ mod tests {
 
         // Send through a different socket than the ClientTransport's local one:
         // this is what a NAT gateway does to the source address.
-        mask_raw(b.as_mut(), &[0u8; 32]);
+        mask_raw(b.as_mut(), &hkey);
         let nat_sock = match UdpSocket::bind("127.0.0.1:0").await { Ok(v) => v, Err(e) => panic!("{e:?}") };
         ok(nat_sock.send_to(b.as_ref(), srv_addr).await);
         let mut buf = BytesMut::with_capacity(2048);
@@ -1356,12 +1382,13 @@ mod tests {
         let sink_addr = match sink.local_addr() { Ok(v) => v, Err(e) => panic!("{e:?}") };
         let _ = sink.set_nonblocking(true);
         srv.register(cid, sink_addr, server_s);
+        let hkey = header_key(client_s.master_secret());
         let mut c = match ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), sink_addr, sink_addr, cid, client_s, None) { Ok(v) => v, Err(e) => panic!("{e:?}") };
         let payload = [0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 1, 10, 0, 0, 2, 10, 0, 0, 1, 0, 0];
         ok(srv.send(cid, &payload).await);
         let mut raw = [0u8; 2048];
         let n = match sink.recv_from(&mut raw) { Ok((n, _)) => n, Err(e) => panic!("{e:?}") };
-        let (hdr, p) = match unmask_header(&raw[..n], &[0u8; 32]) { Some(v) => v, None => panic!("bad header") };
+        let (hdr, p) = match unmask_header(&raw[..n], &hkey) { Some(v) => v, None => panic!("bad header") };
         let out = ok(c.process_payload(hdr, p).await);
         let out = match out { Some(v) => v, None => panic!("no plaintext") };
         assert_eq!(out.get(..2), Some(&[0x45, 0x00][..]));

@@ -90,12 +90,10 @@ async fn main() {
     let kp = match KemKeypair::from_seed(seed) { Ok(v) => v, Err(e) => die(e) };
     let base_ip = match cfg.tun_ip.parse::<Ipv4Addr>() { Ok(v) => v, Err(e) => die(e) };
     let base_ip6 = match cfg.tun_ip6.parse::<Ipv6Addr>() { Ok(v) => v, Err(e) => die(e) };
-    let ek = kp.ek.clone();
     let mut stealth_cfg = stealth_config(&cfg.sni, &cfg.fallback_addr);
     stealth_cfg.stealth_psk = match decode_psk(&cfg.stealth_psk) { Some(v) => v, None => die("bad stealth_psk") };
     let stealth = Arc::new(kestrel_stealth::StealthServer::new(kp, stealth_cfg));
-    let mut server_transport = match ServerTransport::new(bind) { Ok(v) => v, Err(e) => die(e) };
-    server_transport.set_header_key(blake3::derive_key("kestrel-hdr", &ek));
+    let server_transport = match ServerTransport::new(bind) { Ok(v) => v, Err(e) => die(e) };
     let transport = Arc::new(tokio::sync::Mutex::new(server_transport));
     let _hop_nft = match cfg.udp_port_range {
         Some(r) => match NftGuard::hop(bind.port(), r) { Ok(g) => Some(g), Err(e) => { eprintln!("nft port hop: {e}"); None } },

@@ -91,7 +91,6 @@ async fn main() {
         "0.0.0.0:0".parse().unwrap_or_else(|_| unreachable!()),
         server, server, cid, session, cfg.brutal_mbps,
     ) { Ok(v) => v, Err(e) => die(e) };
-    transport.set_header_key(blake3::derive_key("kestrel-hdr", &ek));
     if let Some(range) = cfg.udp_port_range {
         transport.set_hop_schedule(range, blake3::derive_key("kestrel-hop-secret", &ek));
     }

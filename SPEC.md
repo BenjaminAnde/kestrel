@@ -149,8 +149,9 @@ uint64 seq;
 uint8  ciphertext[...];   // includes the 16-byte AEAD tag
 ```
 
-Headers are **not sent in cleartext**. Let `K = BLAKE3(server_ek || "kestrel-hdr")`.
-For each datagram the sender computes
+Headers are **not sent in cleartext**. Let
+`K = BLAKE3-derive_key("Kestrel-v1.1/hdr", master_secret)`; `K` is per-session and
+never derivable from the public EK. For each datagram the sender computes
 
 ```
 mask = BLAKE3(K || "kestrel-hdr-mask" || ciphertext[0..16])[0..17]
