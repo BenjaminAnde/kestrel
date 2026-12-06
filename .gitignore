@@ -1,16 +1,37 @@
+# Rust build
 /target/
 **/target/
-.combat/
-diagnostics/
-*.log
+**/*.rs.bk
 
-# Never commit generated keys or real configs (examples are tracked explicitly)
-/server.toml
-/client.toml
+# Combat test artifacts
+/.combat/
+/diagnostics/
+*.pcap
+cli.log
+srv.log
+cli_nft.txt
+srv_nft.txt
+cli_route.txt
+
+# Secrets
+server.toml
+client.toml
+!*.toml.example
 *.pem
 *.key
 *.p12
 *.pfx
 seal.key
 
+# Editor / OS
 .DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# Local env
+.env
+.env.local

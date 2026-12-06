@@ -26,7 +26,7 @@ site for active probers.
 | Port hopping | **BLAKE3, 45 s slots** | — | — | — |
 | Loss recovery | **XOR-FEC (8+1) + TCP failover** | retransmission | retransmission | retransmission |
 | Dual stack | IPv4 + IPv6 assign frame | IPv6 supported | IPv6 supported | IPv6 supported |
-| Rust code size | **4 725 LoC** | ~4 000 (C) | fork of WG | large (Go) |
+| Rust code size | **4 971 LoC** | ~4 000 (C) | fork of WG | large (Go) |
 | Memory safety | **`#![forbid(unsafe_code)]`** | C | C | Go GC |
 
 ## 5 layers of DPI defense
@@ -99,8 +99,13 @@ on exit — including SIGINT and SIGTERM. See `server.toml.example` and `client.
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release
-sudo bash scripts/combat_test.sh     # 7 end-to-end checks, FAIL_COUNT -> exit 1
+sudo bash scripts/combat_test.sh     # end-to-end netns checks, FAIL_COUNT -> exit 1
 ```
+
+`combat_test.sh` runs on real netns/veth pairs with `tc netem` (15% loss,
+10% reorder), a UDP blockade with TCP failover/failback, SIGTERM route/nft
+rollback, and active probing with decoy fallback. It must finish with
+`FAIL_COUNT=0`.
 
 Pre-built binaries for both architectures are attached to every `v*` GitHub
 release, together with `.sha256` checksums. CI runs tests and clippy on every
@@ -110,8 +115,8 @@ push/PR and builds the release artifacts from the tag.
 
 * Every crate begins with **`#![forbid(unsafe_code)]`**.
 * No `.unwrap()`, `.expect()`, `todo!()` or `unimplemented!()` in the codebase.
-* **4 725 Rust LoC total** (3 456 production + 1 214 tests + 55 fuzz) — under
-  the **5 000 LoC** budget. Code size is strictly checked with `tokei` in CI.
+* **4 971 Rust LoC total** (4 374 lines of code only) — under the **5 000 LoC**
+  budget, 29 lines of headroom. Code size is strictly checked with `tokei` in CI.
 
 Fuzz targets live in the excluded `fuzz/` workspace (`fuzz_client_hello`,
 `fuzz_data_frame`, `fuzz_udp_packet`).
