@@ -288,6 +288,10 @@ impl QualityMonitor {
         self.sent = self.sent.saturating_add(1);
     }
     pub fn on_recv(&mut self) { self.recv = self.recv.saturating_add(1); self.last_rx = Instant::now(); }
+    pub fn reset(&mut self) {
+        let now = Instant::now();
+        self.sent = 0; self.recv = 0; self.window = now; self.last_rx = now;
+    }
     /// EPERM from send_to means the datagram was dropped by the local firewall:
     /// degrade immediately instead of waiting for the 2 s loss window.
     pub fn note_blocked(&mut self) {
@@ -537,7 +541,7 @@ impl ClientTransport {
         self.tcp_since = None;
         self.udp_blocked = false;
         self.last_data_sent = Instant::now();
-        self.quality = QualityMonitor::default();
+        self.quality.reset();
     }
     /// Recompute the current hop slot; required after a long TCP fallback where
     /// the cached destination port may belong to an expired 45 s slot.
@@ -664,6 +668,7 @@ impl ClientTransport {
                     self.tcp_rx = None;
                     self.tcp_since = None;
                     self.udp_blocked = false;
+                    self.quality.reset();
                 }
             }
             return Ok(None);
@@ -825,6 +830,7 @@ impl ClientTransport {
         self.udp_session = Some(self.session.clone());
         self.conn_id = new_cid;
         self.session = Arc::new(Mutex::new(sess));
+        self.quality.reset();
         if self.verbose { eprintln!("[CLI] switching state: UDP_ACTIVE -> TCP_FALLBACK"); }
         Ok(true)
     }
@@ -1248,6 +1254,15 @@ mod tests {
         ok(srv.send(cid, b"once!").await);
         let got = match c.recv_once().await { Some(v) => ok(v), None => panic!("no datagram") };
         assert_eq!(got, RecvEvent::Data(b"once!".to_vec()));
+    }
+
+    #[test]
+    fn quality_monitor_reset_clears_window() {
+        let mut q = QualityMonitor::default();
+        for _ in 0..10 { q.on_sent(); }
+        assert!(q.degraded());
+        q.reset();
+        assert!(!q.degraded());
     }
 
     #[tokio::test]
