@@ -388,6 +388,11 @@ impl PortHopper {
 pub struct TcpFrame { pub conn_id: u64, pub seq: u64, pub ciphertext: Vec<u8> }
 pub enum TcpMsg { Frame(TcpFrame), Migration(u64, u64, Vec<u8>) }
 
+/// Result of one bounded receive poll. `TcpDisconnected` is the explicit exit
+/// from TCP_FALLBACK when the stream ends or the fallback deadline expires.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RecvEvent { Data(Vec<u8>), Pong, TcpDisconnected }
+
 async fn read_exact_checked<R: AsyncReadExt + Unpin>(r: &mut R, n: usize) -> Result<Vec<u8>, TransportError> {
     let mut b = vec![0u8; n];
     let mut off = 0usize;
@@ -461,6 +466,7 @@ pub struct ClientTransport {
     quality: QualityMonitor,
     tcp_write: Option<tokio::net::tcp::OwnedWriteHalf>,
     tcp_rx: Option<mpsc::Receiver<TcpMsg>>,
+    tcp_since: Option<Instant>,
     buffers: Vec<BytesMut>,
     udp_blocked: bool,
     udp_conn_id: u64,
@@ -485,7 +491,7 @@ impl ClientTransport {
             udp_session: None,
             fec_enc: FecEncoder::default(), fec_dec: FecDecoder::default(),
             pacer: Pacer::new(mbps), quality: QualityMonitor::default(),
-            tcp_write: None, tcp_rx: None, buffers, udp_blocked: false, udp_conn_id: conn_id,
+            tcp_write: None, tcp_rx: None, tcp_since: None, buffers, udp_blocked: false, udp_conn_id: conn_id,
             hop_base: server_udp, hdr_key, junk_sent: false, verbose: false,
         })
     }
@@ -517,7 +523,20 @@ impl ClientTransport {
     pub fn install_tcp_fallback(&mut self, r: tokio::net::tcp::OwnedReadHalf, w: tokio::net::tcp::OwnedWriteHalf) {
         self.tcp_rx = Some(spawn_tcp_reader(r));
         self.tcp_write = Some(w);
+        self.tcp_since = Some(Instant::now());
         self.udp_session = Some(self.session.clone());
+    }
+    /// Abandon a dead fallback stream and restore the retained UDP session.
+    fn leave_tcp_fallback(&mut self) {
+        if let Some(udps) = self.udp_session.take() {
+            self.session = udps;
+            self.conn_id = self.udp_conn_id;
+        }
+        self.tcp_write = None;
+        self.tcp_rx = None;
+        self.tcp_since = None;
+        self.udp_blocked = false;
+        self.quality = QualityMonitor::default();
     }
     /// Recompute the current hop slot; required after a long TCP fallback where
     /// the cached destination port may belong to an expired 45 s slot.
@@ -635,6 +654,7 @@ impl ClientTransport {
                     if let Some(w) = self.tcp_write.as_mut() { let _ = w.shutdown().await; }
                     self.tcp_write = None;
                     self.tcp_rx = None;
+                    self.tcp_since = None;
                     self.udp_blocked = false;
                 }
             }
@@ -669,18 +689,32 @@ impl ClientTransport {
 }
 
     /// One bounded poll: releases the transport lock between idle cycles.
-    pub async fn recv_once(&mut self) -> Option<Result<Vec<u8>, TransportError>> {
-        if let Some(rx) = self.tcp_rx.as_mut()
-            && let Ok(TcpMsg::Frame(fr)) = rx.try_recv() {
-            let mut buf = BytesMut::from(fr.ciphertext.as_slice());
-            let aad = fr.seq.to_be_bytes();
-            let res = match self.session.lock() {
-                Ok(mut s) => s.open_raw(fr.seq, &aad, &mut buf).map_err(TransportError::from),
-                Err(_) => Err(TransportError::Lock),
-            };
-            if let Err(e) = res { return Some(Err(e)); }
-            self.quality.on_recv();
-            return Some(Ok(buf.to_vec()));
+    pub async fn recv_once(&mut self) -> Option<Result<RecvEvent, TransportError>> {
+        if self.tcp_write.is_some()
+            && self.tcp_since.is_some_and(|t| t.elapsed() > Duration::from_secs(30)) {
+            self.leave_tcp_fallback();
+            return Some(Ok(RecvEvent::TcpDisconnected));
+        }
+        if let Some(rx) = self.tcp_rx.as_mut() {
+            match rx.try_recv() {
+                Ok(TcpMsg::Frame(fr)) => {
+                    let mut buf = BytesMut::from(fr.ciphertext.as_slice());
+                    let aad = fr.seq.to_be_bytes();
+                    let res = match self.session.lock() {
+                        Ok(mut s) => s.open_raw(fr.seq, &aad, &mut buf).map_err(TransportError::from),
+                        Err(_) => Err(TransportError::Lock),
+                    };
+                    if let Err(e) = res { return Some(Err(e)); }
+                    self.quality.on_recv();
+                    return Some(Ok(RecvEvent::Data(buf.to_vec())));
+                }
+                Ok(TcpMsg::Migration(_, _, _)) => {}
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.leave_tcp_fallback();
+                    return Some(Ok(RecvEvent::TcpDisconnected));
+                }
+                Err(mpsc::error::TryRecvError::Empty) => {}
+            }
         }
         // Reload the socket each iteration; Notify breaks a pending recv on rebind.
         loop {
@@ -702,10 +736,10 @@ impl ClientTransport {
                 }
                 let was_tcp = self.tcp_write.is_some();
                 match self.process_payload(hdr, p).await {
-                    Ok(Some(out)) => return Some(Ok(out)),
+                    Ok(Some(out)) => return Some(Ok(RecvEvent::Data(out))),
                     Ok(None) if was_tcp && self.tcp_write.is_none() => {
                         if self.verbose { eprintln!("[CLI] Pong received, switching to UDP_ACTIVE"); }
-                        return Some(Ok(Vec::new()));
+                        return Some(Ok(RecvEvent::Pong));
                     }
                     Ok(None) => {}
                     Err(e) => return Some(Err(e)),
@@ -716,7 +750,12 @@ impl ClientTransport {
 
     pub async fn recv(&mut self) -> Result<Vec<u8>, TransportError> {
         loop {
-            if let Some(r) = self.recv_once().await { return r; }
+            if let Some(r) = self.recv_once().await {
+                return match r? {
+                    RecvEvent::Data(v) => Ok(v),
+                    RecvEvent::Pong | RecvEvent::TcpDisconnected => Ok(Vec::new()),
+                };
+            }
         }
     }
 
@@ -774,6 +813,7 @@ impl ClientTransport {
 
         self.tcp_rx = Some(spawn_tcp_reader(r));
         self.tcp_write = Some(w);
+        self.tcp_since = Some(Instant::now());
         self.udp_session = Some(self.session.clone());
         self.conn_id = new_cid;
         self.session = Arc::new(Mutex::new(sess));
@@ -1204,7 +1244,24 @@ mod tests {
         assert!(c.recv_once().await.is_none());
         ok(srv.send(cid, b"once!").await);
         let got = match c.recv_once().await { Some(v) => ok(v), None => panic!("no datagram") };
-        assert_eq!(got, b"once!");
+        assert_eq!(got, RecvEvent::Data(b"once!".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn tcp_eof_leaves_fallback() {
+        let (client_s, _, _) = pair();
+        let listener = ok(tokio::net::TcpListener::bind("127.0.0.1:0").await);
+        let addr = ok(listener.local_addr());
+        let peer = ok(tokio::net::TcpStream::connect(addr).await);
+        let (srv, _) = ok(listener.accept().await);
+        let mut c = ok(ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), addr, addr, 0x99, client_s, None));
+        let (r, w) = srv.into_split();
+        c.install_tcp_fallback(r, w);
+        assert!(c.on_tcp());
+        drop(peer);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(matches!(c.recv_once().await, Some(Ok(RecvEvent::TcpDisconnected))));
+        assert!(!c.on_tcp());
     }
 
     #[test]

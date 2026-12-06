@@ -8,8 +8,8 @@ use std::time::Duration;
 use bytes::BytesMut;
 use kestrel_crypto::{client_finish, client_offer, server_accept, KemKeypair, Session};
 use kestrel_transport::{
-    apply_mask, header_key, header_mask, write_header, ClientTransport, ServerTransport, UdpHeader,
-    FLAG_PROBE, HEADER_LEN,
+    apply_mask, header_key, header_mask, write_header, ClientTransport, RecvEvent, ServerTransport,
+    UdpHeader, FLAG_PROBE, HEADER_LEN,
 };
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
@@ -98,10 +98,7 @@ async fn pong_in_tcp_fallback_restores_udp_without_blocking() {
 
     let mut sentinel = false;
     for _ in 0..8 {
-        match c.recv_once().await {
-            Some(Ok(v)) if v.is_empty() => { sentinel = true; break; }
-            _ => {}
-        }
+        if let Some(Ok(RecvEvent::Pong)) = c.recv_once().await { sentinel = true; break; }
         if c.failback_done() { break; }
     }
     assert!(sentinel, "main loop never saw the Pong");

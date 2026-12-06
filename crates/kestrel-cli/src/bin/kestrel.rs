@@ -13,7 +13,7 @@ use kestrel_cli::{
 use kestrel_crypto::client_finish;
 use kestrel_stealth::{build_client_hello, parse_server_hello};
 use kestrel_tun::OsTun;
-use kestrel_transport::ClientTransport;
+use kestrel_transport::{ClientTransport, RecvEvent};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::signal::unix::{signal, SignalKind};
@@ -205,11 +205,14 @@ async fn main() {
             }
             Some(out) = net_rx.recv() => {
                 match out {
-                    Ok(p) if p.is_empty() => {
+                    Ok(RecvEvent::Pong) => {
                         let t = transport.lock().await;
                         if verbose { eprintln!("[CLI] main loop: Pong applied, failback_done={}", t.failback_done()); }
                     }
-                    Ok(p) => { if let Err(e) = tun.send_packet(&p).await { eprintln!("tun write: {e:?}"); } }
+                    Ok(RecvEvent::TcpDisconnected) => {
+                        eprintln!("kestrel: TCP_FALLBACK ended (EOF/deadline), back to UDP_ACTIVE");
+                    }
+                    Ok(RecvEvent::Data(p)) => { if let Err(e) = tun.send_packet(&p).await { eprintln!("tun write: {e:?}"); } }
                     Err(e) => eprintln!("recv: {e:?}"),
                 }
             }
