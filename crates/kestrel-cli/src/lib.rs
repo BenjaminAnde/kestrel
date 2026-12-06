@@ -179,7 +179,7 @@ impl ConnectionUri {
             brutal_mbps: self.mbps,
             fallback_addr: listen.to_string(),
             assign_ip_from_server: true,
-            udp_port_range: None,
+            udp_port_range: Some([58300, 58399]),
             auto_route: false,
         }
     }

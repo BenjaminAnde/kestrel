@@ -179,7 +179,9 @@ H    = BLAKE3(hop_secret || "kestrel-hop-v1" || uint64_be(S))
 port = lo + (u32_be(H[0..4]) mod (hi - lo + 1))
 ```
 
-`hop_secret = BLAKE3(server_ek || "kestrel-hop-v1")`. Both peers derive the same
+`hop_secret = BLAKE3-derive_key("Kestrel-v1.1/hop", master_secret)` — per-session
+and secret. Clients connecting by `kestrel://` URI enable hopping by default with
+the range `[58300, 58399]`. Both peers derive the same
 schedule without extra signaling; the client rotates its active destination
 every slot or when RTT exceeds twice the baseline. The server installs an
 `nftables` redirect for the whole range to its listening port and removes it on

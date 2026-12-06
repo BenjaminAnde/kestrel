@@ -76,6 +76,7 @@ sudo kestreld --config server.toml                # or deploy/kestreld.service
 
 ```bash
 sudo kestrel --uri 'kestrel://<ek>:<psk>@<vps-ip>:58321?sni=cloudflare.com#kestrel' --auto-route
+# URI clients hop by default over ports 58300-58399 (server must redirect that range)
 # or: sudo kestrel --config client.toml --auto-route
 ```
 

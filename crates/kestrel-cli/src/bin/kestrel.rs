@@ -87,12 +87,13 @@ async fn main() {
     };
     drop(stream);
 
+    let hop_secret = blake3::derive_key("Kestrel-v1.1/hop", session.master_secret());
     let mut transport = match ClientTransport::new(
         "0.0.0.0:0".parse().unwrap_or_else(|_| unreachable!()),
         server, server, cid, session, cfg.brutal_mbps,
     ) { Ok(v) => v, Err(e) => die(e) };
     if let Some(range) = cfg.udp_port_range {
-        transport.set_hop_schedule(range, blake3::derive_key("kestrel-hop-secret", &ek));
+        transport.set_hop_schedule(range, hop_secret);
     }
     let transport = Arc::new(tokio::sync::Mutex::new(transport));
     let device = match OsTun::create_with_addr(&cfg.tun_name, &tunnel_ip.to_string()) { Ok(v) => v, Err(e) => die(e) };
