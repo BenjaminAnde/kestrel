@@ -278,17 +278,6 @@ impl KemKeypair {
         let ek = dk.encapsulation_key().to_bytes().as_slice().to_vec();
         Ok(Self { dk, ek })
     }
-
-    pub fn seed(&self) -> Result<[u8; 64], CryptoError> {
-        match self.dk.to_seed() {
-            Some(s) => {
-                let mut out = [0u8; 64];
-                out.copy_from_slice(s.as_slice());
-                Ok(out)
-            }
-            None => Err(CryptoError::Kem),
-        }
-    }
 }
 
 pub struct Offer {
