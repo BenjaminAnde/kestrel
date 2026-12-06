@@ -136,7 +136,10 @@ async fn main() {
                     let flags = raw.first().copied().unwrap_or(0);
                     eprintln!("[SRV] raw packet from {from}, flags={flags:#x}, len={}", raw.len());
                 }
-                if let Some(h) = t_udp.lock().await.check_probe(&raw) {
+                // The MutexGuard temporary in an `if let` scrutinee lives until
+                // the end of the whole block: re-locking t_udp inside would deadlock.
+                let probe = { t_udp.lock().await.check_probe(&raw) };
+                if let Some(h) = probe {
                     if probe_verbose { eprintln!("[SRV] received UDP probe from {from}, sending reply"); }
                     let adopted = match assigned_udp.lock() {
                         Ok(m) => m.iter().find(|(_, v)| **v == h.conn_id).map(|(k, _)| *k),
