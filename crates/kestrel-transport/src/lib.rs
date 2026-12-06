@@ -10,7 +10,7 @@ use kestrel_crypto::{alloc, HEADROOM, Session};
 use kestrel_stealth::{build_client_hello, parse_server_hello, StealthConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 pub const HEADER_LEN: usize = 17;
 pub const FEC_GROUP: usize = 8;
@@ -330,6 +330,7 @@ pub struct PortHopper {
     baseline: Duration,
     schedule: Option<([u16; 2], [u8; 32])>,
     slot: u64,
+    pub socket_changed: Notify,
 }
 impl PortHopper {
     pub fn new(bind: SocketAddr, count: usize) -> Result<Self, TransportError> {
@@ -344,7 +345,7 @@ impl PortHopper {
             let std: std::net::UdpSocket = s.into();
             socks.push(Arc::new(RwLock::new(Arc::new(UdpSocket::from_std(std)?))));
         }
-        Ok(Self { socks, active: 0, last_hop: Instant::now(), baseline: Duration::from_millis(50), schedule: None, slot: 0 })
+        Ok(Self { socks, active: 0, last_hop: Instant::now(), baseline: Duration::from_millis(50), schedule: None, slot: 0, socket_changed: Notify::new() })
     }
     /// Load the current socket; every send/receive path calls this so a rebind
     /// is visible immediately, without a stale Arc clone.
@@ -516,7 +517,10 @@ impl ClientTransport {
         };
         if raw.bind(&socket2::SockAddr::from(addr)).is_err() || raw.set_nonblocking(true).is_err() { return; }
         let std_sock: std::net::UdpSocket = raw.into();
-        if let Ok(new) = UdpSocket::from_std(std_sock) { self.hopper.store(0, new); }
+        if let Ok(new) = UdpSocket::from_std(std_sock) {
+            self.hopper.store(0, new);
+            self.hopper.socket_changed.notify_waiters();
+        }
     }
     /// Install a TCP fallback manually (used by the state-machine integration test).
     pub fn install_tcp_fallback(&mut self, r: tokio::net::tcp::OwnedReadHalf, w: tokio::net::tcp::OwnedWriteHalf) {
@@ -628,10 +632,7 @@ impl ClientTransport {
         let res = sock.send_to(buf.as_ref(), self.server_udp).await;
         if let Err(e) = res {
             Self::note_udp_error(&e, &mut self.udp_blocked);
-            if e.kind() == std::io::ErrorKind::PermissionDenied {
-                self.quality.note_blocked();
-                self.rebind_primary_socket();
-            }
+            if e.kind() == std::io::ErrorKind::PermissionDenied { self.quality.note_blocked(); }
             return Err(TransportError::Io(e));
         }
         self.udp_blocked = false;
@@ -712,33 +713,33 @@ impl ClientTransport {
             self.quality.on_recv();
             return Some(Ok(buf.to_vec()));
         }
-        // One socket for the whole session: data, probes and Pong reception
-        // must share the same source port.
-        let raw = {
-            let b = match self.buffers.first_mut() { Some(v) => v, None => return Some(Err(TransportError::Length)) };
+        // Reload the socket each iteration; Notify breaks a pending recv on rebind.
+        loop {
             let sock = match self.hopper.load(0) { Some(v) => v, None => return Some(Err(TransportError::Length)) };
-            match tokio::time::timeout(Duration::from_millis(50), sock.recv_from(b)).await {
-                Ok(Ok((n, from))) => match b.get(..n).map(|v| v.to_vec()) {
-                    Some(v) => (v, from),
-                    None => return None,
-                },
-                _ => return None,
-            }
-        };
-        let (raw, from) = raw;
-        if let Some((hdr, p)) = unmask_header(&raw, &self.hdr_key) {
-            if self.verbose && hdr.flags != 0 {
-                eprintln!("[CLI] received packet from {from}, flags={:#x}, len={}", hdr.flags, raw.len());
-            }
-            let was_tcp = self.tcp_write.is_some();
-            match self.process_payload(hdr, p).await {
-                Ok(Some(out)) => return Some(Ok(out)),
-                Ok(None) if was_tcp && self.tcp_write.is_none() => return Some(Ok(Vec::new())),
-                Ok(None) => {}
-                Err(e) => return Some(Err(e)),
+            let got = {
+                let b = match self.buffers.first_mut() { Some(v) => v, None => return Some(Err(TransportError::Length)) };
+                tokio::select! {
+                    r = tokio::time::timeout(Duration::from_millis(50), sock.recv_from(b)) => match r {
+                        Ok(Ok((n, from))) => b.get(..n).map(|v| (v.to_vec(), from)),
+                        _ => None,
+                    },
+                    _ = self.hopper.socket_changed.notified() => continue,
+                }
+            };
+            let (raw, from) = match got { Some(v) => v, None => return None };
+            if let Some((hdr, p)) = unmask_header(&raw, &self.hdr_key) {
+                if self.verbose && hdr.flags != 0 {
+                    eprintln!("[CLI] received packet from {from}, flags={:#x}, len={}", hdr.flags, raw.len());
+                }
+                let was_tcp = self.tcp_write.is_some();
+                match self.process_payload(hdr, p).await {
+                    Ok(Some(out)) => return Some(Ok(out)),
+                    Ok(None) if was_tcp && self.tcp_write.is_none() => return Some(Ok(Vec::new())),
+                    Ok(None) => {}
+                    Err(e) => return Some(Err(e)),
+                }
             }
         }
-        None
     }
 
     pub async fn recv(&mut self) -> Result<Vec<u8>, TransportError> {
