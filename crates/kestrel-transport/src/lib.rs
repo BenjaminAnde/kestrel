@@ -620,10 +620,7 @@ impl ClientTransport {
             let res = sock.send_to(&fec, self.server_udp).await;
             if let Err(e) = res {
                 Self::note_udp_error(&e, &mut self.udp_blocked);
-                if e.kind() == std::io::ErrorKind::PermissionDenied {
-                    self.quality.note_blocked();
-                    self.rebind_primary_socket();
-                }
+                if e.kind() == std::io::ErrorKind::PermissionDenied { self.quality.note_blocked(); }
             }
         }
         self.pacer.wait(buf.len()).await;
@@ -861,9 +858,10 @@ impl ClientTransport {
             match sock.send_to(&b, self.server_udp).await {
                 Ok(_) => self.udp_blocked = false,
                 Err(e) => {
-                    // The kernel caches EPERM per socket: replace it so the next
-                    // probe leaves from a fresh source port.
-                    if e.kind() == std::io::ErrorKind::PermissionDenied { self.rebind_primary_socket(); }
+                    if e.kind() == std::io::ErrorKind::PermissionDenied {
+                        self.udp_blocked = true;
+                        self.quality.note_blocked();
+                    }
                     return Err(TransportError::Io(e));
                 }
             }

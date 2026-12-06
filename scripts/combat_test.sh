@@ -225,12 +225,12 @@ log "kestrel client PID in $CNS: $(ip netns pids "$CNS" 2>/dev/null | tr '\n' ' 
 ping_check "netem_loss15_reorder10"
 
 log "block UDP for 60s -> expect TCP failover"
-# DROP (not REJECT) makes send_to return EPERM -> immediate failover.
+# REJECT makes send_to fail immediately -> blocked=true -> immediate failover.
 # Only this client-side table is deleted on unblock; the server-side
 # kestrel_hop redirect for port hopping lives in $SNS and stays intact.
 ip netns exec "$CNS" nft add table inet kestrel_block
 ip netns exec "$CNS" nft add chain inet kestrel_block output '{ type filter hook output priority 0 ; policy accept ; }'
-ip netns exec "$CNS" nft add rule inet kestrel_block output ip protocol udp drop
+ip netns exec "$CNS" nft add rule inet kestrel_block output ip protocol udp reject with icmp type port-unreachable
 sleep 60
 ping_check "udp_blocked_tcp_failover"
 
