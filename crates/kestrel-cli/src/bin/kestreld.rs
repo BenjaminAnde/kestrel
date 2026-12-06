@@ -257,11 +257,12 @@ async fn main() {
             let hs = match hs { Some(v) => v, None => return };
             let cid = match random_conn_id() { Ok(v) if !t.lock().await.contains(v) => v, _ => return };
             let ip = {
-                let used = match assigned_c.lock() { Ok(v) => v, Err(_) => return };
-                match alloc_ip(base_ip, &used) { Some(v) => v, None => return }
+                let mut used = match assigned_c.lock() { Ok(v) => v, Err(_) => return };
+                match alloc_ip(base_ip, &used) {
+                    Some(v) => { used.insert(v, cid); v }
+                    None => return,
+                }
             };
-            if let Err(e) = assigned_c.lock() { let _ = e; return; }
-            if let Ok(mut used) = assigned_c.lock() { used.insert(ip, cid); }
             a.add_host(IpAddr::V4(ip), cid);
             a.add_host(IpAddr::V6(assign_v6(ip)), cid);
             if let Err(e) = tun_route.add_routes(&[format!("{ip}/32")]) { eprintln!("tun route: {e:?}"); }
