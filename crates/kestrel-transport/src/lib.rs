@@ -725,6 +725,7 @@ impl ClientTransport {
                         Err(_) => Err(TransportError::Lock),
                     };
                     if let Err(e) = res { return Some(Err(e)); }
+                    self.tcp_since = Some(Instant::now());
                     self.quality.on_recv();
                     return Some(Ok(RecvEvent::Data(buf.to_vec())));
                 }
