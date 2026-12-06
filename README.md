@@ -2,8 +2,8 @@
 
 **A stealth, post-quantum VPN in Rust — under 5 000 lines of code.**
 
-Kestrel carries IP packets over QUIC-shaped UDP datagrams with a TLS 1.3-shaped
-TCP control plane. Its handshake is a Chrome-looking TLS 1.3 ClientHello with a
+Kestrel carries IP packets over QUIC-shaped UDP datagrams with a custom binary
+framing over TCP for fallback mode. Its handshake is a Chrome-looking TLS 1.3 ClientHello with a
 hybrid `X25519 + ML-KEM-768` key share; its data plane adds a masked header,
 BLAKE3 port hopping, XOR-FEC (8+1), and transparent fallback to a real decoy
 site for active probers.
@@ -48,8 +48,8 @@ site for active probers.
    packets precede the first datagram, and BLAKE3-derived destination ports hop
    every 45 s within a configurable window (server-side nftables redirect).
 5. **Resilient transport.** XOR-FEC (8+1) reconstructs one lost packet per group
-   of eight without retransmission; a quality monitor fails over to TLS-shaped
-   TCP and probes back to UDP, so blocking or shaping one transport does not
+   of eight without retransmission; a quality monitor fails over to custom
+   binary-framed TCP and probes back to UDP, so blocking or shaping one transport does not
    break the tunnel.
 
 ---

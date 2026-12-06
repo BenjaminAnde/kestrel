@@ -2,8 +2,8 @@
 
 ## 1. Scope and conventions
 
-Kestrel is a L3 VPN that carries IP packets over a UDP data plane with a TLS 1.3-shaped
-TCP control plane. This document describes the v1 wire format. The key words MUST,
+Kestrel is a L3 VPN that carries IP packets over a UDP data plane with a custom
+binary-framed TCP control plane. This document describes the v1 wire format. The key words MUST,
 MUST NOT, SHOULD and MAY are to be interpreted as described in RFC 2119. All integers
 are big-endian. All KDF/MAC operations use BLAKE3; AEAD uses AES-256-GCM when the CPU
 exposes AES-NI/CLMUL (or ARMv8 AES), otherwise XChaCha20-Poly1305.
@@ -83,12 +83,14 @@ struct {
   1300–1600 bytes, matching a real hybrid-PQ browser ClientHello. JA3/JA4-relevant
   fields and extension order therefore match Chrome's structure.
 
-ServerHello (`handshake_type = 0x02`) carries `key_share` data
-`server_x_pk[32] || confirm[16]`, where
+ServerHello (`handshake_type = 0x02`) is a **custom Kestrel structure**, not a
+byte-for-byte Chrome / RFC 8446 TLS 1.3 ServerHello: `key_share` carries
+`server_x_pk[32] || confirm[16]` (48 bytes, zero random/session_id), where
 `confirm = BLAKE3-keyed(stealth_secret, session_id || server_x_pk)[0..16]`.
-The server proves possession of the long-term encapsulation key; the client
-finishes the hybrid exchange with its retained ephemeral X25519 secret and the
-ML-KEM shared secret.
+Active probing can distinguish it from a real hybrid-PQ ServerHello. The server
+proves possession of the long-term encapsulation key; the client finishes the
+hybrid exchange with its retained ephemeral X25519 secret and the ML-KEM shared
+secret.
 
 ### 5. Stealth tag, replay cache and REALITY fallback
 
@@ -138,9 +140,10 @@ uint8  ciphertext[ciphertext_length];
   immediately after ServerHello; it may arrive in the same TCP chunk, so the
   receiver performs exact-length reads. The client uses both addresses for its
   dual-stack TUN interface unless locally overridden.
-* **`0x18` (data):** AEAD-protected IP packet with `aad = seq || conn_id`. The
-  first 12 records are padded to a random length in 900–1380 bytes ("vision
-  padding"); the receiver strips the padding from the final bytes.
+* **`0x18` (data):** AEAD-protected IP packet with `aad = seq || conn_id`.
+  Vision padding (900–1380 bytes for the first 12 records) is specified but **not
+  implemented**: the production TCP path writes the frame directly, so frames
+  have the length of the encapsulated IP packet.
 * **`0x4D` (migration):** AEAD-protected `old_conn_id[8]` with
   `aad = new_conn_id || seq`, used when a client falls back from UDP to TCP.
 
