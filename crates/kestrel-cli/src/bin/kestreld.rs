@@ -252,6 +252,7 @@ async fn main() {
         Some(g)
     } else { None };
     let listener = match TcpListener::bind(bind).await { Ok(v) => v, Err(e) => die(e) };
+    let hs_sem = Arc::new(tokio::sync::Semaphore::new(256));
     let assigned_tcp = assigned.clone();
     println!("kestreld listening on {bind} (multi-peer, ttl={:?})", PEER_TTL);
     let mut term = signal(SignalKind::terminate()).ok();
@@ -262,6 +263,7 @@ async fn main() {
         };
 
         let h = stealth.clone();
+        let sem = hs_sem.clone();
         let t = transport.clone();
         let a = allowed.clone();
         let io = tun.clone();
@@ -269,6 +271,7 @@ async fn main() {
         let assigned_c = assigned_tcp.clone();
         let writers_tcp = tcp_writers.clone();
         tokio::spawn(async move {
+            let Ok(Ok(_permit)) = tokio::time::timeout(Duration::from_secs(1), sem.acquire_owned()).await else { return; };
             let (hs, mut stream) = match h.handle(stream).await { Ok(v) => v, Err(_) => return };
             let _ = stream.set_nodelay(true);
             let hs = match hs { Some(v) => v, None => return };
