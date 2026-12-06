@@ -2,7 +2,7 @@
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use clap::Parser;
@@ -151,7 +151,6 @@ async fn main() {
         if let Err(e) = t.send_junk().await { eprintln!("junk: {e:?}"); }
     }
     let mut tick = tokio::time::interval(Duration::from_millis(250));
-    let mut probe = tokio::time::interval(Duration::from_secs(30));
     // Dedicated reader: the select loop never holds the transport mutex while
     // waiting for a datagram, so send/tick/probe stay responsive in blackholes.
     let (net_tx, mut net_rx) = tokio::sync::mpsc::channel(64);
@@ -164,6 +163,30 @@ async fn main() {
                 None => true,
             };
             if !keep { break; }
+        }
+    });
+    let verbose = args.verbose;
+    // Dedicated prober: never starve behind a blocking TCP send in the main
+    // select loop. While UDP is blocked, probe often enough to notice the
+    // unblock quickly; otherwise keep the 30 s cadence from SPEC §10.
+    let prober = transport.clone();
+    tokio::spawn(async move {
+        let started = Instant::now();
+        let mut last = started.checked_sub(Duration::from_secs(31)).unwrap_or(started);
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let (on_tcp, blocked) = {
+                let t = prober.lock().await;
+                (t.on_tcp(), t.udp_blocked())
+            };
+            if !on_tcp { continue; }
+            let period = if blocked { Duration::from_secs(5) } else { Duration::from_secs(30) };
+            if last.elapsed() < period { continue; }
+            let mut t = prober.lock().await;
+            if !t.on_tcp() { continue; }
+            last = Instant::now();
+            if verbose { eprintln!("[CLI] probe timer: on_tcp=true blocked={blocked}"); }
+            if let Err(e) = t.send_probes().await { eprintln!("udp probes: {e:?}"); }
         }
     });
     eprintln!("kestrel connected to {server} (peer {})", cid_tag(cid));
@@ -192,11 +215,6 @@ async fn main() {
                 t.maybe_hop(Duration::from_millis(50));
                 if (t.loss_ratio() > 0.20 || t.udp_blocked()) && !t.failback_done()
                     && let Err(e) = t.maybe_failover(&ek, &scfg).await { eprintln!("failover: {e:?}"); }
-            }
-            _ = probe.tick() => {
-                let mut t = transport.lock().await;
-                if t.on_tcp()
-                    && let Err(e) = t.send_probes().await { eprintln!("udp probes: {e:?}"); }
             }
         }
     }

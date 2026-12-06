@@ -1,6 +1,7 @@
 /target/
 **/target/
 .combat/
+diagnostics/
 *.log
 
 # Never commit generated keys or real configs (examples are tracked explicitly)

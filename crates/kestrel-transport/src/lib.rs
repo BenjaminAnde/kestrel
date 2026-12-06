@@ -600,6 +600,7 @@ impl ClientTransport {
             if e.kind() == std::io::ErrorKind::PermissionDenied { self.quality.note_blocked(); }
             return Err(TransportError::Io(e));
         }
+        self.udp_blocked = false;
         Ok(())
     }
 
@@ -817,6 +818,8 @@ impl ClientTransport {
             
             
             sock.send_to(&b, self.server_udp).await?;
+            // A successful UDP send is proof that the local firewall block is gone.
+            self.udp_blocked = false;
         }
         Ok(())
     }
@@ -1230,6 +1233,19 @@ mod tests {
             let _ = c.recv_once().await;
         }
         assert!(c.udp_session.is_none(), "Probe Reply was not processed");
+    }
+
+    #[tokio::test]
+    async fn successful_udp_send_clears_blocked_state() {
+        let (client_s, _, _) = pair();
+        let dest: SocketAddr = "127.0.0.1:9".parse().unwrap_or_else(|_| unreachable!());
+        let mut c = match ClientTransport::new(
+            "127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()),
+            dest, dest, 9, client_s, None,
+        ) { Ok(v) => v, Err(e) => panic!("{e:?}") };
+        c.udp_blocked = true;
+        ok(c.send(b"x").await);
+        assert!(!c.udp_blocked);
     }
 
     #[test]
