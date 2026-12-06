@@ -185,10 +185,34 @@ ip netns exec "$CNS" nft delete table inet kestrel_block
 sleep 35
 ping_check "udp_restored_failback"
 
-log "shutdown"
-kill -INT "$CLI_PID" 2>/dev/null || true
-kill "$SRV_PID" 2>/dev/null || true
+log "SIGTERM shutdown: routes and nftables rules must be rolled back"
+CLIENT_ROUTE_BEFORE=0
+if ip netns exec "$CNS" ip -4 route 2>/dev/null | grep -q '10.0.0.0/24'; then CLIENT_ROUTE_BEFORE=1; fi
+HOP_NFT_BEFORE=0
+if ip netns exec "$SNS" nft list table inet kestrel_hop >/dev/null 2>&1; then HOP_NFT_BEFORE=1; fi
+log "before TERM: client_route=$CLIENT_ROUTE_BEFORE hop_nft=$HOP_NFT_BEFORE"
+if [ "$CLIENT_ROUTE_BEFORE" -ne 1 ] || [ "$HOP_NFT_BEFORE" -ne 1 ]; then
+  log "FATAL: cleanup preconditions missing"; FAIL_COUNT=$((FAIL_COUNT + 1))
+fi
+
+kill -TERM "$CLI_PID" 2>/dev/null || true
 wait "$CLI_PID" 2>/dev/null || true
+CLI_PID=""
+sleep 1
+if ip netns exec "$CNS" ip -4 route 2>/dev/null | grep -q '10.0.0.0/24'; then
+  log "SIGTERM_ROLLBACK FAIL: client route leaked"; FAIL_COUNT=$((FAIL_COUNT + 1))
+else
+  log "SIGTERM_ROLLBACK PASS (client routes)"
+fi
+
+kill -TERM "$SRV_PID" 2>/dev/null || true
 wait "$SRV_PID" 2>/dev/null || true
+SRV_PID=""
+sleep 1
+if ip netns exec "$SNS" nft list table inet kestrel_hop >/dev/null 2>&1; then
+  log "SIGTERM_ROLLBACK FAIL: nft kestrel_hop leaked"; FAIL_COUNT=$((FAIL_COUNT + 1))
+else
+  log "SIGTERM_ROLLBACK PASS (nft)"
+fi
 log "combat test complete (FAIL_COUNT=$FAIL_COUNT)"
 if [ "$FAIL_COUNT" -ne 0 ]; then exit 1; fi
