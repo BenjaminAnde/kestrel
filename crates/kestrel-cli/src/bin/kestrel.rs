@@ -2,7 +2,7 @@
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::BytesMut;
 use clap::Parser;
@@ -166,27 +166,17 @@ async fn main() {
         }
     });
     let verbose = args.verbose;
-    // Dedicated prober: never starve behind a blocking TCP send in the main
-    // select loop. While UDP is blocked, probe often enough to notice the
-    // unblock quickly; otherwise keep the 30 s cadence from SPEC §10.
+    // Dedicated prober: every 5 s in TCP_FALLBACK, rebind and probe. Send errors
+    // are only logged; only a valid Pong switches us back to UDP_ACTIVE.
     let prober = transport.clone();
     tokio::spawn(async move {
-        let started = Instant::now();
-        let mut last = started.checked_sub(Duration::from_secs(31)).unwrap_or(started);
         loop {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            let (on_tcp, blocked) = {
-                let t = prober.lock().await;
-                (t.on_tcp(), t.udp_blocked())
-            };
-            if !on_tcp { continue; }
-            let period = if blocked { Duration::from_secs(5) } else { Duration::from_secs(30) };
-            if last.elapsed() < period { continue; }
+            tokio::time::sleep(Duration::from_secs(5)).await;
             let mut t = prober.lock().await;
             if !t.on_tcp() { continue; }
-            if blocked { t.rebind_primary_socket(); }
-            last = Instant::now();
-            if verbose { eprintln!("[CLI] probe timer: on_tcp=true blocked={blocked}"); }
+            // Same process/netns as the client: the new socket is bound here.
+            t.rebind_primary_socket();
+            if verbose { eprintln!("[CLI] probe timer: TCP_FALLBACK, port {}", t.probe_source_port()); }
             if let Err(e) = t.send_probes().await { eprintln!("udp probes: {e:?}"); }
         }
     });

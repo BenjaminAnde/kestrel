@@ -239,11 +239,21 @@ log "client nft ruleset BEFORE unblock:"
 ip netns exec "$CNS" nft list ruleset 2>&1 || true
 ip netns exec "$CNS" nft delete table inet kestrel_block 2>&1 || true
 ip netns exec "$CNS" nft flush ruleset 2>/dev/null || true
-log "client nft ruleset AFTER unblock:"
-ip netns exec "$CNS" nft list ruleset 2>&1 || true
-# A refused conntrack entry can survive the rule removal; flush in the client ns.
-ip netns exec "$CNS" bash -c 'conntrack -F 2>/dev/null || echo 1 > /proc/sys/net/netfilter/nf_conntrack_flush 2>/dev/null || true'
-log "conntrack flushed in client netns"
+NFT_AFTER="$(ip netns exec "$CNS" nft list ruleset 2>&1 || true)"
+log "client nft ruleset AFTER unblock: ${NFT_AFTER:-<empty>}"
+if [ -n "$NFT_AFTER" ]; then
+  log "NFT_UNBLOCK FAIL: kestrel_block still present in client netns"
+  FAIL_COUNT=$((FAIL_COUNT + 1))
+else
+  log "NFT_UNBLOCK OK: client ruleset empty"
+fi
+if ip netns exec "$CNS" conntrack -F >/dev/null 2>&1; then
+  log "conntrack flushed successfully"
+elif ip netns exec "$CNS" sh -c 'echo 1 > /proc/sys/net/netfilter/nf_conntrack_flush' 2>/dev/null; then
+  log "conntrack flushed via nf_conntrack_flush"
+else
+  log "conntrack tool not found, skipping"
+fi
 if ip netns exec "$SNS" nft list table inet kestrel_hop >/dev/null 2>&1; then
   log "PORT_HOP_REDIRECT OK (inet kestrel_hop intact in server netns)"
 else

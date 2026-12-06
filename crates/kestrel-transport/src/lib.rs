@@ -627,7 +627,6 @@ impl ClientTransport {
             if e.kind() == std::io::ErrorKind::PermissionDenied { self.quality.note_blocked(); }
             return Err(TransportError::Io(e));
         }
-        self.udp_blocked = false;
         Ok(())
     }
 
@@ -726,7 +725,10 @@ impl ClientTransport {
                 let was_tcp = self.tcp_write.is_some();
                 match self.process_payload(hdr, p).await {
                     Ok(Some(out)) => return Some(Ok(out)),
-                    Ok(None) if was_tcp && self.tcp_write.is_none() => return Some(Ok(Vec::new())),
+                    Ok(None) if was_tcp && self.tcp_write.is_none() => {
+                        if self.verbose { eprintln!("[CLI] Pong received, switching to UDP_ACTIVE"); }
+                        return Some(Ok(Vec::new()));
+                    }
                     Ok(None) => {}
                     Err(e) => return Some(Err(e)),
                 }
@@ -848,14 +850,11 @@ impl ClientTransport {
             if let Some(h) = b.get_mut(..HEADER_LEN) { apply_mask(h, &hmask); }
             
             
-            match sock.send_to(&b, self.server_udp).await {
-                Ok(_) => self.udp_blocked = false,
-                Err(e) => {
-                    eprintln!("[CLI] probe send_to error: {:?}", e);
-                    self.udp_blocked = true;
-                    if e.kind() == std::io::ErrorKind::PermissionDenied { self.quality.note_blocked(); }
-                    return Err(TransportError::Io(e));
-                }
+            // Diagnostic only: state changes exclusively on a valid Pong.
+            if let Err(e) = sock.send_to(&b, self.server_udp).await {
+                eprintln!("[CLI] probe send_to error: {:?}", e);
+                self.udp_blocked = true;
+                return Err(TransportError::Io(e));
             }
         }
         Ok(())
@@ -1277,19 +1276,6 @@ mod tests {
             let _ = c.recv_once().await;
         }
         assert!(c.udp_session.is_none(), "Probe Reply was not processed");
-    }
-
-    #[tokio::test]
-    async fn successful_udp_send_clears_blocked_state() {
-        let (client_s, _, _) = pair();
-        let dest: SocketAddr = "127.0.0.1:9".parse().unwrap_or_else(|_| unreachable!());
-        let mut c = match ClientTransport::new(
-            "127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()),
-            dest, dest, 9, client_s, None,
-        ) { Ok(v) => v, Err(e) => panic!("{e:?}") };
-        c.udp_blocked = true;
-        ok(c.send(b"x").await);
-        assert!(!c.udp_blocked);
     }
 
     #[test]
