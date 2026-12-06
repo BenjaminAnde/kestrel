@@ -15,22 +15,47 @@ env:
 
 jobs:
   check:
-    name: test + clippy
+    name: test + clippy + tokei
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
         with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@bc2d2e71bd35c5549942babaa51a89c586b981d1 # v2.8.1
       - name: cargo test --workspace
         run: cargo test --workspace --locked
       - name: cargo clippy --workspace --all-targets
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - uses: taiki-e/install-action@71d339ebf191fcbc3d49cd04b9484a4261f29975 # v2.62.9
+        with:
+          tool: tokei
+      - name: LoC budget (tokei <= 5000)
+        shell: bash
+        run: |
+          set -euo pipefail
+          total=$(tokei --type Rust --exclude target --exclude .git --exclude docs \
+            --exclude .combat --output json | python3 -c \
+            'import json,sys; d=json.load(sys.stdin); print(sum(v["code"] for v in d.values()))')
+          echo "Rust LoC: $total"
+          test "$total" -le 5000
+
+  audit:
+    name: audit + deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
+      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: EmbarkStudios/cargo-deny-action@d755fbddac377c2d538f556dd0f9c7728c7f73e4 # v2.0.14
+        with:
+          command: check
 
   build:
     name: build ${{ matrix.target }}
-    needs: check
+    needs: [check, audit]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -39,14 +64,16 @@ jobs:
           - x86_64-unknown-linux-gnu
           - aarch64-unknown-linux-gnu
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@bc2d2e71bd35c5549942babaa51a89c586b981d1 # v2.8.1
         with:
           key: ${{ matrix.target }}
-      - uses: taiki-e/install-action@cross
+      - uses: taiki-e/install-action@71d339ebf191fcbc3d49cd04b9484a4261f29975 # v2.62.9
+        with:
+          tool: cross
       - name: Build release binaries
         run: cross build --release --locked --target ${{ matrix.target }} -p kestrel-cli --bins
       - name: Package
@@ -68,7 +95,7 @@ jobs:
           tar -czf "$out.tar.gz" -C dist "$out"
           sha256sum "$out.tar.gz" > "$out.sha256"
           printf 'ARTIFACT=%s\n' "$out" >> "$GITHUB_ENV"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: kestrel-linux-${{ matrix.target }}
           path: |
@@ -84,11 +111,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: artifacts
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@72f2c25fcb47643c292f7107632f7a47c1df5cd8 # v2.3.2
         with:
           generate_release_notes: true
           files: |
