@@ -139,6 +139,7 @@ async fn main() {
         if let Err(e) = t.send_junk().await { eprintln!("junk: {e:?}"); }
     }
     let mut tick = tokio::time::interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut keepalive = tokio::time::interval(Duration::from_secs(60));
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Dedicated reader: the select loop never holds the transport mutex while
