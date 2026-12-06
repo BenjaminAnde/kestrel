@@ -611,6 +611,7 @@ impl StealthServer {
         let ip = match ip { Some(v) => v, None => return false };
         let mut g = match self.clients.lock() { Ok(v) => v, Err(_) => return false };
         let now = Instant::now();
+        g.retain(|_, (t, _)| now.duration_since(*t) < Duration::from_secs(60));
         let e = g.entry(ip).or_insert((now, 0));
         if now.duration_since(e.0) >= Duration::from_secs(10) { *e = (now, 0); }
         if e.1 >= 8 { return false; }
@@ -622,8 +623,6 @@ impl StealthServer {
     pub async fn handle(&self, stream: tokio::net::TcpStream)
         -> Result<(Option<AcceptedHandshake>, tokio::net::TcpStream), StealthError>
     {
-        let peer = stream.peer_addr().ok().map(|a| a.ip());
-        if !self.allow_peer(peer) { return Err(StealthError::Format); }
         tokio::time::timeout(Duration::from_secs(300), self.handle_inner(stream))
             .await.map_err(|_| StealthError::Timeout)?
     }
@@ -677,7 +676,9 @@ impl StealthServer {
                 Ok((Some(AcceptedHandshake { info, accepted }), stream))
             }
             Verdict::Fallback => {
-                // Only probes consume a relay slot; authentic handshakes never wait.
+                // Only probes count against the per-IP rate limit and relay slot.
+                let peer = stream.peer_addr().ok().map(|a| a.ip());
+                if !self.allow_peer(peer) { return Err(StealthError::Format); }
                 let _permit = tokio::time::timeout(Duration::from_secs(10), self.relay_permits.acquire())
                     .await.map_err(|_| StealthError::Timeout)?.map_err(|_| StealthError::Timeout)?;
                 let sni = parse_client_hello(&first).map(|i| i.sni).unwrap_or_default();
