@@ -982,8 +982,10 @@ impl ServerTransport {
         self.peers.read().ok()?.get(&conn_id).map(|v| v.addr)
     }
 
-    /// Seal one plaintext and send it to the peer's active UDP address.
-    pub async fn send(&self, conn_id: u64, plain: &[u8]) -> Result<(), TransportError> {
+    /// Prepare a sealed datagram; returns the socket clone so callers can drop
+    /// the transport lock before the async send (B-006).
+    pub fn prepare_send(&self, conn_id: u64, plain: &[u8])
+        -> Result<(Arc<UdpSocket>, Vec<u8>, SocketAddr), TransportError> {
         let (addr, shared, hdr_key) = {
             let peers = match self.peers.read() { Ok(v) => v, Err(_) => return Err(TransportError::Lock) };
             let peer = peers.get(&conn_id).ok_or(TransportError::Length)?;
@@ -1002,10 +1004,13 @@ impl ServerTransport {
         }
         let hmask = header_mask(&hdr_key, b.get(HEADER_LEN..).unwrap_or_default());
         if let Some(h) = b.get_mut(..HEADER_LEN) { apply_mask(h, &hmask); }
-        let datagram = b.to_vec();
-        
-        
-        self.socket.send_to(&datagram, addr).await?;
+        Ok((self.socket.clone(), b.to_vec(), addr))
+    }
+
+    /// Seal and send one datagram to the peer's active UDP address.
+    pub async fn send(&self, conn_id: u64, plain: &[u8]) -> Result<(), TransportError> {
+        let (sock, datagram, addr) = self.prepare_send(conn_id, plain)?;
+        sock.send_to(&datagram, addr).await?;
         Ok(())
     }
 

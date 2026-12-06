@@ -212,8 +212,13 @@ async fn main() {
                 let mut wg = w.lock().await;
                 if let Err(e) = write_tcp_frame(&mut *wg, cid, seq, &ct).await { eprintln!("tcp reply: {e:?}"); }
             } else {
-                let g = t_out.lock().await;
-                if let Err(e) = g.send(cid, &p).await { eprintln!("udp reply: {e:?}"); }
+                let prepared = t_out.lock().await.prepare_send(cid, &p);
+                match prepared {
+                    Ok((sock, dg, addr)) => {
+                        if let Err(e) = sock.send_to(&dg, addr).await { eprintln!("udp reply: {e:?}"); }
+                    }
+                    Err(e) => eprintln!("udp prepare: {e:?}"),
+                }
             }
         }
     });
