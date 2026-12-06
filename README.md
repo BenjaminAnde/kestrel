@@ -1,0 +1,113 @@
+# Kestrel
+
+**A stealth, post-quantum VPN in Rust — under 5 000 lines of code.**
+
+Kestrel carries IP packets over QUIC-shaped UDP datagrams with a TLS 1.3-shaped
+TCP control plane. Its handshake is a Chrome-looking TLS 1.3 ClientHello with a
+hybrid `X25519 + ML-KEM-768` key share; its data plane adds a masked header,
+BLAKE3 port hopping, XOR-FEC (8+1), and transparent fallback to a real decoy
+site for active probers.
+
+> **Status:** v1.0.0 — engineering release, **not independently audited**.
+> Wire format: [SPEC.md](SPEC.md). MIT licensed — [LICENSE](LICENSE).
+
+---
+
+## Why Kestrel
+
+| | **Kestrel** | WireGuard | AmneziaWG | Xray / Reality |
+|---|---|---|---|---|
+| Post-quantum key exchange | **X25519 + ML-KEM-768** | — | — | — |
+| Control-plane shape | Chrome-shaped TLS 1.3 ClientHello | NoiseIK | NoiseIK (obfuscated) | TLS 1.3 |
+| Active-probing defense | REALITY-style fallback to the probed SNI | none | packet-shape jitter | genuine fallback site |
+| UDP header obfuscation | **masked 17-byte header + junk packets** | fixed 4-byte | fixed + padding | n/a |
+| Port hopping | **BLAKE3, 45 s slots** | — | — | — |
+| Loss recovery | **XOR-FEC (8+1) + TCP failover** | retransmission | retransmission | retransmission |
+| Dual stack | IPv4 + IPv6 assign frame | IPv6 supported | IPv6 supported | IPv6 supported |
+| Rust code size | **2 745 LoC** | ~4 000 (C) | fork of WG | large (Go) |
+| Memory safety | **`#![forbid(unsafe_code)]`** | C | C | Go GC |
+
+## 5 layers of DPI defense
+
+1. **Browser-shaped handshake.** GREASE in cipher suites, groups, signature
+   algorithms, versions and key share; Chrome's extension order; `0x11EC`
+   hybrid key share; padding to a 1300–1600 B ClientHello envelope. Passive
+   fingerprints (JA3/JA4-relevant fields) look like hybrid-PQ Chrome.
+2. **REALITY-style decoy.** A probe that fails the stealth check is relayed
+   unchanged to `fallback_addr = "auto"` — i.e. `<sni>:443` — and receives a
+   genuine certificate from the real site. No protocol error is ever leaked.
+3. **Stealth tag + replay cache.** A 32-byte `session_id` carries a timestamped,
+   keyed BLAKE3 tag; a 16 384-entry ring cache rejects valid-but-replayed tags
+   with constant-time comparison and a 90 s TTL.
+4. **Masked data plane.** The 17-byte UDP header is XOR-masked with
+   `BLAKE3(server_ek || "kestrel-hdr-mask" || ct[0..16])`, three high-entropy junk
+   packets precede the first datagram, and BLAKE3-derived destination ports hop
+   every 45 s within a configurable window (server-side nftables redirect).
+5. **Resilient transport.** XOR-FEC (8+1) reconstructs one lost packet per group
+   of eight without retransmission; a quality monitor fails over to TLS-shaped
+   TCP and probes back to UDP, so blocking or shaping one transport does not
+   break the tunnel.
+
+---
+
+## One command to deploy a server
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kestrel-vpn/kestrel/v1.0.0/scripts/install.sh | sudo bash
+```
+
+The installer detects `x86_64`/`aarch64`, downloads a verified release tarball
+(or builds from source), generates keys, writes `/etc/kestrel/server.toml` with
+`auto_route = true` and `fallback_addr = "auto"`, registers and starts
+`kestreld.service`, then prints a ready connection URI.
+
+Override the repository with `KESTREL_REPO=owner/repo` if you use your own fork.
+Manual equivalent:
+
+```bash
+cargo build --release                             # target/release/{kestrel,kestreld}
+kestrel --genkey --host <vps-ip> --port 58321     # seed, EK and kestrel:// URI
+sudo kestreld --config server.toml                # or deploy/kestreld.service
+```
+
+## One command to connect a client
+
+```bash
+sudo kestrel --uri 'kestrel://<ek>@<vps-ip>:58321?sni=cloudflare.com#kestrel' --auto-route
+# or: sudo kestrel --config client.toml --auto-route
+```
+
+`--auto-route` installs split routes (`0.0.0.0/1`, `128.0.0.0/1`, `::/1`,
+`8000::/1`) plus an exception for the server address, and rolls everything back
+on exit — including SIGINT. See `server.toml.example` and `client.toml.example`.
+
+## Build and verify
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo build --release
+sudo bash scripts/combat_test.sh     # 7 end-to-end checks, FAIL_COUNT -> exit 1
+```
+
+Pre-built binaries for both architectures are attached to every `v*` GitHub
+release, together with `.sha256` checksums. CI runs tests and clippy on every
+push/PR and builds the release artifacts from the tag.
+
+## Safety and size guarantee
+
+* Every crate begins with **`#![forbid(unsafe_code)]`**.
+* No `.unwrap()`, `.expect()`, `todo!()` or `unimplemented!()` in the codebase.
+* **2 745 LoC total** (2 696 across the five crates + 49 fuzz targets) — well
+  under the **5 000 LoC** budget.
+
+Fuzz targets live in the excluded `fuzz/` workspace (`fuzz_client_hello`,
+`fuzz_data_frame`, `fuzz_udp_packet`).
+
+## Limitations
+
+* Requires root / `CAP_NET_ADMIN` for TUN creation and route management.
+* Multi-peer addressing uses a `10.0.0.2..254` pool with a 180 s idle timeout.
+* "Byte-for-byte Chrome" is a structural clone, not a copy of a live session:
+  GREASE values are random by design.
+* **No independent security audit has been performed.**

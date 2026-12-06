@@ -1,0 +1,15 @@
+/target/
+**/target/
+.combat/
+*.log
+
+# Never commit generated keys or real configs (examples are tracked explicitly)
+/server.toml
+/client.toml
+*.pem
+*.key
+*.p12
+*.pfx
+seal.key
+
+.DS_Store

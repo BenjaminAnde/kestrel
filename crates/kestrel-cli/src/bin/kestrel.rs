@@ -1,0 +1,172 @@
+#![forbid(unsafe_code)]
+
+use std::net::Ipv4Addr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::BytesMut;
+use clap::Parser;
+use kestrel_cli::{
+    decode_ek, genkey, load_client, read_assign_frame, read_tls_record, stealth_config,
+    validate_client, ConnectionUri, RouteGuard,
+};
+use kestrel_crypto::client_finish;
+use kestrel_stealth::{build_client_hello, parse_server_hello};
+use kestrel_tun::OsTun;
+use kestrel_transport::ClientTransport;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+
+#[derive(Parser)]
+struct Args {
+    #[arg(long)] config: Option<String>,
+    #[arg(long)] uri: Option<String>,
+    #[arg(long)] genkey: bool,
+    #[arg(long, default_value = "127.0.0.1")] host: String,
+    #[arg(long, default_value_t = 58321)] port: u16,
+    #[arg(long, default_value = "cloudflare.com")] sni: String,
+    #[arg(long)] auto_route: bool,
+}
+
+fn die<E: std::fmt::Debug>(e: E) -> ! { eprintln!("kestrel: {e:?}"); std::process::exit(1) }
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
+async fn main() {
+    let args = Args::parse();
+    if args.genkey {
+        match genkey(&args.host, args.port, &args.sni) {
+            Ok(k) => {
+                println!("server_seed_hex = {}", k.seed_hex);
+                println!("server_ek_b64 = {}", k.ek_b64);
+                println!("uri = {}", k.uri);
+            }
+            Err(e) => die(e),
+        }
+        return;
+    }
+
+    let mut cfg = if let Some(p) = args.config.as_ref() {
+        match load_client(p) { Ok(v) => v, Err(e) => die(e) }
+    } else if let Some(u) = args.uri.as_ref() {
+        let uri = match ConnectionUri::parse(u) { Ok(v) => v, Err(e) => die(e) };
+        uri.into_client_config("1.1.1.1:443")
+    } else {
+        eprintln!("specify --config, --uri or --genkey");
+        std::process::exit(2);
+    };
+    if args.auto_route { cfg.auto_route = true; }
+    if let Err(e) = validate_client(&cfg) { die(e); }
+    let server: std::net::SocketAddr = match cfg.server.parse() { Ok(v) => v, Err(e) => die(e) };
+    let ek = match decode_ek(&cfg.server_ek_b64) { Some(v) => v, None => die("bad server_ek") };
+    let scfg = stealth_config(&cfg.sni, &cfg.fallback_addr);
+
+    let mut stream = match TcpStream::connect(server).await { Ok(v) => v, Err(e) => die(e) };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let (ch, offer) = match build_client_hello(&ek, &scfg, now) { Ok(v) => v, Err(e) => die(e) };
+    
+    if let Err(e) = stream.write_all(&ch).await { die(e); }
+    let sh = match read_tls_record(&mut stream).await { Ok(v) => v, Err(e) => die(e) };
+    
+    let shi = match parse_server_hello(&sh) { Some(v) => v, None => die("bad ServerHello") };
+    let mut session = match client_finish(offer, &shi.x_pk) { Ok(v) => v, Err(e) => die(e) };
+
+    // 0x1A читается из того же TCP-потока точными чтениями: даже если сервер
+    // отправил ServerHello и assign в одном write, хвост не теряется.
+    let (cid, assigned_ip, assigned_ip6) = match read_assign_frame(&mut stream, &mut session).await {
+        Ok(v) => v,
+        Err(e) => die(e),
+    };
+    
+    let tunnel_ip = if cfg.assign_ip_from_server { assigned_ip } else {
+        match cfg.tun_ip.parse::<Ipv4Addr>() { Ok(v) => v, Err(e) => die(e) }
+    };
+    let tunnel_ip6 = if cfg.assign_ip_from_server { assigned_ip6 } else {
+        match cfg.tun_ip6.parse::<std::net::Ipv6Addr>() { Ok(v) => v, Err(e) => die(e) }
+    };
+    drop(stream);
+
+    let mut transport = match ClientTransport::new(
+        "0.0.0.0:0".parse().unwrap_or_else(|_| unreachable!()),
+        server, server, cid, session, cfg.brutal_mbps,
+    ) { Ok(v) => v, Err(e) => die(e) };
+    transport.set_header_key(blake3::derive_key("kestrel-hdr", &ek));
+    if let Some(range) = cfg.udp_port_range {
+        transport.set_hop_schedule(range, blake3::derive_key("kestrel-hop-secret", &ek));
+    }
+    let transport = Arc::new(tokio::sync::Mutex::new(transport));
+    let device = match OsTun::create_with_addr(&cfg.tun_name, &tunnel_ip.to_string()) { Ok(v) => v, Err(e) => die(e) };
+    // Гарантированно применяем адрес/маршрут, выданный сервером в assign-фрейме,
+    // до запуска основного цикла (даже если интерфейс создавался с другим IP).
+    if let Err(e) = device.reconfigure_v4(tunnel_ip) { die(e); }
+    if let Err(e) = device.reconfigure_v6(tunnel_ip6) { die(e); }
+    if let Err(e) = device.add_routes(&cfg.allowed_ips) { die(e); }
+    // Финальный reassert после добавления default-маршрута: гарантируем,
+    // что /24 и UP не потерялись при изменении таблицы маршрутизации.
+    if let Err(e) = device.reconfigure_v4(tunnel_ip) { die(e); }
+    if let Err(e) = device.reconfigure_v6(tunnel_ip6) { die(e); }
+    eprintln!("tun {} up -> {}/24", cfg.tun_name, tunnel_ip);
+    let tun = Arc::new(device);
+    let _allowed = match kestrel_cli::build_allowed(&cfg.allowed_ips, cid) { Ok(v) => v, Err(e) => die(e) };
+
+    // Неблокирующий читатель TUN: отдельная async-задача не удерживает общую
+    // блокировку и не мешает записи ответов из сети обратно в интерфейс.
+    let io_in = tun.clone();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    tokio::spawn(async move {
+        let mut b = BytesMut::with_capacity(2048);
+        b.resize(2048, 0);
+        loop {
+            match io_in.recv_packet(&mut b).await {
+                Ok(n) if n > 0 && let Some(p) = b.get(..n).map(|v| v.to_vec()) => {
+                    if tx.send(p).await.is_err() { break; }
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+    });
+
+    let _route_guard = if cfg.auto_route {
+        let mut g = RouteGuard::empty();
+        if let Err(e) = g.apply_client(&server.ip().to_string(), &cfg.tun_name) { die(e); }
+        Some(g)
+    } else { None };
+    {
+        let mut t = transport.lock().await;
+        if let Err(e) = t.send_junk().await { eprintln!("junk: {e:?}"); }
+    }
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut probe = tokio::time::interval(Duration::from_secs(30));
+    println!("kestrel connected to {server} (conn_id={cid:#x}, ip={tunnel_ip})");
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            Some(p) = rx.recv() => {
+                let mut t = transport.lock().await;
+                if let Err(e) = t.send(&p).await {
+                    eprintln!("send: {e:?}");
+                    if t.udp_blocked() && !t.on_tcp()
+                        && let Err(e) = t.maybe_failover(&ek, &scfg).await { eprintln!("failover: {e:?}"); }
+                }
+            }
+            out = async { let mut t = transport.lock().await; t.recv().await } => {
+                match out {
+                    Ok(p) => { if let Err(e) = tun.send_packet(&p).await { eprintln!("tun write: {e:?}"); } }
+                    Err(e) => eprintln!("recv: {e:?}"),
+                }
+            }
+            _ = tick.tick() => {
+                let mut t = transport.lock().await;
+                t.maybe_hop(Duration::from_millis(50));
+                if (t.loss_ratio() > 0.20 || t.udp_blocked()) && !t.failback_done()
+                    && let Err(e) = t.maybe_failover(&ek, &scfg).await { eprintln!("failover: {e:?}"); }
+            }
+            _ = probe.tick() => {
+                let t = transport.lock().await;
+                if t.on_tcp()
+                    && let Err(e) = t.send_probes().await { eprintln!("udp probes: {e:?}"); }
+            }
+        }
+    }
+    println!("kestrel stopped");
+}

@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["crates/kestrel-crypto", "crates/kestrel-stealth", "crates/kestrel-transport", "crates/kestrel-tun", "crates/kestrel-cli"]
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/kestrel-vpn/kestrel"
+description = "Stealth hybrid post-quantum VPN in Rust"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

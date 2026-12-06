@@ -1,0 +1,12 @@
+server = "127.0.0.1:58321"
+server_ek_b64 = "<base64url 1184 bytes from: kestrel --genkey>"
+sni = "cloudflare.com"
+tun_name = "kestrel0"
+tun_ip = "10.0.0.2"
+tun_ip6 = "fd00:6b65:7374::2"
+assign_ip_from_server = true
+allowed_ips = ["0.0.0.0/0", "::/0"]
+brutal_mbps = 200
+udp_port_range = [30000, 40000]        # must match server range
+auto_route = true                      # split routes + kill-switch rollback
+fallback_addr = "cloudflare.com:443"

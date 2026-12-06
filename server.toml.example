@@ -1,0 +1,11 @@
+listen = "0.0.0.0:58321"
+fallback_addr = "cloudflare.com:443"   # or "auto" to use the probe's SNI
+sni = "cloudflare.com"
+server_seed_hex = "<64 hex bytes from: kestrel --genkey>"
+tun_name = "kestrel0"
+tun_ip = "10.0.0.1"
+tun_ip6 = "fd00:6b65:7374::1"
+allowed_ips = ["10.0.0.0/24", "fd00:6b65:7374::/64"]
+brutal_mbps = 200
+udp_port_range = [30000, 40000]        # remove or set to one port to disable
+auto_route = true                      # forwarding + nftables kestrel_nat

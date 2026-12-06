@@ -1,0 +1,96 @@
+name: test-and-release
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: test + clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo test --workspace
+        run: cargo test --workspace --locked
+      - name: cargo clippy --workspace --all-targets
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  build:
+    name: build ${{ matrix.target }}
+    needs: check
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-gnu
+          - aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - uses: taiki-e/install-action@cross
+      - name: Build release binaries
+        run: cross build --release --locked --target ${{ matrix.target }} -p kestrel-cli --bins
+      - name: Package
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$VERSION"
+          [[ "$version" == v* ]] || version="v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          out="kestrel-${version}-linux-${TARGET/x86_64-unknown-linux-gnu/x86_64}"
+          out="${out/aarch64-unknown-linux-gnu/aarch64}"
+          stage="dist/$out"
+          mkdir -p "$stage"
+          cp "target/$TARGET/release/kestrel" "target/$TARGET/release/kestreld" "$stage/"
+          cp LICENSE README.md SPEC.md server.toml.example client.toml.example "$stage/"
+          cp deploy/kestreld.service "$stage/"
+          tar -czf "$out.tar.gz" -C dist "$out"
+          sha256sum "$out.tar.gz" > "$out.sha256"
+          printf 'ARTIFACT=%s\n' "$out" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kestrel-linux-${{ matrix.target }}
+          path: |
+            *.tar.gz
+            *.sha256
+          if-no-files-found: error
+
+  release:
+    name: publish GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/*.tar.gz
+            artifacts/*.sha256

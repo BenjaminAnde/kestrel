@@ -1,0 +1,342 @@
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::BytesMut;
+use clap::Parser;
+use kestrel_cli::{
+    build_allowed, load_server, make_assign_frame, seed_from_hex, stealth_config, RouteGuard,
+};
+use kestrel_crypto::{alloc, KemKeypair};
+use kestrel_tun::OsTun;
+use kestrel_transport::{
+    migrate_aad, parse_header, spawn_tcp_reader, write_tcp_frame, ServerTransport, TcpMsg,
+};
+use tokio::io::AsyncWriteExt;
+use tokio::net::tcp::OwnedWriteHalf;
+use tokio::net::TcpListener;
+
+const PEER_TTL: Duration = Duration::from_secs(180);
+
+struct NftGuard { table: &'static str }
+impl NftGuard {
+    fn apply(table: &'static str, config: &str) -> Result<Self, String> {
+        let mut child = Command::new("nft").args(["-f", "-"]).stdin(Stdio::piped()).spawn()
+            .map_err(|e| e.to_string())?;
+        if let Some(mut stdin) = child.stdin.take() { let _ = stdin.write_all(config.as_bytes()); }
+        let status = child.wait().map_err(|e| e.to_string())?;
+        if !status.success() { return Err(format!("nft -f failed for {table}")); }
+        Ok(Self { table })
+    }
+    fn hop(base_port: u16, range: [u16; 2]) -> Result<Self, String> {
+        let lo = range[0].min(range[1]);
+        let hi = range[0].max(range[1]);
+        let config = format!(
+            "table inet kestrel_hop {{\n  chain prerouting {{\n    type nat hook prerouting priority -100 ;\n    udp dport {}-{} redirect to :{}\n  }}\n}}\n",
+            lo, hi, base_port
+        );
+        Self::apply("kestrel_hop", &config)
+    }
+}
+impl Drop for NftGuard {
+    fn drop(&mut self) { let _ = Command::new("nft").args(["delete", "table", "inet", self.table]).status(); }
+}
+
+#[derive(Parser)]
+struct Args {
+    #[arg(long, default_value = "server.toml")] config: String,
+    #[arg(long)] auto_route: bool,
+}
+
+fn die<E: std::fmt::Debug>(e: E) -> ! { eprintln!("kestreld: {e:?}"); std::process::exit(1) }
+
+fn note_drop(_counter: &AtomicUsize, _msg: &str) {}
+
+fn random_conn_id() -> Result<u64, String> {
+    let mut b = [0u8; 8];
+    getrandom::fill(&mut b).map_err(|e| e.to_string())?;
+    Ok(u64::from_be_bytes(b) | 1)
+}
+
+fn assign_v6(ip: Ipv4Addr) -> Ipv6Addr {
+    let last = ip.octets()[3] as u16;
+    Ipv6Addr::new(0xfd00, 0x6b65, 0x7374, 0, 0, 0, 0, last)
+}
+
+fn alloc_ip(base: Ipv4Addr, used: &HashMap<Ipv4Addr, u64>) -> Option<Ipv4Addr> {
+    let oct = base.octets();
+    for last in 2u8..=254 {
+        let ip = Ipv4Addr::new(oct[0], oct[1], oct[2], last);
+        if !used.contains_key(&ip) { return Some(ip); }
+    }
+    None
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
+async fn main() {
+    let args = Args::parse();
+    
+    let mut cfg = match load_server(&args.config) { Ok(v) => v, Err(e) => die(e) };
+    if args.auto_route { cfg.auto_route = true; }
+    let bind: std::net::SocketAddr = match cfg.listen.parse() { Ok(v) => v, Err(e) => die(e) };
+
+    let seed = match seed_from_hex(&cfg.server_seed_hex) { Ok(v) => v, Err(e) => die(e) };
+    let kp = match KemKeypair::from_seed(seed) { Ok(v) => v, Err(e) => die(e) };
+    let base_ip = match cfg.tun_ip.parse::<Ipv4Addr>() { Ok(v) => v, Err(e) => die(e) };
+    let base_ip6 = match cfg.tun_ip6.parse::<Ipv6Addr>() { Ok(v) => v, Err(e) => die(e) };
+    let ek = kp.ek.clone();
+    let stealth_cfg = stealth_config(&cfg.sni, &cfg.fallback_addr);
+    let stealth = Arc::new(kestrel_stealth::StealthServer::new(kp, stealth_cfg));
+    let mut server_transport = match ServerTransport::new(bind) { Ok(v) => v, Err(e) => die(e) };
+    server_transport.set_header_key(blake3::derive_key("kestrel-hdr", &ek));
+    let transport = Arc::new(tokio::sync::Mutex::new(server_transport));
+    let _hop_nft = match cfg.udp_port_range {
+        Some(r) => match NftGuard::hop(bind.port(), r) { Ok(g) => Some(g), Err(e) => { eprintln!("nft port hop: {e}"); None } },
+        None => None,
+    };
+    let allowed = Arc::new(match build_allowed(&cfg.allowed_ips, 0) { Ok(v) => v, Err(e) => die(e) });
+    let device = match OsTun::create_with_addr(&cfg.tun_name, &cfg.tun_ip) { Ok(v) => v, Err(e) => die(e) };
+    if let Err(e) = device.reconfigure_v6(base_ip6) { die(e); }
+    if let Err(e) = device.add_routes(&cfg.allowed_ips) { die(e); }
+    let tun = Arc::new(device);
+    let assigned: Arc<Mutex<HashMap<Ipv4Addr, u64>>> = Arc::new(Mutex::new(HashMap::new()));
+    type Writer = Arc<tokio::sync::Mutex<OwnedWriteHalf>>;
+    let tcp_writers: Arc<Mutex<HashMap<u64, Writer>>> = Arc::new(Mutex::new(HashMap::new()));
+    let drops = Arc::new(AtomicUsize::new(0));
+
+    let t_udp = transport.clone();
+    let a_udp = allowed.clone();
+    let io_udp = tun.clone();
+    let tr_udp = transport.clone();
+    let d_udp = drops.clone();
+    let assigned_udp = assigned.clone();
+    tokio::spawn(async move {
+        loop {
+            let mut b = BytesMut::with_capacity(2048);
+            b.resize(2048, 0);
+            let sock = t_udp.lock().await.socket();
+            if let Ok((n, from)) = sock.recv_from(&mut b).await {
+                let raw = match b.get(..n).map(|v| v.to_vec()) { Some(v) => v, None => continue };
+                if let Some(h) = ServerTransport::is_probe(&raw) {
+                    let adopted = match assigned_udp.lock() {
+                        Ok(m) => m.iter().find(|(_, v)| **v == h.conn_id).map(|(k, _)| *k),
+                        Err(_) => None,
+                    };
+                    if let Some(ip) = adopted {
+                        a_udp.add_host(IpAddr::V4(ip), h.conn_id);
+                        
+                    }
+                    let reply = { t_udp.lock().await.build_probe_reply(h) };
+                    if let Some(dg) = reply { let _ = sock.send_to(&dg, from).await; }
+                    continue;
+                }
+                let handled = { t_udp.lock().await.handle_datagram(&raw, from) };
+                match handled {
+                    Ok(Some((cid, _, plain))) => {
+                        { t_udp.lock().await.touch(cid); }
+                        let ok = a_udp.allows_in(&plain, cid);
+                        
+                        if !ok {
+                            note_drop(&d_udp, "allowed_ips rejected inbound packet");
+                            continue;
+                        }
+                        if let Err(e) = io_udp.send_packet(&plain).await {
+                            note_drop(&d_udp, &format!("tun write failed: {e:?}"));
+                        }
+                    }
+                    Ok(None) => {
+                        match parse_header(&raw) {
+                            None => note_drop(&d_udp, "bad UDP header"),
+                            Some(h) if !t_udp.lock().await.contains(h.conn_id) => {
+                                note_drop(&d_udp, &format!("unknown conn_id {:#x} flags={:#x}", h.conn_id, h.flags));
+                            }
+                            Some(h) => note_drop(&d_udp, &format!("peer {:#x} found but no plaintext (FEC/replay)", h.conn_id)),
+                        }
+                    }
+                    Err(e) => note_drop(&d_udp, &format!("AEAD/replay/parse failed: {e:?}")),
+                }
+            }
+            if tr_udp.lock().await.inactive_since(PEER_TTL).len() > 64 { tokio::time::sleep(Duration::from_millis(5)).await; }
+        }
+    });
+
+    let t_out = transport.clone();
+    let a_out = allowed.clone();
+    let io_block = tun.clone();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    tokio::spawn(async move {
+        let mut b = BytesMut::with_capacity(2048);
+        b.resize(2048, 0);
+        loop {
+            match io_block.recv_packet(&mut b).await {
+                Ok(n) if n > 0 && let Some(p) = b.get(..n).map(|v| v.to_vec()) => {
+                    if tx.send(p).await.is_err() { break; }
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+    });
+    let writers_out = tcp_writers.clone();
+    tokio::spawn(async move {
+        while let Some(p) = rx.recv().await {
+            let cid = match a_out.route_out(&p) {
+                Some(v) => v,
+                None => {  continue; }
+            };
+            
+            let writer = { writers_out.lock().ok().and_then(|m| m.get(&cid).cloned()) };
+            if let Some(w) = writer {
+                // Ответ идёт через TCP-фоллбэк этого пира.
+                let sess = { t_out.lock().await.session(cid) };
+                let sess = match sess { Some(v) => v, None => continue };
+                let mut b = alloc(p.len());
+                if let Some(dst) = b.get_mut(kestrel_crypto::HEADROOM..) { dst.copy_from_slice(&p); }
+                let (seq, ct) = {
+                    let mut s = match sess.lock() { Ok(v) => v, Err(_) => continue };
+                    let seq = s.tx_seq();
+                    let aad = seq.to_be_bytes();
+                    if s.seal(&aad, &mut b).is_err() { continue; }
+                    (seq, match b.get(kestrel_crypto::HEADROOM..) { Some(v) => v.to_vec(), None => continue })
+                };
+                let mut wg = w.lock().await;
+                if let Err(e) = write_tcp_frame(&mut *wg, cid, seq, &ct).await { eprintln!("tcp reply: {e:?}"); }
+            } else {
+                let g = t_out.lock().await;
+                if let Err(e) = g.send(cid, &p).await { eprintln!("udp reply: {e:?}"); }
+            }
+        }
+    });
+
+    let t_idle = transport.clone();
+    let a_idle = allowed.clone();
+    let assigned_idle = assigned.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            tick.tick().await;
+            let inactive = { t_idle.lock().await.inactive_since(PEER_TTL) };
+            for cid in inactive {
+                t_idle.lock().await.remove(cid);
+                if let Ok(mut map) = assigned_idle.lock() {
+                    let ips: Vec<Ipv4Addr> = map.iter().filter(|(_, v)| **v == cid).map(|(k, _)| *k).collect();
+                    for ip in ips { map.remove(&ip); a_idle.remove_host(&IpAddr::V4(ip), cid); }
+                }
+            }
+        }
+    });
+
+    let _route_guard = if cfg.auto_route {
+        let mut g = RouteGuard::empty();
+        if let Err(e) = g.apply_server() { eprintln!("auto-route: {e}"); }
+        Some(g)
+    } else { None };
+    let listener = match TcpListener::bind(bind).await { Ok(v) => v, Err(e) => die(e) };
+    let assigned_tcp = assigned.clone();
+    println!("kestreld listening on {bind} (multi-peer, ttl={:?})", PEER_TTL);
+    loop {
+        let (stream, _) = match listener.accept().await { Ok(v) => v, Err(_) => continue };
+        
+        let h = stealth.clone();
+        let t = transport.clone();
+        let a = allowed.clone();
+        let io = tun.clone();
+        let tun_route = tun.clone();
+        let assigned_c = assigned_tcp.clone();
+        let d_tcp = drops.clone();
+        let writers_tcp = tcp_writers.clone();
+        tokio::spawn(async move {
+            let (hs, mut stream) = match h.handle(stream).await { Ok(v) => v, Err(_) => return };
+            let _ = stream.set_nodelay(true);
+            let hs = match hs { Some(v) => v, None => return };
+            let cid = match random_conn_id() { Ok(v) if !t.lock().await.contains(v) => v, _ => return };
+            let ip = {
+                let used = match assigned_c.lock() { Ok(v) => v, Err(_) => return };
+                match alloc_ip(base_ip, &used) { Some(v) => v, None => return }
+            };
+            if let Err(e) = assigned_c.lock() { let _ = e; return; }
+            if let Ok(mut used) = assigned_c.lock() { used.insert(ip, cid); }
+            a.add_host(IpAddr::V4(ip), cid);
+            a.add_host(IpAddr::V6(assign_v6(ip)), cid);
+            if let Err(e) = tun_route.add_routes(&[format!("{ip}/32")]) { eprintln!("tun route: {e:?}"); }
+
+            let mut sess = hs.accepted.session;
+            let ip6 = assign_v6(ip);
+            let frame = match make_assign_frame(&mut sess, cid, ip, ip6) { Ok(v) => v, Err(e) => die(e) };
+            if stream.write_all(&frame).await.is_err() { return; }
+            if stream.flush().await.is_err() { return; }
+            if let Ok(addr) = stream.peer_addr() { t.lock().await.register(cid, addr, sess); }
+            
+            println!("peer {cid:#x} -> {ip}");
+
+            let shared = match t.lock().await.session(cid) { Some(v) => v, None => return };
+            let (r, w) = stream.into_split();
+            if let Ok(mut m) = writers_tcp.lock() { m.insert(cid, Arc::new(tokio::sync::Mutex::new(w))); }
+            
+            let mut rx = spawn_tcp_reader(r);
+            let started = Instant::now();
+            while let Some(msg) = rx.recv().await {
+                if let TcpMsg::Migration(mcid, mseq, mct) = msg {
+                    
+                    let mut mbuf = BytesMut::from(mct.as_slice());
+                    let maad = migrate_aad(mcid, mseq);
+                    let ok = match shared.lock() { Ok(mut s) => s.open_raw(mseq, &maad, &mut mbuf).is_ok(), Err(_) => false };
+                    if !ok {
+                        note_drop(&d_tcp, &format!("migration AEAD failed seq={}", mseq));
+                        break;
+                    }
+                    let old_cid = mbuf.get(..8)
+                        .and_then(|v| v.try_into().ok())
+                        .map(u64::from_be_bytes);
+                    if let Some(old_cid) = old_cid {
+                        let adopted = match assigned_c.lock() {
+                            Ok(m) => m.iter().find(|(_, v)| **v == old_cid).map(|(k, _)| *k),
+                            Err(_) => None,
+                        };
+                        if let Some(ip) = adopted {
+                            a.add_host(IpAddr::V4(ip), cid);
+                            a.add_host(IpAddr::V6(assign_v6(ip)), cid);
+                            if let Err(e) = tun_route.add_routes(&[format!("{ip}/32")]) { eprintln!("tun route: {e:?}"); }
+                            
+                        } else {
+                            note_drop(&d_tcp, &format!("migration old_cid={:#x} has no assigned IP", old_cid));
+                        }
+                    }
+                    continue;
+                }
+                if let TcpMsg::Frame(fr) = msg {
+                    
+                    let mut full = BytesMut::with_capacity(kestrel_crypto::HEADROOM + fr.ciphertext.len());
+                    full.resize(kestrel_crypto::HEADROOM, 0);
+                    full.extend_from_slice(&fr.ciphertext);
+                    let ok = match shared.lock() { Ok(mut s) => s.open(fr.seq, &fr.seq.to_be_bytes(), &mut full).is_ok(), Err(_) => false };
+                    if !ok {
+                        note_drop(&d_tcp, &format!("tcp AEAD/replay failed seq={}", fr.seq));
+                        break;
+                    }
+                    let plain = full.get(kestrel_crypto::HEADROOM..).unwrap_or_default().to_vec();
+                    let ok = a.allows_in(&plain, cid);
+                    
+                    if !ok {
+                        note_drop(&d_tcp, "tcp allowed_ips rejected inbound packet");
+                        continue;
+                    }
+                    if let Err(e) = io.send_packet(&plain).await {
+                        note_drop(&d_tcp, &format!("tcp tun write failed: {e:?}"));
+                    }
+                    t.lock().await.touch(cid);
+                    if started.elapsed() > PEER_TTL { break; }
+                }
+            }
+            
+            if let Ok(mut m) = writers_tcp.lock() { m.remove(&cid); }
+            
+        });
+    }
+}
