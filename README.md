@@ -24,7 +24,7 @@ site for active probers.
 | Port hopping | **BLAKE3, 45 s slots** | — | — | — |
 | Loss recovery | **XOR-FEC (8+1) + TCP failover** | retransmission | retransmission | retransmission |
 | Dual stack | IPv4 + IPv6 assign frame | IPv6 supported | IPv6 supported | IPv6 supported |
-| Rust code size | **2 745 LoC** | ~4 000 (C) | fork of WG | large (Go) |
+| Rust code size | **4 725 LoC** | ~4 000 (C) | fork of WG | large (Go) |
 | Memory safety | **`#![forbid(unsafe_code)]`** | C | C | Go GC |
 
 ## 5 layers of DPI defense
@@ -103,8 +103,8 @@ push/PR and builds the release artifacts from the tag.
 
 * Every crate begins with **`#![forbid(unsafe_code)]`**.
 * No `.unwrap()`, `.expect()`, `todo!()` or `unimplemented!()` in the codebase.
-* **2 745 LoC total** (2 696 across the five crates + 49 fuzz targets) — well
-  under the **5 000 LoC** budget.
+* **4 725 Rust LoC total** (3 456 production + 1 214 tests + 55 fuzz) — under
+  the **5 000 LoC** budget. Code size is strictly checked with `tokei` in CI.
 
 Fuzz targets live in the excluded `fuzz/` workspace (`fuzz_client_hello`,
 `fuzz_data_frame`, `fuzz_udp_packet`).
