@@ -27,6 +27,8 @@ jobs:
         run: cargo test --workspace --locked
       - name: cargo clippy --workspace --all-targets
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: fuzz targets compile
+        run: cargo check --manifest-path fuzz/Cargo.toml --bins
       - uses: taiki-e/install-action@71d339ebf191fcbc3d49cd04b9484a4261f29975 # v2.62.9
         with:
           tool: tokei

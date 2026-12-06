@@ -6,7 +6,7 @@ use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     let _ = parse_header(data);
-    let _ = ServerTransport::is_probe(data);
+    let _ = ServerTransport::is_probe(data, &[0u8; 32]);
     let _ = extract_addrs(data);
     let mut dec = FecDecoder::default();
     let seq = data.first().copied().unwrap_or(0) as u64;
