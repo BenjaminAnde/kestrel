@@ -177,7 +177,17 @@ pub fn open(cipher: &Cipher, salt: &[u8; 16], seq: u64, aad: &[u8], buf: &mut By
 pub struct ReplayWindow { last: u64, bits: [u64; 32] }
 
 impl ReplayWindow {
-    pub fn accept(&mut self, seq: u64) -> bool {
+    /// Read-only membership test. Nothing here consumes a sequence number.
+    pub fn check(&self, seq: u64) -> bool {
+        if seq > self.last { return true; }
+        let diff = self.last - seq;
+        if diff >= 2048 { return false; }
+        let d = diff as usize;
+        self.bits.get(d / 64).copied().unwrap_or(0) & (1u64 << (d % 64)) == 0
+    }
+
+    /// Advance the window. Call only after the AEAD tag has verified.
+    pub fn commit(&mut self, seq: u64) {
         if seq > self.last {
             let diff = seq - self.last;
             if diff >= 2048 {
@@ -194,19 +204,19 @@ impl ReplayWindow {
                     }
                     self.bits[w] <<= b;
                 }
-                for b in self.bits.iter_mut().take(w) { *b = 0; }
+                for word in self.bits.iter_mut().take(w) { *word = 0; }
             }
             self.last = seq;
-            self.bits[0] |= 1;
-            return true;
         }
         let diff = self.last - seq;
-        if diff >= 2048 { return false; }
+        if diff >= 2048 { return; }
         let d = diff as usize;
-        let mask = 1u64 << (d % 64);
-        let word = &mut self.bits[d / 64];
-        if *word & mask != 0 { return false; }
-        *word |= mask;
+        if let Some(word) = self.bits.get_mut(d / 64) { *word |= 1u64 << (d % 64); }
+    }
+
+    pub fn accept(&mut self, seq: u64) -> bool {
+        if !self.check(seq) { return false; }
+        self.commit(seq);
         true
     }
 }
@@ -231,14 +241,18 @@ impl Session {
     }
 
     pub fn open(&mut self, seq: u64, aad: &[u8], buf: &mut BytesMut) -> Result<(), CryptoError> {
-        if !self.rx.accept(seq) { return Err(CryptoError::Replay); }
-        open(&self.cipher_rx, &self.salt_rx, seq, aad, buf)
+        if !self.rx.check(seq) { return Err(CryptoError::Replay); }
+        open(&self.cipher_rx, &self.salt_rx, seq, aad, buf)?;
+        self.rx.commit(seq);
+        Ok(())
     }
 
     /// Decrypt a buffer whose ciphertext starts at index 0.
     pub fn open_raw(&mut self, seq: u64, aad: &[u8], buf: &mut BytesMut) -> Result<(), CryptoError> {
-        if !self.rx.accept(seq) { return Err(CryptoError::Replay); }
-        open0(&self.cipher_rx, &self.salt_rx, seq, aad, buf)
+        if !self.rx.check(seq) { return Err(CryptoError::Replay); }
+        open0(&self.cipher_rx, &self.salt_rx, seq, aad, buf)?;
+        self.rx.commit(seq);
+        Ok(())
     }
 
     pub fn tx_seq(&self) -> u64 { self.tx_seq }
@@ -413,6 +427,24 @@ mod tests {
         assert!(!w.accept(500));
         assert!(w.accept(3000));
         assert!(!w.accept(2));
+    }
+
+    #[test]
+    fn replay_window_rejects_forged_seq() {
+        let kp = KemKeypair::generate();
+        let offer = ok(client_offer(&kp.ek));
+        let acc = ok(server_accept(&kp, &offer.x_pk, &offer.kem_ct));
+        let mut client = ok(client_finish(offer, &acc.x_pk));
+        let mut server = acc.session;
+        let mut b = alloc(8);
+        if let Some(p) = b.get_mut(HEADROOM..) { p.copy_from_slice(b"legit123"); }
+        let seq = ok(client.seal(b"aad", &mut b));
+        let mut forged = b.clone();
+        let last_index = forged.len() - 1;
+        if let Some(last) = forged.get_mut(last_index) { *last ^= 0xFF; }
+        assert!(server.open(u64::MAX, b"aad", &mut forged).is_err());
+        assert!(server.open(seq, b"aad", &mut b).is_ok());
+        assert_eq!(&b[HEADROOM..], b"legit123");
     }
 
     #[test]
