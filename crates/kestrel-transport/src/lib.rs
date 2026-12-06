@@ -797,7 +797,13 @@ impl ClientTransport {
             eprintln!("[CLI] sending UDP probe to {}:{} (slot={})",
                 dest.ip(), dest.port(), self.hopper.slot);
         }
-        let sock = self.hopper.active().ok_or(TransportError::Length)?;
+        // Probe from the primary socket that recv_once() always polls: using
+        // hopper.active() may pick a different local port than the reader sees.
+        let sock = self.hopper.socks.first().cloned().ok_or(TransportError::Length)?;
+        if self.verbose {
+            let src = sock.local_addr().map(|a| a.port()).unwrap_or(0);
+            eprintln!("[CLI] probe source port {src}");
+        }
         for _ in 0..3 {
             let mut b = alloc(0);
             let seq = {
@@ -1218,13 +1224,19 @@ mod tests {
         srv.register(cid, c_addr, server_s);
         // Simulate a 60 s TCP fallback: the cached slot is long expired.
         c.hopper.slot = 0;
+        c.hopper.active = 2; // a hop changed the active index during fallback
         c.server_udp = SocketAddr::new(srv_addr.ip(), derive_hop_port(&secret, 0, range));
         c.udp_session = Some(c.session.clone());
+        let probe_src = match c.hopper.socks.first().and_then(|s| s.local_addr().ok()) {
+            Some(v) => v,
+            None => panic!("probe socket"),
+        };
 
         ok(c.send_probes().await);
         assert_eq!(c.server_udp.port(), port);
         let mut buf = BytesMut::with_capacity(2048);
         let (n, from) = ok(srv.recv_from(&mut buf).await);
+        assert_eq!(from.port(), probe_src.port());
         let raw = match buf.get(..n).map(|v| v.to_vec()) { Some(v) => v, None => panic!("short") };
         let hdr = match srv.check_probe(&raw) { Some(v) => v, None => panic!("probe rejected") };
         ok(srv.reply_probe(hdr, from).await);
