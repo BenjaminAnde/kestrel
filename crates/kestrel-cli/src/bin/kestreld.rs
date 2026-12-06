@@ -11,7 +11,7 @@ use bytes::BytesMut;
 use clap::Parser;
 use kestrel_cli::{
     blocked_packet, build_allowed, cid_tag, decode_psk, load_server, make_assign_frame,
-    seed_from_hex, stealth_config, terminated, RouteGuard,
+    IpReservation, seed_from_hex, stealth_config, terminated, RouteGuard,
 };
 use kestrel_crypto::{alloc, KemKeypair};
 use kestrel_tun::OsTun;
@@ -283,9 +283,7 @@ async fn main() {
                     None => return,
                 }
             };
-            a.add_host(IpAddr::V4(ip), cid);
-            a.add_host(IpAddr::V6(assign_v6(ip)), cid);
-            if let Err(e) = tun_route.add_routes(&[format!("{ip}/32")]) { eprintln!("tun route: {e:?}"); }
+            let mut res = IpReservation { committed: false, ip, ip6: assign_v6(ip), cid, used: assigned_c.clone(), allowed: a.clone() };
 
             let mut sess = hs.accepted.session;
             let ip6 = assign_v6(ip);
@@ -295,7 +293,10 @@ async fn main() {
             };
             // Register before writing so an interrupted handshake is already
             // owned by the idle reaper and its address/IP cannot leak.
-            if let Ok(addr) = stream.peer_addr() { t.lock().await.register(cid, addr, sess); }
+            if let Ok(addr) = stream.peer_addr() { t.lock().await.register(cid, addr, sess); res.committed = true; }
+            a.add_host(IpAddr::V4(ip), cid);
+            a.add_host(IpAddr::V6(ip6), cid);
+            if let Err(e) = tun_route.add_routes(&[format!("{ip}/32")]) { eprintln!("tun route: {e:?}"); }
             if stream.write_all(&frame).await.is_err() { return; }
             if stream.flush().await.is_err() { return; }
 

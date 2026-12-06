@@ -40,6 +40,10 @@ pub fn blocked_packet(p: &[u8]) -> bool {
     dst.map(is_forbidden_dst).unwrap_or(false)
 }
 
+type UsedIps = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<Ipv4Addr, u64>>>;
+pub struct IpReservation { pub committed: bool, pub ip: Ipv4Addr, pub ip6: Ipv6Addr, pub cid: u64, pub used: UsedIps, pub allowed: std::sync::Arc<AllowedIps> }
+impl Drop for IpReservation { fn drop(&mut self) { if !self.committed { if let Ok(mut m) = self.used.lock() { m.remove(&self.ip); } self.allowed.remove_host(&IpAddr::V4(self.ip), self.cid); self.allowed.remove_host(&IpAddr::V6(self.ip6), self.cid); } } }
+
 pub async fn terminated(sig: &mut Option<tokio::signal::unix::Signal>) {
     match sig { Some(s) => { let _ = s.recv().await; } None => std::future::pending::<()>().await }
 }
@@ -427,6 +431,13 @@ mod tests {
         assert!(!is_forbidden_dst(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7))));
     }
 
+    #[test]
+    fn ip_reservation_releases_uncommitted_ip() {
+        let used = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::from([(Ipv4Addr::LOCALHOST, 7u64)])));
+        let a = std::sync::Arc::new(AllowedIps::new());
+        let r = IpReservation { committed: false, ip: Ipv4Addr::LOCALHOST, ip6: Ipv6Addr::LOCALHOST, cid: 7, used: used.clone(), allowed: a }; drop(r);
+        assert_eq!(used.lock().map(|m| m.len()).unwrap_or(99), 0);
+    }
     #[test]
     fn route_guard_undo_uses_route_del() {
         let undo = undo_args(&["ip", "route", "replace", "0.0.0.0/1", "dev", "tun0"]);
