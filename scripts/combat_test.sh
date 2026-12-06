@@ -84,12 +84,23 @@ ping_check() {
   fi
 }
 
+kill_ns_pids() {
+  local ns="$1" p
+  for p in $(ip netns pids "$ns" 2>/dev/null); do kill -TERM "$p" 2>/dev/null || true; done
+  sleep 0.5
+  for p in $(ip netns pids "$ns" 2>/dev/null); do kill -KILL "$p" 2>/dev/null || true; done
+}
+
 cleanup() {
   stop_capture
   collect_diagnostics
   for p in "$CLI_PID" "$SRV_PID" "$DECOY_PID"; do
     if [ -n "$p" ]; then kill -INT "$p" 2>/dev/null || true; kill "$p" 2>/dev/null || true; fi
   done
+  # Deleting a netns does NOT kill processes already inside it: stale clients
+  # from earlier runs keep probing and steal the Pong. Kill them explicitly.
+  kill_ns_pids "$CNS"
+  kill_ns_pids "$SNS"
   ip netns del "$SNS" 2>/dev/null || true
   ip netns del "$CNS" 2>/dev/null || true
 }

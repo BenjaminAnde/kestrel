@@ -28,8 +28,6 @@ const SOCK_BUF: usize = 4 * 1024 * 1024;
 const HOP_INTERVAL: Duration = Duration::from_secs(45);
 const SILENCE_LIMIT: Duration = Duration::from_millis(1500);
 
-type RecvResult = Option<Result<Result<(usize, SocketAddr), std::io::Error>, tokio::time::error::Elapsed>>;
-
 #[derive(Debug)]
 pub enum TransportError {
     Io(std::io::Error),
@@ -496,6 +494,25 @@ impl ClientTransport {
     pub fn udp_blocked(&self) -> bool { self.udp_blocked }
     pub fn set_header_key(&mut self, key: [u8; 32]) { self.hdr_key = key; }
     pub fn set_verbose(&mut self, verbose: bool) { self.verbose = verbose; }
+    /// Local UDP port used by data, probes and Pong reception alike.
+    pub fn probe_source_port(&self) -> u16 {
+        self.hopper.socks.first().and_then(|s| s.local_addr().ok()).map(|a| a.port()).unwrap_or(0)
+    }
+    /// Fresh UDP socket after a firewall unblock, in case the kernel cached EPERM.
+    pub fn rebind_primary_socket(&mut self) {
+        let ip = self.hopper.socks.first().and_then(|s| s.local_addr().ok())
+            .map(|a| a.ip()).unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        let addr = SocketAddr::new(ip, 0);
+        let raw = match socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::DGRAM, Some(socket2::Protocol::UDP)) {
+            Ok(v) => v, Err(_) => return,
+        };
+        if raw.bind(&socket2::SockAddr::from(addr)).is_err() || raw.set_nonblocking(true).is_err() { return; }
+        let std_sock: std::net::UdpSocket = raw.into();
+        if let Ok(new) = UdpSocket::from_std(std_sock) {
+            if let Some(slot) = self.hopper.socks.first_mut() { *slot = Arc::new(new); }
+            if let Some(b) = self.buffers.first_mut() { b.clear(); b.resize(BUF_SIZE, 0); }
+        }
+    }
     /// Install a TCP fallback manually (used by the state-machine integration test).
     pub fn install_tcp_fallback(&mut self, r: tokio::net::tcp::OwnedReadHalf, w: tokio::net::tcp::OwnedWriteHalf) {
         self.tcp_rx = Some(spawn_tcp_reader(r));
@@ -687,35 +704,30 @@ impl ClientTransport {
             self.quality.on_recv();
             return Some(Ok(buf.to_vec()));
         }
-        let mut results: Vec<RecvResult> = Vec::with_capacity(4);
-        for i in 0..4 {
-            if let Some(b) = self.buffers.get_mut(i) {
-                let sock = match self.hopper.socks.get(i).cloned() {
-                    Some(v) => v,
-                    None => return Some(Err(TransportError::Length)),
-                };
-                results.push(Some(tokio::time::timeout(Duration::from_millis(50), sock.recv_from(b)).await));
-            } else {
-                results.push(None);
+        // One socket for the whole session: data, probes and Pong reception
+        // must share the same source port.
+        let raw = {
+            let b = match self.buffers.first_mut() { Some(v) => v, None => return Some(Err(TransportError::Length)) };
+            let sock = match self.hopper.socks.first().cloned() { Some(v) => v, None => return Some(Err(TransportError::Length)) };
+            match tokio::time::timeout(Duration::from_millis(50), sock.recv_from(b)).await {
+                Ok(Ok((n, from))) => match b.get(..n).map(|v| v.to_vec()) {
+                    Some(v) => (v, from),
+                    None => return None,
+                },
+                _ => return None,
             }
-        }
-        for (i, res) in results.iter().enumerate() {
-            if let Some(Ok(Ok((n, from)))) = res {
-                let raw_copy = self.buffers.get(i).and_then(|b| b.get(..*n)).map(|v| v.to_vec());
-                if let Some(raw) = raw_copy
-                    && let Some((hdr, p)) = unmask_header(&raw, &self.hdr_key) {
-                    if self.verbose && hdr.flags != 0 {
-                        eprintln!("[CLI] received packet from {from}, flags={:#x}, len={}", hdr.flags, n);
-                    }
-                    let was_tcp = self.tcp_write.is_some();
-                    match self.process_payload(hdr, p).await {
-                        Ok(Some(out)) => return Some(Ok(out)),
-                        // Empty payload is the Pong sentinel for the main loop.
-                        Ok(None) if was_tcp && self.tcp_write.is_none() => return Some(Ok(Vec::new())),
-                        Ok(None) => {}
-                        Err(e) => return Some(Err(e)),
-                    }
-                }
+        };
+        let (raw, from) = raw;
+        if let Some((hdr, p)) = unmask_header(&raw, &self.hdr_key) {
+            if self.verbose && hdr.flags != 0 {
+                eprintln!("[CLI] received packet from {from}, flags={:#x}, len={}", hdr.flags, raw.len());
+            }
+            let was_tcp = self.tcp_write.is_some();
+            match self.process_payload(hdr, p).await {
+                Ok(Some(out)) => return Some(Ok(out)),
+                Ok(None) if was_tcp && self.tcp_write.is_none() => return Some(Ok(Vec::new())),
+                Ok(None) => {}
+                Err(e) => return Some(Err(e)),
             }
         }
         None

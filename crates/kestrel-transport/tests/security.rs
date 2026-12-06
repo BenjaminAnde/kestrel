@@ -86,6 +86,7 @@ async fn pong_in_tcp_fallback_restores_udp_without_blocking() {
     ok(c.send_probes().await);
     let mut buf = BytesMut::with_capacity(2048);
     let (n, from) = ok(srv.recv_from(&mut buf).await);
+    assert_eq!(from.port(), c.probe_source_port(), "probe source port differs from client log");
     let raw = match buf.get(..n).map(|v| v.to_vec()) { Some(v) => v, None => panic!("short") };
     let hdr = match srv.check_probe(&raw) { Some(v) => v, None => panic!("probe rejected") };
     ok(srv.reply_probe(hdr, from).await);
