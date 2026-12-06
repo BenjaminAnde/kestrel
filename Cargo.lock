@@ -1249,9 +1249,9 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tun"
-version = "0.8.15"
+version = "0.8.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e80aed14c26d59a0463b3d1cd23a3d7ba31fb23103b040267463d649786cf145"
+checksum = "dd3085b1f046f8c9166bcd62c41b30a5415383a2b5b0b0a342709f5000fb5865"
 dependencies = [
  "bytes",
  "cfg-if",
@@ -1265,7 +1265,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "wintun-bindings",
 ]
 
