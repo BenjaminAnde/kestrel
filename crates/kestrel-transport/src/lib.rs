@@ -896,10 +896,10 @@ impl ServerTransport {
         };
         let mut b = alloc(plain.len());
         if let Some(dst) = b.get_mut(HEADROOM..) { dst.copy_from_slice(plain); }
-        let seq = match shared.lock() { Ok(v) => v.tx_seq(), Err(_) => return Err(TransportError::Lock) };
-        let aad = data_aad(UdpHeader { flags: 0, conn_id, seq });
         {
             let mut s = match shared.lock() { Ok(v) => v, Err(_) => return Err(TransportError::Lock) };
+            let seq = s.tx_seq();
+            let aad = data_aad(UdpHeader { flags: 0, conn_id, seq });
             let _ = s.seal(&aad, &mut b)?;
             let off = HEADROOM - HEADER_LEN;
             if let Some(h) = b.get_mut(off..off + HEADER_LEN) { write_header(h, UdpHeader { flags: 0, conn_id, seq })?; }
