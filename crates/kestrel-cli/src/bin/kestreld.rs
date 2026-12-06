@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use bytes::BytesMut;
 use clap::Parser;
 use kestrel_cli::{
-    build_allowed, load_server, make_assign_frame, seed_from_hex, stealth_config, RouteGuard,
+    build_allowed, decode_psk, load_server, make_assign_frame, seed_from_hex, stealth_config, RouteGuard,
 };
 use kestrel_crypto::{alloc, KemKeypair};
 use kestrel_tun::OsTun;
@@ -91,7 +91,8 @@ async fn main() {
     let base_ip = match cfg.tun_ip.parse::<Ipv4Addr>() { Ok(v) => v, Err(e) => die(e) };
     let base_ip6 = match cfg.tun_ip6.parse::<Ipv6Addr>() { Ok(v) => v, Err(e) => die(e) };
     let ek = kp.ek.clone();
-    let stealth_cfg = stealth_config(&cfg.sni, &cfg.fallback_addr);
+    let mut stealth_cfg = stealth_config(&cfg.sni, &cfg.fallback_addr);
+    stealth_cfg.stealth_psk = match decode_psk(&cfg.stealth_psk) { Some(v) => v, None => die("bad stealth_psk") };
     let stealth = Arc::new(kestrel_stealth::StealthServer::new(kp, stealth_cfg));
     let mut server_transport = match ServerTransport::new(bind) { Ok(v) => v, Err(e) => die(e) };
     server_transport.set_header_key(blake3::derive_key("kestrel-hdr", &ek));

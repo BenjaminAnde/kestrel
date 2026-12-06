@@ -8,7 +8,7 @@ hybrid `X25519 + ML-KEM-768` key share; its data plane adds a masked header,
 BLAKE3 port hopping, XOR-FEC (8+1), and transparent fallback to a real decoy
 site for active probers.
 
-> **Status:** v1.0.0 — engineering release, **not independently audited**.
+> **Status:** v1.1.0 — engineering release, **not independently audited**.
 > Wire format: [SPEC.md](SPEC.md). MIT licensed — [LICENSE](LICENSE).
 
 ---
@@ -36,8 +36,9 @@ site for active probers.
 2. **REALITY-style decoy.** A probe that fails the stealth check is relayed
    unchanged to `fallback_addr = "auto"` — i.e. `<sni>:443` — and receives a
    genuine certificate from the real site. No protocol error is ever leaked.
-3. **Stealth tag + replay cache.** A 32-byte `session_id` carries a timestamped,
-   keyed BLAKE3 tag; a 16 384-entry ring cache rejects valid-but-replayed tags
+3. **Stealth tag + replay cache.** A 32-byte `session_id` carries a timestamped
+   BLAKE3 tag keyed by a pre-shared `stealth_psk` (distributed in the URI), not
+   by the public EK; a 16 384-entry ring cache rejects valid-but-replayed tags
    with constant-time comparison and a 90 s TTL.
 4. **Masked data plane.** The 17-byte UDP header is XOR-masked with
    `BLAKE3(server_ek || "kestrel-hdr-mask" || ct[0..16])`, three high-entropy junk
@@ -53,7 +54,7 @@ site for active probers.
 ## One command to deploy a server
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kestrel-vpn/kestrel/v1.0.0/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/kestrel-vpn/kestrel/v1.1.0/scripts/install.sh | sudo bash
 ```
 
 The installer detects `x86_64`/`aarch64`, downloads a verified release tarball
@@ -73,7 +74,7 @@ sudo kestreld --config server.toml                # or deploy/kestreld.service
 ## One command to connect a client
 
 ```bash
-sudo kestrel --uri 'kestrel://<ek>@<vps-ip>:58321?sni=cloudflare.com#kestrel' --auto-route
+sudo kestrel --uri 'kestrel://<ek>:<psk>@<vps-ip>:58321?sni=cloudflare.com#kestrel' --auto-route
 # or: sudo kestrel --config client.toml --auto-route
 ```
 

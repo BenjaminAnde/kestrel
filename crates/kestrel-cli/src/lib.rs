@@ -24,6 +24,7 @@ pub struct ServerConfig {
     pub listen: String,
     pub fallback_addr: String,
     pub sni: String,
+    pub stealth_psk: String,
     pub server_seed_hex: String,
     pub tun_name: String,
     pub tun_ip: String,
@@ -38,6 +39,7 @@ pub struct ServerConfig {
 pub struct ClientConfig {
     pub server: String,
     pub server_ek_b64: String,
+    pub stealth_psk: String,
     pub sni: String,
     pub tun_name: String,
     pub tun_ip: String,
@@ -57,6 +59,14 @@ pub fn decode_ek(s: &str) -> Option<Vec<u8>> {
     STANDARD.decode(s).ok()
 }
 
+pub fn decode_psk(s: &str) -> Option<[u8; 32]> {
+    let raw = hex::decode(s).ok()?;
+    if raw.len() != 32 || raw.iter().all(|b| *b == 0) { return None; }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&raw);
+    Some(out)
+}
+
 pub fn seed_from_hex(s: &str) -> Result<[u8; 64], ConfigError> {
     let raw = hex::decode(s).map_err(|e| ConfigError::Format(e.to_string()))?;
     if raw.len() != 64 { return Err(ConfigError::Length); }
@@ -74,6 +84,7 @@ pub fn validate_server(c: &ServerConfig) -> Result<(), ConfigError> {
         return Err(ConfigError::Format("fallback_addr must be auto, host:port or ip:port".into()));
     }
     let _ = seed_from_hex(&c.server_seed_hex)?;
+    if decode_psk(&c.stealth_psk).is_none() { return Err(ConfigError::Length); }
     let _ = c.tun_ip.parse::<std::net::IpAddr>().map_err(|e| ConfigError::Format(e.to_string()))?;
     if c.allowed_ips.is_empty() { return Err(ConfigError::Format("allowed_ips is empty".into())); }
     Ok(())
@@ -82,6 +93,7 @@ pub fn validate_server(c: &ServerConfig) -> Result<(), ConfigError> {
 pub fn validate_client(c: &ClientConfig) -> Result<(), ConfigError> {
     c.server.parse::<SocketAddr>().map_err(|e| ConfigError::Format(e.to_string()))?;
     if decode_ek(&c.server_ek_b64).map(|v| v.len()) != Some(1184) { return Err(ConfigError::Length); }
+    if decode_psk(&c.stealth_psk).is_none() { return Err(ConfigError::Length); }
     let _ = c.tun_ip.parse::<std::net::IpAddr>().map_err(|e| ConfigError::Format(e.to_string()))?;
     if c.allowed_ips.is_empty() { return Err(ConfigError::Format("allowed_ips is empty".into())); }
     Ok(())
@@ -101,19 +113,23 @@ pub fn load_client(path: &str) -> Result<ClientConfig, ConfigError> {
     Ok(c)
 }
 
-pub struct KeyMaterial { pub seed_hex: String, pub ek_b64: String, pub uri: String }
+pub struct KeyMaterial { pub seed_hex: String, pub ek_b64: String, pub psk_hex: String, pub uri: String }
 
 pub fn genkey(host: &str, port: u16, sni: &str) -> Result<KeyMaterial, ConfigError> {
     let mut seed = [0u8; 64];
+    let mut psk = [0u8; 32];
     getrandom::fill(&mut seed).map_err(|_| ConfigError::Format("RNG failed".into()))?;
+    getrandom::fill(&mut psk).map_err(|_| ConfigError::Format("RNG failed".into()))?;
     let kp = kestrel_crypto::KemKeypair::from_seed(seed)?;
     let ek = URL_SAFE_NO_PAD.encode(&kp.ek);
-    let uri = format!("kestrel://{}@{}:{}?sni={}#kestrel", ek, host, port, sni);
-    Ok(KeyMaterial { seed_hex: hex::encode(seed), ek_b64: ek, uri })
+    let psk_hex = hex::encode(psk);
+    let uri = format!("kestrel://{}:{}@{}:{}?sni={}#kestrel", ek, psk_hex, host, port, sni);
+    Ok(KeyMaterial { seed_hex: hex::encode(seed), ek_b64: ek, psk_hex, uri })
 }
 
 pub struct ConnectionUri {
     pub ek_b64: String,
+    pub psk_hex: String,
     pub host: String,
     pub port: u16,
     pub sni: String,
@@ -125,6 +141,8 @@ impl ConnectionUri {
     pub fn parse(s: &str) -> Result<Self, ConfigError> {
         let rest = s.strip_prefix("kestrel://").ok_or_else(|| ConfigError::Format("missing kestrel://".into()))?;
         let (ek, after) = rest.split_once('@').ok_or_else(|| ConfigError::Format("missing @".into()))?;
+        let (ek, psk_hex) = ek.split_once(':').ok_or_else(|| ConfigError::Format("missing stealth PSK".into()))?;
+        if decode_psk(psk_hex).is_none() { return Err(ConfigError::Length); }
         let (hp, name) = match after.split_once('#') {
             Some((a, n)) => (a, n.to_string()),
             None => (after, "kestrel".to_string()),
@@ -144,7 +162,7 @@ impl ConnectionUri {
                 if k == "mbps" { mbps = v.parse::<f64>().ok(); }
             }
         }
-        Ok(Self { ek_b64: ek.to_string(), host: host.to_string(), port, sni, mbps, name })
+        Ok(Self { ek_b64: ek.to_string(), psk_hex: psk_hex.to_string(), host: host.to_string(), port, sni, mbps, name })
     }
 
     pub fn into_client_config(self, listen: &str) -> ClientConfig {
@@ -152,6 +170,7 @@ impl ConnectionUri {
         ClientConfig {
             server,
             server_ek_b64: self.ek_b64,
+            stealth_psk: self.psk_hex,
             sni: self.sni,
             tun_name: "kestrel0".into(),
             tun_ip: "10.0.0.2".into(),
@@ -335,6 +354,8 @@ impl Drop for RouteGuard {
 
 #[cfg(test)]
 mod tests {
+    const TEST_PSK: [u8; 32] = [3u8; 32];
+
     fn err<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
         match r { Ok(v) => v, Err(e) => panic!("kestrel engine error: {e:?}") }
     }
@@ -362,11 +383,12 @@ mod tests {
         let kp = kestrel_crypto::KemKeypair::generate();
         let ek = kp.ek.clone();
         let cfg = stealth_config("cloudflare.com", "1.1.1.1:443");
+        let cfg = StealthConfig { stealth_psk: TEST_PSK, ..cfg };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
         let (ch, offer) = err(build_client_hello(&ek, &cfg, now));
         let info = match parse_client_hello(&ch) { Some(v) => v, None => panic!("CH parse") };
         let acc = err(server_accept(&kp, &info.x_pk, &info.kem_ct));
-        let conf = server_confirm(&stealth_key(&ek), &info.session_id, &acc.x_pk);
+        let conf = server_confirm(&stealth_key(&TEST_PSK), &info.session_id, &acc.x_pk);
         let sh = build_server_hello(&acc.x_pk, &conf);
         let cid = 0x5A5A123456789ABCu64;
         let assigned = Ipv4Addr::new(10, 0, 0, 2);
@@ -397,6 +419,7 @@ mod tests {
         let kp = kestrel_crypto::KemKeypair::generate();
         let ek = kp.ek.clone();
         let cfg = stealth_config("cloudflare.com", "1.1.1.1:443");
+        let cfg = StealthConfig { stealth_psk: TEST_PSK, ..cfg };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
         let (ch, offer) = err(build_client_hello(&ek, &cfg, now));
         let info = match parse_client_hello(&ch) { Some(v) => v, None => panic!("CH parse") };
@@ -413,7 +436,7 @@ mod tests {
             let n = match s.read(&mut hello).await { Ok(v) => v, Err(_) => return };
             let hi = match parse_client_hello(hello.get(..n).unwrap_or_default()) { Some(v) => v, None => return };
             let a = match server_accept(&kp, &hi.x_pk, &hi.kem_ct) { Ok(v) => v, Err(_) => return };
-            let conf = server_confirm(&stealth_key(&kp.ek), &hi.session_id, &a.x_pk);
+            let conf = server_confirm(&stealth_key(&TEST_PSK), &hi.session_id, &a.x_pk);
             if s.write_all(&build_server_hello(&a.x_pk, &conf)).await.is_err() { return; }
             let mut server_session = a.session;
             let assign = match make_assign_frame(&mut server_session, new_cid, new_ip, Ipv6Addr::LOCALHOST) { Ok(v) => v, Err(_) => return };
@@ -458,9 +481,11 @@ mod tests {
         let k = err(genkey("127.0.0.1", 58321, "cloudflare.com"));
         assert_eq!(hex::decode(&k.seed_hex).map(|v| v.len()).ok(), Some(64));
         assert_eq!(decode_ek(&k.ek_b64).map(|v| v.len()), Some(1184));
+        assert!(decode_psk(&k.psk_hex).is_some());
         let u = err(ConnectionUri::parse(&k.uri));
         assert_eq!(u.port, 58321);
         assert_eq!(u.sni, "cloudflare.com");
+        assert_eq!(u.psk_hex, k.psk_hex);
         let c = u.into_client_config("1.1.1.1:443");
         err(validate_client(&c));
     }
@@ -471,11 +496,12 @@ mod tests {
         let kp = kestrel_crypto::KemKeypair::generate();
         let ek = kp.ek.clone();
         let cfg = stealth_config("cloudflare.com", "1.1.1.1:443");
+        let cfg = StealthConfig { stealth_psk: TEST_PSK, ..cfg };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
         let (ch, offer) = err(build_client_hello(&ek, &cfg, now));
         let info = match parse_client_hello(&ch) { Some(v) => v, None => panic!("CH parse") };
         let acc = err(server_accept(&kp, &info.x_pk, &info.kem_ct));
-        let conf = server_confirm(&stealth_key(&ek), &info.session_id, &acc.x_pk);
+        let conf = server_confirm(&stealth_key(&TEST_PSK), &info.session_id, &acc.x_pk);
         let sh = build_server_hello(&acc.x_pk, &conf);
         let shi = match parse_server_hello(&sh) { Some(v) => v, None => panic!("SH parse") };
         let mut client: Session = err(client_finish(offer, &shi.x_pk));

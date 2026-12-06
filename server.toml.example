@@ -1,6 +1,7 @@
 listen = "0.0.0.0:58321"
 fallback_addr = "cloudflare.com:443"   # or "auto" to use the probe's SNI
 sni = "cloudflare.com"
+stealth_psk = "<64 hex bytes from: kestrel --genkey>"
 server_seed_hex = "<64 hex bytes from: kestrel --genkey>"
 tun_name = "kestrel0"
 tun_ip = "10.0.0.1"

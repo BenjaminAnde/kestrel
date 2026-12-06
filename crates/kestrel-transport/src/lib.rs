@@ -964,6 +964,8 @@ mod tests {
     use kestrel_crypto::{client_finish, server_accept, KemKeypair};
     use kestrel_stealth::{build_server_hello, parse_client_hello, server_confirm, stealth_key};
 
+    const TEST_PSK: [u8; 32] = [5u8; 32];
+
     fn pair() -> (Session, Session, Vec<u8>) {
         let kp = KemKeypair::generate();
         let offer = kestrel_crypto::client_offer(&kp.ek).unwrap_or_else(|_| panic!("offer"));
@@ -1066,7 +1068,7 @@ mod tests {
     async fn failover_to_tcp_when_udp_blocked() {
         let kp = KemKeypair::generate();
         let ek = kp.ek.clone();
-        let cfg = StealthConfig::default();
+        let cfg = StealthConfig { stealth_psk: TEST_PSK, ..StealthConfig::default() };
         let listener = ok(tokio::net::TcpListener::bind("127.0.0.1:0").await);
         let tcp_addr = ok(listener.local_addr());
         let cid: u64 = 0xDEADBEEF12345678;
@@ -1076,7 +1078,7 @@ mod tests {
             let mut hello = [0u8; 8192];
             let n = match s.read(&mut hello).await { Ok(v) => v, Err(_) => return };
             let info = match parse_client_hello(hello.get(..n).unwrap_or_default()) { Some(v) => v, None => return };
-            let secret = stealth_key(&kp.ek);
+            let secret = stealth_key(&TEST_PSK);
             let acc = match server_accept(&kp, &info.x_pk, &info.kem_ct) { Ok(v) => v, Err(_) => return };
             let conf = server_confirm(&secret, &info.session_id, &acc.x_pk);
             let sh = build_server_hello(&acc.x_pk, &conf);
@@ -1286,7 +1288,7 @@ mod tests {
             let n = match s.read(&mut hello).await { Ok(v) => v, Err(_) => return };
             let info = match parse_client_hello(hello.get(..n).unwrap_or_default()) { Some(v) => v, None => return };
             let acc = match server_accept(&kp, &info.x_pk, &info.kem_ct) { Ok(v) => v, Err(_) => return };
-            let conf = server_confirm(&stealth_key(&kp.ek), &info.session_id, &acc.x_pk);
+            let conf = server_confirm(&stealth_key(&TEST_PSK), &info.session_id, &acc.x_pk);
             if s.write_all(&build_server_hello(&acc.x_pk, &conf)).await.is_err() { return; }
             let mut sess = acc.session;
             let assign = mock_assign(&mut sess, ca);
@@ -1297,7 +1299,7 @@ mod tests {
             let _ = s;
         });
 
-        let cfg = StealthConfig::default();
+        let cfg = StealthConfig { stealth_psk: TEST_PSK, ..StealthConfig::default() };
         for _ in 0..10 { a.quality.on_sent(); }
         assert!(ok(a.maybe_failover(&ek, &cfg).await));
         assert!(a.on_tcp());

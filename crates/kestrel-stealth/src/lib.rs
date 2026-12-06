@@ -36,6 +36,8 @@ impl From<CryptoError> for StealthError {
 #[derive(Clone, Debug)]
 pub struct StealthConfig {
     pub sni: String,
+    /// Pre-shared 32-byte secret from the connection URI/config (not the public EK).
+    pub stealth_psk: [u8; 32],
     pub alpn: Vec<String>,
     pub fallback_addr: SocketAddr,
     /// `auto`: use the SNI from the unauthenticated ClientHello as `<sni>:443`.
@@ -52,6 +54,7 @@ impl Default for StealthConfig {
     fn default() -> Self {
         Self {
             sni: "cloudflare.com".into(),
+            stealth_psk: [0u8; 32],
             alpn: vec!["h2".into(), "http/1.1".into()],
             fallback_addr: "1.1.1.1:443".parse().unwrap_or_else(|_| SocketAddr::from(([1, 1, 1, 1], 443))),
             fallback_sni: false,
@@ -125,9 +128,11 @@ fn record(typ: u8, ver: u16, hs_type: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Keyed BLAKE3 secret for stealth tags, derived from server ML-KEM ek.
-pub fn stealth_key(server_ek: &[u8]) -> [u8; 32] {
-    blake3::derive_key("Kestrel-stealth/v1", server_ek)
+/// Keyed BLAKE3 secret for stealth tags, derived from the pre-shared stealth PSK.
+/// The public encapsulation key is deliberately NOT an input: knowing the EK
+/// must not let an active prober mint valid session ids.
+pub fn stealth_key(psk: &[u8; 32]) -> [u8; 32] {
+    blake3::derive_key("Kestrel-stealth/v1.1", psk)
 }
 
 pub struct ClientHelloInfo {
@@ -156,7 +161,7 @@ pub fn build_client_hello(server_ek: &[u8], cfg: &StealthConfig, now: u64)
     let mut key_share = Vec::with_capacity(32 + offer.kem_ct.len());
     key_share.extend_from_slice(&offer.x_pk);
     key_share.extend_from_slice(&offer.kem_ct);
-    let sid = make_session_id(&stealth_key(server_ek), now, &key_share)?;
+    let sid = make_session_id(&stealth_key(&cfg.stealth_psk), now, &key_share)?;
     let g1 = grease()?;
     let g2 = grease()?;
     let g3 = grease()?;
@@ -547,7 +552,7 @@ pub struct StealthServer {
 
 impl StealthServer {
     pub fn new(kp: KemKeypair, cfg: StealthConfig) -> Self {
-        let secret = stealth_key(&kp.ek);
+        let secret = stealth_key(&cfg.stealth_psk);
         Self { kp, secret, cache: ReplayCache::default(), cfg }
     }
 
@@ -643,8 +648,10 @@ mod tests {
         match r { Ok(v) => v, Err(e) => panic!("unexpected error: {e:?}") }
     }
 
+    const TEST_PSK: [u8; 32] = [7u8; 32];
+
     fn cfg(fallback: SocketAddr) -> StealthConfig {
-        StealthConfig { fallback_addr: fallback, ..StealthConfig::default() }
+        StealthConfig { fallback_addr: fallback, stealth_psk: TEST_PSK, ..StealthConfig::default() }
     }
 
     #[test]
@@ -683,7 +690,7 @@ mod tests {
             None => panic!("parse_client_hello failed"),
         };
         assert_eq!(info.sni, "cloudflare.com");
-        let secret = stealth_key(&kp.ek);
+        let secret = stealth_key(&TEST_PSK);
         let cache = ReplayCache::default();
         let accepted = match inspect_first_bytes(&ch, &secret, &cache, now) {
             Verdict::Authentic(v) => v,
@@ -721,6 +728,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stealth_tag_is_bound_to_psk_not_to_public_ek() {
+        let kp = KemKeypair::generate();
+        let c = cfg(SocketAddr::from(([127, 0, 0, 1], 1)));
+        let now = now_secs();
+        let (ch, _) = ok(build_client_hello(&kp.ek, &c, now));
+        let cache = ReplayCache::default();
+        let wrong = stealth_key(&[9u8; 32]);
+        assert!(matches!(inspect_first_bytes(&ch, &wrong, &cache, now), Verdict::Fallback));
+        let good = stealth_key(&TEST_PSK);
+        assert!(matches!(inspect_first_bytes(&ch, &good, &cache, now), Verdict::Authentic(_)));
+    }
+
     #[tokio::test]
     async fn slowloris_connection_times_out() {
         let kp = KemKeypair::generate();
@@ -748,8 +768,7 @@ mod tests {
 
     #[test]
     fn property_10k_mutated_packets() {
-        let kp = KemKeypair::generate();
-        let secret = stealth_key(&kp.ek);
+        let secret = stealth_key(&TEST_PSK);
         let cache = ReplayCache::default();
         let mut state = 0x9E3779B97F4A7C15u64;
         for i in 0..10_000usize {

@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Kestrel v1.0.0 — one-liner VPS installer for Linux (x86_64 / aarch64).
+# Kestrel v1.1.0 — one-liner VPS installer for Linux (x86_64 / aarch64).
 #
-#   curl -fsSL https://raw.githubusercontent.com/kestrel-vpn/kestrel/v1.0.0/scripts/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/kestrel-vpn/kestrel/v1.1.0/scripts/install.sh | sudo bash
 #
-# Overrides: KESTREL_REPO=owner/repo KESTREL_VERSION=v1.0.0 KESTREL_HOST=1.2.3.4
+# Overrides: KESTREL_REPO=owner/repo KESTREL_VERSION=v1.1.0 KESTREL_HOST=1.2.3.4
 #            KESTREL_PORT=58321 KESTREL_SNI=cloudflare.com KESTREL_MBPS=200
 set -euo pipefail
 
 REPO="${KESTREL_REPO:-kestrel-vpn/kestrel}"
-VERSION="${KESTREL_VERSION:-v1.0.0}"
+VERSION="${KESTREL_VERSION:-v1.1.0}"
 SNI="${KESTREL_SNI:-cloudflare.com}"
 PORT="${KESTREL_PORT:-58321}"
 MBPS="${KESTREL_MBPS:-200}"
@@ -90,8 +90,19 @@ log "installed kestrel and kestreld into $PREFIX/bin"
 KEY_OUTPUT="$("$PREFIX/bin/kestrel" --genkey --host "$HOST" --port "$PORT" --sni "$SNI")"
 SEED="$(printf '%s\n' "$KEY_OUTPUT" | awk -F' = ' '/^server_seed_hex = /{print $2; exit}')"
 EK="$(printf '%s\n' "$KEY_OUTPUT" | awk -F' = ' '/^server_ek_b64 = /{print $2; exit}')"
+PSK="$(printf '%s\n' "$KEY_OUTPUT" | awk -F' = ' '/^server_stealth_psk_hex = /{print $2; exit}')"
 URI="$(printf '%s\n' "$KEY_OUTPUT" | awk -F' = ' '/^uri = /{print $2; exit}')"
+if [[ -z "${KESTREL_STEALTH_PSK:-}" ]]; then
+    KESTREL_STEALTH_PSK="$PSK"
+fi
+if [[ -n "$KESTREL_STEALTH_PSK" ]]; then
+    PSK="$KESTREL_STEALTH_PSK"
+else
+    PSK="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
+    URI="$(printf '%s' "$URI" | sed "s#^kestrel://\([^@]*\)@#kestrel://\1:${PSK}@#")"
+fi
 [[ "$SEED" =~ ^[0-9a-fA-F]{128}$ ]] || die "failed to generate server_seed_hex"
+[[ "$PSK" =~ ^[0-9a-fA-F]{64}$ ]] || die "failed to generate stealth_psk"
 [[ -n "$EK" && "$URI" == kestrel://* ]] || die "failed to generate connection URI"
 
 # 4. Server configuration: stealth fallback + automatic routing enabled.
@@ -102,6 +113,7 @@ cat >"$CONF_DIR/server.toml" <<EOF
 listen = "0.0.0.0:${PORT}"
 fallback_addr = "auto"          # real TLS certificate of the probed SNI
 sni = "${SNI}"
+stealth_psk = "${PSK}"
 server_seed_hex = "${SEED}"
 tun_name = "kestrel0"
 tun_ip = "10.0.0.1"

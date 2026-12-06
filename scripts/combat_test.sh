@@ -107,12 +107,14 @@ log "generate server identity"
 KEYOUT="$($CLI --genkey --host 10.42.0.1 --port "$PORT" --sni cloudflare.com)"
 SEED="$(printf '%s\n' "$KEYOUT" | sed -n 's/^server_seed_hex = //p')"
 EK="$(printf '%s\n' "$KEYOUT" | sed -n 's/^server_ek_b64 = //p')"
-if [ -z "$SEED" ] || [ -z "$EK" ]; then log "FATAL: genkey failed"; exit 1; fi
+PSK="$(printf '%s\n' "$KEYOUT" | sed -n 's/^server_stealth_psk_hex = //p')"
+if [ -z "$SEED" ] || [ -z "$EK" ] || [ -z "$PSK" ]; then log "FATAL: genkey failed"; exit 1; fi
 
 cat >"$WORK/server.toml" <<EOF
 listen = "0.0.0.0:$PORT"
 fallback_addr = "10.42.0.1:$DECOY_PORT"
 sni = "cloudflare.com"
+stealth_psk = "$PSK"
 server_seed_hex = "$SEED"
 tun_name = "kestrel-srv0"
 tun_ip = "10.0.0.1"
@@ -125,6 +127,7 @@ EOF
 cat >"$WORK/client.toml" <<EOF
 server = "10.42.0.1:$PORT"
 server_ek_b64 = "$EK"
+stealth_psk = "$PSK"
 sni = "cloudflare.com"
 tun_name = "kestrel-cli0"
 tun_ip = "10.0.0.2"

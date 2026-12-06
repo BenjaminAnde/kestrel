@@ -7,7 +7,7 @@ use std::time::Duration;
 use bytes::BytesMut;
 use clap::Parser;
 use kestrel_cli::{
-    decode_ek, genkey, load_client, read_assign_frame, read_tls_record, stealth_config,
+    decode_ek, decode_psk, genkey, load_client, read_assign_frame, read_tls_record, stealth_config,
     validate_client, ConnectionUri, RouteGuard,
 };
 use kestrel_crypto::client_finish;
@@ -38,6 +38,7 @@ async fn main() {
             Ok(k) => {
                 println!("server_seed_hex = {}", k.seed_hex);
                 println!("server_ek_b64 = {}", k.ek_b64);
+                println!("server_stealth_psk_hex = {}", k.psk_hex);
                 println!("uri = {}", k.uri);
             }
             Err(e) => die(e),
@@ -58,7 +59,8 @@ async fn main() {
     if let Err(e) = validate_client(&cfg) { die(e); }
     let server: std::net::SocketAddr = match cfg.server.parse() { Ok(v) => v, Err(e) => die(e) };
     let ek = match decode_ek(&cfg.server_ek_b64) { Some(v) => v, None => die("bad server_ek") };
-    let scfg = stealth_config(&cfg.sni, &cfg.fallback_addr);
+    let mut scfg = stealth_config(&cfg.sni, &cfg.fallback_addr);
+    scfg.stealth_psk = match decode_psk(&cfg.stealth_psk) { Some(v) => v, None => die("bad stealth_psk") };
 
     let mut stream = match TcpStream::connect(server).await { Ok(v) => v, Err(e) => die(e) };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
