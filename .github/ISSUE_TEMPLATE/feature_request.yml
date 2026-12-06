@@ -1,0 +1,32 @@
+name: Feature request
+description: Suggest an improvement for Kestrel
+title: "[feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and what is missing?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+    validations:
+      required: true
+
+  - type: textarea
+    id: budget
+    attributes:
+      label: Impact on the LoC budget
+      description: >
+        The project has a hard 5,000 Rust LoC limit. Roughly how many lines
+        would this add, and what could it replace or simplify?
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered

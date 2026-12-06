@@ -1,0 +1,74 @@
+name: Bug report
+description: Report a reproducible bug in Kestrel
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Do **not** use this form for security issues:
+        report them privately as described in
+        [SECURITY.md](https://github.com/BenjaminAnde/kestrel/blob/main/.github/SECURITY.md).
+
+  - type: input
+    id: version
+    attributes:
+      label: Kestrel version
+      placeholder: v1.1.4
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Handshake / stealth
+        - Data plane / transport
+        - FEC
+        - TUN / routing / nftables
+        - CLI / config
+        - Build / CI
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: OS, architecture and kernel version
+      placeholder: Ubuntu 24.04, x86_64, kernel 6.8
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / config
+      description: Redact keys, seeds, PSKs and public IPs if needed.
+      render: shell

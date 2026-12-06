@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/BenjaminAnde/kestrel/security/advisories/new
+    about: Please report security issues privately, not as public issues.
+  - name: Questions and ideas
+    url: https://github.com/BenjaminAnde/kestrel/discussions
+    about: Use Discussions for questions, ideas and show-and-tell.

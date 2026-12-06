@@ -1,5 +1,12 @@
 # Kestrel
 
+[![CI](https://github.com/BenjaminAnde/kestrel/actions/workflows/release.yml/badge.svg)](https://github.com/BenjaminAnde/kestrel/actions/workflows/release.yml)
+[![Latest release](https://img.shields.io/github/v/release/BenjaminAnde/kestrel?label=release)](https://github.com/BenjaminAnde/kestrel/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust 1.100](https://img.shields.io/badge/rust-1.100.0-orange.svg)](rust-toolchain.toml)
+[![Rust LoC](https://img.shields.io/badge/Rust%20LoC-%3C5k-success.svg)](.tokei.toml)
+[![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-success.svg)](#safety-and-size-guarantee)
+
 **A stealth, post-quantum VPN in Rust — under 5,000 lines of code.**
 
 Kestrel carries IP packets over QUIC-shaped UDP datagrams with a custom binary
@@ -8,7 +15,7 @@ hybrid `X25519 + ML-KEM-768` key share; its data plane adds a masked header,
 BLAKE3 port hopping, XOR-FEC (8+1), and transparent fallback to a real decoy
 site for active probers.
 
-> **Status:** `v1.1.4` (prepared `2026-12-07`) — engineering release, **Level 2 Certified**.
+> **Status:** `v1.1.4` (prepared `2026-12-07`) — engineering release, **Level 2 test suite passing**.
 > Known follow-ups for the next wire-format bump are tracked in
 > [docs/TECH_DEBT.md](docs/TECH_DEBT.md).
 > Wire format: [SPEC.md](SPEC.md) · License: [MIT](LICENSE).
