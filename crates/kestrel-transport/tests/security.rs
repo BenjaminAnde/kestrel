@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Regression tests for unauthenticated UDP forgery (A-003/A-004 in v1.1).
 
 use std::net::SocketAddr;

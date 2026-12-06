@@ -1,16 +1,21 @@
-[graph]
-targets = []
-all-features = false
-
 [advisories]
 version = 2
-yanked = "warn"
+yanked = "deny"
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
 
 [licenses]
 version = 2
-allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "Unlicense", "CC0-1.0", "MPL-2.0"]
-confidence-threshold = 0.8
-
-[bans]
-multiple-versions = "warn"
-wildcards = "warn"
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "Unlicense",
+    "WTFPL",
+]
