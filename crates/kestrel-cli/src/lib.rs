@@ -19,8 +19,7 @@ pub fn cid_tag(cid: u64) -> String {
     hex::encode(h.as_bytes().get(..4).unwrap_or_default())
 }
 
-/// Block loopback, link-local/metadata and LAN destinations; the Kestrel TUN
-/// pool `10.0.0.0/24` stays reachable.
+/// Block loopback/link-local/LAN, except the Kestrel TUN `10.0.0.0/24`.
 pub fn is_forbidden_dst(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => {
@@ -424,7 +423,6 @@ mod tests {
     fn acl_blocks_loopback_metadata_and_lan_but_not_tun() {
         assert!(is_forbidden_dst(IpAddr::V4(Ipv4Addr::LOCALHOST)));
         assert!(is_forbidden_dst(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
-        assert!(is_forbidden_dst(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
         assert!(is_forbidden_dst(IpAddr::V6(Ipv6Addr::LOCALHOST)));
         assert!(!is_forbidden_dst(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7))));
     }

@@ -142,7 +142,6 @@ impl MemoryIo {
         (Self { rx: a_rx, tx: b_tx }, Self { rx: b_rx, tx: a_tx })
     }
     pub fn inject(&self, p: Vec<u8>) { let _ = self.tx.send(p); }
-    pub fn drain(&self) -> Vec<Vec<u8>> { self.rx.try_iter().collect() }
 }
 impl PacketIo for MemoryIo {
     fn recv_packet(&mut self, buf: &mut BytesMut) -> Result<usize, TunError> {

@@ -170,7 +170,6 @@ async fn main() {
             let mut t = prober.lock().await;
             if !t.on_tcp() { continue; }
             if retry_with_new_socket { t.rebind_primary_socket(); }
-            if verbose { eprintln!("[CLI] probe timer: TCP_FALLBACK, port {}", t.probe_source_port()); }
             match t.send_probes().await {
                 Ok(()) => retry_with_new_socket = false,
                 Err(e) => { eprintln!("udp probes: {e:?}"); retry_with_new_socket = true; }

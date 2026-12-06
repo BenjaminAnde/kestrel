@@ -96,7 +96,6 @@ async fn main() {
     let stealth = Arc::new(kestrel_stealth::StealthServer::new(kp, stealth_cfg));
     let mut server_transport = match ServerTransport::new(bind) { Ok(v) => v, Err(e) => die(e) };
     server_transport.set_verbose(verbose);
-    let probe_verbose = verbose;
     let transport = Arc::new(tokio::sync::Mutex::new(server_transport));
     let _hop_nft = match cfg.udp_port_range {
         Some(r) => match NftGuard::hop(bind.port(), r) { Ok(g) => Some(g), Err(e) => { eprintln!("nft port hop: {e}"); None } },
@@ -159,12 +158,8 @@ async fn main() {
                         if blocked_packet(&plain) { continue; }
                         let _ = io_udp.send_packet(&plain).await;
                     }
-                    Ok(None) => {
-                        if probe_verbose { eprintln!("[SRV] packet dropped: no plaintext (unmask/AEAD/FEC/replay)"); }
-                    }
-                    Err(e) => {
-                        if probe_verbose { eprintln!("[SRV] packet dropped: {e:?}"); }
-                    }
+                    Ok(None) => {}
+                    Err(_) => {}
                 }
             }
             if tr_udp.lock().await.inactive_since(PEER_TTL).len() > 64 { tokio::time::sleep(Duration::from_millis(5)).await; }
