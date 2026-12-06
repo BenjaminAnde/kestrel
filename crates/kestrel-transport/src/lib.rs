@@ -553,16 +553,7 @@ impl ClientTransport {
         Ok(())
     }
 
-    fn note_udp_error(e: &std::io::Error, blocked: &mut bool) {
-        if matches!(e.kind(),
-            std::io::ErrorKind::PermissionDenied
-            | std::io::ErrorKind::ConnectionRefused
-            | std::io::ErrorKind::NetworkUnreachable
-            | std::io::ErrorKind::AddrNotAvailable)
-        {
-            *blocked = true;
-        }
-    }
+
     pub fn loss_ratio(&self) -> f64 { self.quality.loss_ratio() }
     pub fn active_port(&self) -> u16 {
         self.hopper.active().and_then(|s| s.local_addr().ok()).map(|a| a.port()).unwrap_or(0)
@@ -623,15 +614,16 @@ impl ClientTransport {
             self.pacer.wait(fec.len()).await;
             let res = sock.send_to(&fec, self.server_udp).await;
             if let Err(e) = res {
-                Self::note_udp_error(&e, &mut self.udp_blocked);
+                self.udp_blocked = true;
                 if e.kind() == std::io::ErrorKind::PermissionDenied { self.quality.note_blocked(); }
+                return Err(TransportError::Io(e));
             }
         }
         self.pacer.wait(buf.len()).await;
         self.quality.on_sent();
         let res = sock.send_to(buf.as_ref(), self.server_udp).await;
         if let Err(e) = res {
-            Self::note_udp_error(&e, &mut self.udp_blocked);
+            self.udp_blocked = true;
             if e.kind() == std::io::ErrorKind::PermissionDenied { self.quality.note_blocked(); }
             return Err(TransportError::Io(e));
         }
@@ -859,10 +851,9 @@ impl ClientTransport {
             match sock.send_to(&b, self.server_udp).await {
                 Ok(_) => self.udp_blocked = false,
                 Err(e) => {
-                    if e.kind() == std::io::ErrorKind::PermissionDenied {
-                        self.udp_blocked = true;
-                        self.quality.note_blocked();
-                    }
+                    eprintln!("[CLI] probe send_to error: {:?}", e);
+                    self.udp_blocked = true;
+                    if e.kind() == std::io::ErrorKind::PermissionDenied { self.quality.note_blocked(); }
                     return Err(TransportError::Io(e));
                 }
             }
