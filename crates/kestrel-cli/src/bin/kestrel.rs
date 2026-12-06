@@ -170,14 +170,20 @@ async fn main() {
     // are only logged; only a valid Pong switches us back to UDP_ACTIVE.
     let prober = transport.clone();
     tokio::spawn(async move {
+        // Rebind only while sends fail. Once a probe succeeds, keep that exact
+        // socket: the server's Pong is addressed to its source port and
+        // recv_once() must still be listening there.
+        let mut retry_with_new_socket = true;
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
             let mut t = prober.lock().await;
             if !t.on_tcp() { continue; }
-            // Same process/netns as the client: the new socket is bound here.
-            t.rebind_primary_socket();
+            if retry_with_new_socket { t.rebind_primary_socket(); }
             if verbose { eprintln!("[CLI] probe timer: TCP_FALLBACK, port {}", t.probe_source_port()); }
-            if let Err(e) = t.send_probes().await { eprintln!("udp probes: {e:?}"); }
+            match t.send_probes().await {
+                Ok(()) => retry_with_new_socket = false,
+                Err(e) => { eprintln!("udp probes: {e:?}"); retry_with_new_socket = true; }
+            }
         }
     });
     eprintln!("kestrel connected to {server} (peer {})", cid_tag(cid));
