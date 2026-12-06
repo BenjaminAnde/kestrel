@@ -256,4 +256,6 @@ rollback restore the previous state on any exit path, including SIGINT and SIGTE
   random by design.
 * Custom cryptography is avoided; all primitives come from audited RustCrypto
   implementations. Runtime CPU detection selects the AEAD without weakening it.
+  Console logs carry only `BLAKE3(conn_id)[0..4]`; assigned tunnel IPs are printed
+  only with `--verbose`.
 * **This implementation has not received an independent security audit.**

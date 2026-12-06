@@ -57,9 +57,15 @@ impl Drop for NftGuard {
 struct Args {
     #[arg(long, default_value = "server.toml")] config: String,
     #[arg(long)] auto_route: bool,
+    #[arg(long)] verbose: bool,
 }
 
 fn die<E: std::fmt::Debug>(e: E) -> ! { eprintln!("kestreld: {e:?}"); std::process::exit(1) }
+
+fn cid_tag(cid: u64) -> String {
+    let h = blake3::hash(&cid.to_be_bytes());
+    hex::encode(h.as_bytes().get(..4).unwrap_or_default())
+}
 
 fn note_drop(_counter: &AtomicUsize, _msg: &str) {}
 
@@ -86,7 +92,8 @@ fn alloc_ip(base: Ipv4Addr, used: &HashMap<Ipv4Addr, u64>) -> Option<Ipv4Addr> {
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
     let args = Args::parse();
-    
+    let verbose = args.verbose;
+
     let mut cfg = match load_server(&args.config) { Ok(v) => v, Err(e) => die(e) };
     if args.auto_route { cfg.auto_route = true; }
     let bind: std::net::SocketAddr = match cfg.listen.parse() { Ok(v) => v, Err(e) => die(e) };
@@ -290,7 +297,8 @@ async fn main() {
             if stream.flush().await.is_err() { return; }
             if let Ok(addr) = stream.peer_addr() { t.lock().await.register(cid, addr, sess); }
             
-            println!("peer {cid:#x} -> {ip}");
+            eprintln!("peer {} connected", cid_tag(cid));
+            if verbose { eprintln!("peer {} assigned {ip}", cid_tag(cid)); }
 
             let shared = match t.lock().await.session(cid) { Some(v) => v, None => return };
             let bound_addr = stream.peer_addr().ok().map(|a| a.ip());

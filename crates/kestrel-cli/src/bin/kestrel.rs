@@ -31,9 +31,15 @@ struct Args {
     #[arg(long, default_value_t = 58321)] port: u16,
     #[arg(long, default_value = "cloudflare.com")] sni: String,
     #[arg(long)] auto_route: bool,
+    #[arg(long)] verbose: bool,
 }
 
 fn die<E: std::fmt::Debug>(e: E) -> ! { eprintln!("kestrel: {e:?}"); std::process::exit(1) }
+
+fn cid_tag(cid: u64) -> String {
+    let h = blake3::hash(&cid.to_be_bytes());
+    hex::encode(h.as_bytes().get(..4).unwrap_or_default())
+}
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
@@ -111,7 +117,7 @@ async fn main() {
     // что /24 и UP не потерялись при изменении таблицы маршрутизации.
     if let Err(e) = device.reconfigure_v4(tunnel_ip) { die(e); }
     if let Err(e) = device.reconfigure_v6(tunnel_ip6) { die(e); }
-    eprintln!("tun {} up -> {}/24", cfg.tun_name, tunnel_ip);
+    if args.verbose { eprintln!("tun {} up -> {}/24", cfg.tun_name, tunnel_ip); }
     let tun = Arc::new(device);
     let _allowed = match kestrel_cli::build_allowed(&cfg.allowed_ips, cid) { Ok(v) => v, Err(e) => die(e) };
 
@@ -158,7 +164,8 @@ async fn main() {
             if !keep { break; }
         }
     });
-    println!("kestrel connected to {server} (conn_id={cid:#x}, ip={tunnel_ip})");
+    eprintln!("kestrel connected to {server} (peer {})", cid_tag(cid));
+    if args.verbose { eprintln!("assigned tunnel ip {tunnel_ip}"); }
     let mut term = signal(SignalKind::terminate()).ok();
     loop {
         tokio::select! {
