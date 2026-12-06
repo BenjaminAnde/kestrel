@@ -16,8 +16,45 @@ SRV_PID=""
 CLI_PID=""
 DECOY_PID=""
 FAIL_COUNT=0
+TCPDUMP_PIDS=""
+DIAG="$ROOT/diagnostics"
+CLI_PCAP=/tmp/cli.pcap
+SRV_PCAP=/tmp/srv.pcap
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
+
+start_capture() {
+  if ! command -v tcpdump >/dev/null 2>&1; then
+    log "WARN: tcpdump not found — packet capture disabled"
+    return
+  fi
+  ip netns exec "$CNS" tcpdump -i any -s0 -nn -w "$CLI_PCAP" 'udp or tcp' >/dev/null 2>&1 &
+  TCPDUMP_PIDS="$TCPDUMP_PIDS $!"
+  ip netns exec "$SNS" tcpdump -i any -s0 -nn -w "$SRV_PCAP" 'udp or tcp' >/dev/null 2>&1 &
+  TCPDUMP_PIDS="$TCPDUMP_PIDS $!"
+  log "tcpdump started (client=$CLI_PCAP server=$SRV_PCAP)"
+}
+
+stop_capture() {
+  for p in $TCPDUMP_PIDS; do kill -TERM "$p" 2>/dev/null || true; done
+  if [ -n "$TCPDUMP_PIDS" ]; then sleep 1; fi
+  TCPDUMP_PIDS=""
+}
+
+collect_diagnostics() {
+  local found=0
+  for f in /tmp/cli.log /tmp/srv.log /tmp/cli_nft.txt /tmp/srv_nft.txt \
+           /tmp/cli_route.txt "$CLI_PCAP" "$SRV_PCAP"; do
+    if [ -f "$f" ]; then found=1; fi
+  done
+  if [ "$found" -eq 0 ]; then return; fi
+  mkdir -p "$DIAG"
+  for f in /tmp/cli.log /tmp/srv.log /tmp/cli_nft.txt /tmp/srv_nft.txt \
+           /tmp/cli_route.txt "$CLI_PCAP" "$SRV_PCAP"; do
+    if [ -f "$f" ]; then cp "$f" "$DIAG/" 2>/dev/null || true; fi
+  done
+  log "diagnostics collected in $DIAG"
+}
 
 ping_check() {
   local label="$1"
@@ -48,6 +85,8 @@ ping_check() {
 }
 
 cleanup() {
+  stop_capture
+  collect_diagnostics
   for p in "$CLI_PID" "$SRV_PID" "$DECOY_PID"; do
     if [ -n "$p" ]; then kill -INT "$p" 2>/dev/null || true; kill "$p" 2>/dev/null || true; fi
   done
@@ -113,6 +152,7 @@ ip netns exec "$SNS" sysctl -qw net.ipv4.ip_forward=1
 ip netns exec "$CNS" sysctl -qw net.ipv4.ip_forward=1
 log "server nft ruleset (must be empty):"
 ip netns exec "$SNS" nft list ruleset 2>/dev/null || true
+start_capture
 
 log "start decoy fallback server in $SNS"
 ip netns exec "$SNS" python3 -c '
@@ -148,8 +188,8 @@ fi
 log "PORT RANGE 30000-30100 enabled via udp_port_range + nft redirect"
 
 log "start kestreld in $SNS"
-ip netns exec "$SNS" env RUST_BACKTRACE=1 "$SRV" --config "$WORK/server.toml" \
-  > >(sed 's/^/[SRV] /') 2>&1 &
+ip netns exec "$SNS" env RUST_BACKTRACE=1 "$SRV" --config "$WORK/server.toml" --verbose \
+  > /tmp/srv.log 2>&1 &
 SRV_PID=$!
 sleep 1
 
@@ -165,8 +205,8 @@ log "apply tc netem: loss 15%, reorder 10%"
 ip netns exec "$CNS" tc qdisc replace dev kc1 root netem delay 10ms 2ms loss 15% reorder 10%
 
 log "start kestrel client in $CNS"
-ip netns exec "$CNS" env RUST_BACKTRACE=1 "$CLI" --config "$WORK/client.toml" \
-  > >(sed 's/^/[CLI] /') 2>&1 &
+ip netns exec "$CNS" env RUST_BACKTRACE=1 "$CLI" --config "$WORK/client.toml" --verbose \
+  > /tmp/cli.log 2>&1 &
 CLI_PID=$!
 sleep 3
 log "TUN stage: server should have printed 'peer <cid> -> 10.0.0.2'"
@@ -191,6 +231,10 @@ else
   log "PORT_HOP_REDIRECT FAIL: server-side redirect was lost"
   FAIL_COUNT=$((FAIL_COUNT + 1))
 fi
+ip netns exec "$CNS" nft list ruleset > /tmp/cli_nft.txt 2>&1 || true
+ip netns exec "$SNS" nft list ruleset > /tmp/srv_nft.txt 2>&1 || true
+ip netns exec "$CNS" ip route > /tmp/cli_route.txt 2>&1 || true
+log "network state snapshots written (/tmp/cli_nft.txt, /tmp/srv_nft.txt, /tmp/cli_route.txt)"
 sleep 35
 ping_check "udp_restored_failback"
 

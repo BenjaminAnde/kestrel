@@ -614,7 +614,10 @@ impl ClientTransport {
                 let mut pbuf = BytesMut::from(payload);
                 let ok = match udps.lock() { Ok(mut s) => s.open_raw(hdr.seq, &aad, &mut pbuf).is_ok(), Err(_) => false };
                 if ok {
-                    if self.verbose { eprintln!("[CLI] received Probe Reply, switching to UDP_ACTIVE"); }
+                    if self.verbose {
+                        eprintln!("[CLI] received Probe Reply");
+                        eprintln!("[CLI] switching state: TCP_FALLBACK -> UDP_ACTIVE");
+                    }
                     self.session = udps;
                     self.conn_id = self.udp_conn_id;
                     self.refresh_slot_now();
@@ -687,10 +690,13 @@ impl ClientTransport {
             }
         }
         for (i, res) in results.iter().enumerate() {
-            if let Some(Ok(Ok((n, _from)))) = res {
+            if let Some(Ok(Ok((n, from)))) = res {
                 let raw_copy = self.buffers.get(i).and_then(|b| b.get(..*n)).map(|v| v.to_vec());
                 if let Some(raw) = raw_copy
                     && let Some((hdr, p)) = unmask_header(&raw, &self.hdr_key) {
+                    if self.verbose && hdr.flags != 0 {
+                        eprintln!("[CLI] received packet from {from}, flags={:#x}, len={}", hdr.flags, n);
+                    }
                     match self.process_payload(hdr, p).await {
                         Ok(Some(out)) => return Some(Ok(out)),
                         Ok(None) => {}
@@ -766,6 +772,7 @@ impl ClientTransport {
         self.udp_session = Some(self.session.clone());
         self.conn_id = new_cid;
         self.session = Arc::new(Mutex::new(sess));
+        if self.verbose { eprintln!("[CLI] switching state: UDP_ACTIVE -> TCP_FALLBACK"); }
         Ok(true)
     }
 
@@ -785,7 +792,10 @@ impl ClientTransport {
         // A 60 s TCP fallback spans more than one hop slot: never probe the
         // port cached before the block.
         let dest = self.refresh_slot_now();
-        if self.verbose { eprintln!("[CLI] sending UDP probe on port {}", dest.port()); }
+        if self.verbose {
+            eprintln!("[CLI] sending UDP probe to {}:{} (slot={})",
+                dest.ip(), dest.port(), self.hopper.slot);
+        }
         let sock = self.hopper.active().ok_or(TransportError::Length)?;
         for _ in 0..3 {
             let mut b = alloc(0);
@@ -929,10 +939,28 @@ impl ServerTransport {
 
     /// Accept a probe only with a valid AEAD tag and at most 4 replies / 30 s / peer.
     pub fn check_probe(&self, raw: &[u8]) -> Option<UdpHeader> {
-        let (_, _, payload, key) = self.unmask_peer(raw)?;
-        let hdr = ServerTransport::is_probe(raw, &key)?;
+        let (_, _, payload, key) = match self.unmask_peer(raw) {
+            Some(v) => v,
+            None => {
+                if self.verbose { eprintln!("[SRV] packet dropped: no peer/key for masked conn_id (wrong port or unknown cid)"); }
+                return None;
+            }
+        };
+        let hdr = match ServerTransport::is_probe(raw, &key) {
+            Some(v) => v,
+            None => {
+                if self.verbose { eprintln!("[SRV] packet dropped: not a probe after unmask"); }
+                return None;
+            }
+        };
         if self.verbose { eprintln!("[SRV] received UDP probe for cid {:#x}, sending reply", hdr.conn_id); }
-        let shared = self.session(hdr.conn_id)?;
+        let shared = match self.session(hdr.conn_id) {
+            Some(v) => v,
+            None => {
+                if self.verbose { eprintln!("[SRV] packet dropped: no session for cid {:#x}", hdr.conn_id); }
+                return None;
+            }
+        };
         let mut buf = BytesMut::from(payload);
         let mut aad = [0u8; HEADER_LEN];
         write_header(&mut aad, UdpHeader { flags: FLAG_PROBE, conn_id: hdr.conn_id, seq: hdr.seq }).ok()?;
@@ -940,12 +968,18 @@ impl ServerTransport {
             Ok(mut s) => s.open_raw(hdr.seq, &aad, &mut buf).is_ok(),
             Err(_) => false,
         };
-        if !ok { return None; }
+        if !ok {
+            if self.verbose { eprintln!("[SRV] packet dropped: probe AEAD/tag verification failed"); }
+            return None;
+        }
         let now = Instant::now();
         let mut seen = self.probe_replies.lock().ok()?;
         let entry = seen.entry(hdr.conn_id).or_insert((now, 0));
         if now.duration_since(entry.0) >= Duration::from_secs(30) { *entry = (now, 0); }
-        if entry.1 >= 4 { return None; }
+        if entry.1 >= 4 {
+            if self.verbose { eprintln!("[SRV] packet dropped: probe rate limit for cid {:#x}", hdr.conn_id); }
+            return None;
+        }
         entry.1 += 1;
         Some(hdr)
     }

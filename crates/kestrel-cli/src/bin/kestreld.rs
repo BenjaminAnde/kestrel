@@ -132,6 +132,10 @@ async fn main() {
             let sock = t_udp.lock().await.socket();
             if let Ok((n, from)) = sock.recv_from(&mut b).await {
                 let raw = match b.get(..n).map(|v| v.to_vec()) { Some(v) => v, None => continue };
+                if probe_verbose {
+                    let flags = raw.first().copied().unwrap_or(0);
+                    eprintln!("[SRV] raw packet from {from}, flags={flags:#x}, len={}", raw.len());
+                }
                 if let Some(h) = t_udp.lock().await.check_probe(&raw) {
                     if probe_verbose { eprintln!("[SRV] received UDP probe from {from}, sending reply"); }
                     let adopted = match assigned_udp.lock() {
@@ -147,23 +151,31 @@ async fn main() {
                     continue;
                 }
                 let handled = { t_udp.lock().await.handle_datagram(&raw, from) };
-                if let Ok(Some((cid, _, plain))) = handled {
-                    if probe_verbose { eprintln!("[SRV] UDP datagram from {from}, cid {cid:#x}: restoring UDP_ACTIVE"); }
-                    t_udp.lock().await.touch(cid);
-                    // A valid UDP datagram means the client is back in UDP_ACTIVE:
-                    // drop its (possibly dead) TCP writer and re-bind the assigned
-                    // addresses to this conn_id before checking the source.
-                    if let Ok(mut m) = writers_udp.lock() { m.remove(&cid); }
-                    if let Ok(m) = assigned_udp.lock() {
-                        for (ip, owner) in m.iter() {
-                            if *owner == cid {
-                                a_udp.add_host(IpAddr::V4(*ip), cid);
-                                a_udp.add_host(IpAddr::V6(assign_v6(*ip)), cid);
+                match handled {
+                    Ok(Some((cid, _, plain))) => {
+                        if probe_verbose { eprintln!("[SRV] UDP datagram from {from}, cid {cid:#x}: restoring UDP_ACTIVE"); }
+                        t_udp.lock().await.touch(cid);
+                        // A valid UDP datagram means the client is back in UDP_ACTIVE:
+                        // drop its (possibly dead) TCP writer and re-bind the assigned
+                        // addresses to this conn_id before checking the source.
+                        if let Ok(mut m) = writers_udp.lock() { m.remove(&cid); }
+                        if let Ok(m) = assigned_udp.lock() {
+                            for (ip, owner) in m.iter() {
+                                if *owner == cid {
+                                    a_udp.add_host(IpAddr::V4(*ip), cid);
+                                    a_udp.add_host(IpAddr::V6(assign_v6(*ip)), cid);
+                                }
                             }
                         }
+                        if !a_udp.allows_in(&plain, cid) { continue; }
+                        let _ = io_udp.send_packet(&plain).await;
                     }
-                    if !a_udp.allows_in(&plain, cid) { continue; }
-                    let _ = io_udp.send_packet(&plain).await;
+                    Ok(None) => {
+                        if probe_verbose { eprintln!("[SRV] packet dropped: no plaintext (unmask/AEAD/FEC/replay)"); }
+                    }
+                    Err(e) => {
+                        if probe_verbose { eprintln!("[SRV] packet dropped: {e:?}"); }
+                    }
                 }
             }
             if tr_udp.lock().await.inactive_since(PEER_TTL).len() > 64 { tokio::time::sleep(Duration::from_millis(5)).await; }
