@@ -687,9 +687,9 @@ impl StealthServer {
                 let connect = tokio::time::timeout(self.cfg.connect_timeout, tokio::net::TcpStream::connect(target.as_str())).await;
                 let mut up = match connect { Ok(Ok(v)) => v, Ok(Err(e)) => return Err(StealthError::Io(e)), Err(_) => return Err(StealthError::Timeout) };
                 let _ = up.set_nodelay(true);
-                // Критично: байты, уже вычитанные из клиентского сокета,
-                // обязательно уходят в upstream ДО запуска copy_bidirectional.
-                // Иначе decoy jamais не получит HTTP-запрос зонда.
+                // Critical: bytes already read from the client socket must reach
+                // the upstream BEFORE copy_bidirectional starts.
+                // Otherwise the decoy never sees the probe's HTTP request.
                 match tokio::time::timeout(self.cfg.connect_timeout, up.write_all(&first)).await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => return Err(StealthError::Io(e)),
@@ -995,6 +995,6 @@ mod tests {
         drop(client);
         let got = ok(ok(h.await));
         assert!(!got);
-        assert_eq!(ok(mock.await), probe.len()); // decoy реально получил все байты зонда
+        assert_eq!(ok(mock.await), probe.len()); // the decoy really received all probe bytes
     }
 }

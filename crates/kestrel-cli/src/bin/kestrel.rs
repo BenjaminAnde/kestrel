@@ -83,8 +83,8 @@ async fn main() {
     let shi = match parse_server_hello(&sh) { Some(v) => v, None => die("bad ServerHello") };
     let mut session = match client_finish(offer, &shi.x_pk) { Ok(v) => v, Err(e) => die(e) };
 
-    // 0x1A читается из того же TCP-потока точными чтениями: даже если сервер
-    // отправил ServerHello и assign в одном write, хвост не теряется.
+    // The 0x1A frame is read from the same TCP stream with exact reads: even if
+    // the server coalesced ServerHello and assign into one write, no tail is lost.
     let (cid, assigned_ip, assigned_ip6) = match read_assign_frame(&mut stream, &mut session).await {
         Ok(v) => v,
         Err(e) => die(e),
@@ -108,21 +108,22 @@ async fn main() {
     }
     let transport = Arc::new(tokio::sync::Mutex::new(transport));
     let device = match OsTun::create_with_addr(&cfg.tun_name, &tunnel_ip.to_string()) { Ok(v) => v, Err(e) => die(e) };
-    // Гарантированно применяем адрес/маршрут, выданный сервером в assign-фрейме,
-    // до запуска основного цикла (даже если интерфейс создавался с другим IP).
+    // Reassert the address/route granted in the assign frame before the main
+    // loop, even if the interface was created with a different IP.
     if let Err(e) = device.reconfigure_v4(tunnel_ip) { die(e); }
     if let Err(e) = device.reconfigure_v6(tunnel_ip6) { die(e); }
     if let Err(e) = device.add_routes(&cfg.allowed_ips) { die(e); }
-    // Финальный reassert после добавления default-маршрута: гарантируем,
-    // что /24 и UP не потерялись при изменении таблицы маршрутизации.
+    // Final reassert after adding the default route: keep /24 and UP intact
+    // when the routing table changes.
     if let Err(e) = device.reconfigure_v4(tunnel_ip) { die(e); }
     if let Err(e) = device.reconfigure_v6(tunnel_ip6) { die(e); }
     if args.verbose { eprintln!("tun {} up -> {}/24", cfg.tun_name, tunnel_ip); }
     let tun = Arc::new(device);
-    let _allowed = match kestrel_cli::build_allowed(&cfg.allowed_ips, cid) { Ok(v) => v, Err(e) => die(e) };
+    // Client-side AllowedIps enforcement is intentionally absent: the server
+    // assigns the tunnel address and the kernel routes by destination (SPEC §11).
 
-    // Неблокирующий читатель TUN: отдельная async-задача не удерживает общую
-    // блокировку и не мешает записи ответов из сети обратно в интерфейс.
+    // Non-blocking TUN reader: a dedicated task never holds the shared
+    // transport lock and does not block writing network replies back to the interface.
     let io_in = tun.clone();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {

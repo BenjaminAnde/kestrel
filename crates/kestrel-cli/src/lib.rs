@@ -416,7 +416,7 @@ mod tests {
 
         let (mut tx, mut rx) = duplex(8192);
         let writer = tokio::spawn(async move {
-            // Один write: именно этот случай ломал старый клиент.
+            // Single write: this exact case used to break the old client.
             let mut both = sh;
             both.extend_from_slice(&frame);
             let _ = tx.write_all(&both).await;

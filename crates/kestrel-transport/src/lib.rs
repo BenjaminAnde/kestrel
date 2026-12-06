@@ -559,8 +559,8 @@ impl ClientTransport {
         let hmask = header_mask(&self.hdr_key, buf.get(HEADER_LEN..).unwrap_or_default());
         if let Some(h) = buf.get_mut(..HEADER_LEN) { apply_mask(h, &hmask); }
         if let Some(mut fec) = self.fec_enc.push(seq, buf.get(HEADER_LEN..).ok_or(TransportError::Length)?) {
-            // Энкодер не знает conn_id — проставляем его здесь, иначе сервер
-            // видит FEC с conn_id=0 и логирует "unknown conn_id".
+            // The encoder does not know conn_id; set it here or the server
+            // sees FEC with conn_id=0 and reports "unknown conn_id".
             if let Some(hdr) = parse_header(&fec) {
                 let hmask = header_mask(&self.hdr_key, fec.get(HEADER_LEN..).unwrap_or_default());
                 if let Some(h) = fec.get_mut(..HEADER_LEN) {
@@ -695,7 +695,7 @@ impl ClientTransport {
         let mut s = stream;
         s.write_all(&ch).await?;
 
-        // Точное чтение TLS-записи: ServerHello и 0x1A могут прийти в одном TCP-чанке.
+        // Exact TLS record read: ServerHello and 0x1A may arrive in one TCP chunk.
         let head = read_exact_checked(&mut s, 5).await?;
         if head.first().copied() != Some(0x16) { return Err(TransportError::Format); }
         let rec_len = head.get(3..5)

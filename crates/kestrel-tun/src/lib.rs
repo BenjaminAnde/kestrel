@@ -15,7 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 use tun::AbstractDevice;
 
-/// MTU с запасом под Kestrel/AEAD/Vision-padding без IP-фрагментации.
+/// MTU with headroom for Kestrel/AEAD/vision padding without IP fragmentation.
 pub const TUN_MTU: u16 = 1340;
 
 #[derive(Debug)]

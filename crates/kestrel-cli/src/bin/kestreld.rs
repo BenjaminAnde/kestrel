@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::process::{Command, Stdio};
-use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,7 +15,7 @@ use kestrel_cli::{
 use kestrel_crypto::{alloc, KemKeypair};
 use kestrel_tun::OsTun;
 use kestrel_transport::{
-    migrate_aad, parse_header, spawn_tcp_reader, write_tcp_frame, ServerTransport, TcpMsg,
+    migrate_aad, spawn_tcp_reader, write_tcp_frame, ServerTransport, TcpMsg,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::OwnedWriteHalf;
@@ -66,8 +65,6 @@ fn cid_tag(cid: u64) -> String {
     let h = blake3::hash(&cid.to_be_bytes());
     hex::encode(h.as_bytes().get(..4).unwrap_or_default())
 }
-
-fn note_drop(_counter: &AtomicUsize, _msg: &str) {}
 
 fn random_conn_id() -> Result<u64, String> {
     let mut b = [0u8; 8];
@@ -119,13 +116,11 @@ async fn main() {
     let assigned: Arc<Mutex<HashMap<Ipv4Addr, u64>>> = Arc::new(Mutex::new(HashMap::new()));
     type Writer = Arc<tokio::sync::Mutex<OwnedWriteHalf>>;
     let tcp_writers: Arc<Mutex<HashMap<u64, Writer>>> = Arc::new(Mutex::new(HashMap::new()));
-    let drops = Arc::new(AtomicUsize::new(0));
 
     let t_udp = transport.clone();
     let a_udp = allowed.clone();
     let io_udp = tun.clone();
     let tr_udp = transport.clone();
-    let d_udp = drops.clone();
     let assigned_udp = assigned.clone();
     tokio::spawn(async move {
         loop {
@@ -148,29 +143,10 @@ async fn main() {
                     continue;
                 }
                 let handled = { t_udp.lock().await.handle_datagram(&raw, from) };
-                match handled {
-                    Ok(Some((cid, _, plain))) => {
-                        { t_udp.lock().await.touch(cid); }
-                        let ok = a_udp.allows_in(&plain, cid);
-                        
-                        if !ok {
-                            note_drop(&d_udp, "allowed_ips rejected inbound packet");
-                            continue;
-                        }
-                        if let Err(e) = io_udp.send_packet(&plain).await {
-                            note_drop(&d_udp, &format!("tun write failed: {e:?}"));
-                        }
-                    }
-                    Ok(None) => {
-                        match parse_header(&raw) {
-                            None => note_drop(&d_udp, "bad UDP header"),
-                            Some(h) if !t_udp.lock().await.contains(h.conn_id) => {
-                                note_drop(&d_udp, &format!("unknown conn_id {:#x} flags={:#x}", h.conn_id, h.flags));
-                            }
-                            Some(h) => note_drop(&d_udp, &format!("peer {:#x} found but no plaintext (FEC/replay)", h.conn_id)),
-                        }
-                    }
-                    Err(e) => note_drop(&d_udp, &format!("AEAD/replay/parse failed: {e:?}")),
+                if let Ok(Some((cid, _, plain))) = handled {
+                    t_udp.lock().await.touch(cid);
+                    if !a_udp.allows_in(&plain, cid) { continue; }
+                    let _ = io_udp.send_packet(&plain).await;
                 }
             }
             if tr_udp.lock().await.inactive_since(PEER_TTL).len() > 64 { tokio::time::sleep(Duration::from_millis(5)).await; }
@@ -204,7 +180,7 @@ async fn main() {
             
             let writer = { writers_out.lock().ok().and_then(|m| m.get(&cid).cloned()) };
             if let Some(w) = writer {
-                // Ответ идёт через TCP-фоллбэк этого пира.
+                // Reply goes through this peer's TCP fallback.
                 let sess = { t_out.lock().await.session(cid) };
                 let sess = match sess { Some(v) => v, None => continue };
                 let mut b = alloc(p.len());
@@ -269,7 +245,6 @@ async fn main() {
         let io = tun.clone();
         let tun_route = tun.clone();
         let assigned_c = assigned_tcp.clone();
-        let d_tcp = drops.clone();
         let writers_tcp = tcp_writers.clone();
         tokio::spawn(async move {
             let (hs, mut stream) = match h.handle(stream).await { Ok(v) => v, Err(_) => return };
@@ -314,7 +289,6 @@ async fn main() {
                     let maad = migrate_aad(mcid, mseq);
                     let ok = match shared.lock() { Ok(mut s) => s.open_raw(mseq, &maad, &mut mbuf).is_ok(), Err(_) => false };
                     if !ok {
-                        note_drop(&d_tcp, &format!("migration AEAD failed seq={}", mseq));
                         break;
                     }
                     let old_cid = mbuf.get(..8)
@@ -328,7 +302,6 @@ async fn main() {
                             _ => false,
                         };
                         if !bound {
-                            note_drop(&d_tcp, "migration old_cid is not bound to this peer");
                             break;
                         }
                         let adopted = match assigned_c.lock() {
@@ -340,8 +313,6 @@ async fn main() {
                             a.add_host(IpAddr::V6(assign_v6(ip)), cid);
                             if let Err(e) = tun_route.add_routes(&[format!("{ip}/32")]) { eprintln!("tun route: {e:?}"); }
                             
-                        } else {
-                            note_drop(&d_tcp, &format!("migration old_cid={:#x} has no assigned IP", old_cid));
                         }
                     }
                     continue;
@@ -353,19 +324,15 @@ async fn main() {
                     full.extend_from_slice(&fr.ciphertext);
                     let ok = match shared.lock() { Ok(mut s) => s.open(fr.seq, &fr.seq.to_be_bytes(), &mut full).is_ok(), Err(_) => false };
                     if !ok {
-                        note_drop(&d_tcp, &format!("tcp AEAD/replay failed seq={}", fr.seq));
                         break;
                     }
                     let plain = full.get(kestrel_crypto::HEADROOM..).unwrap_or_default().to_vec();
                     let ok = a.allows_in(&plain, cid);
                     
                     if !ok {
-                        note_drop(&d_tcp, "tcp allowed_ips rejected inbound packet");
                         continue;
                     }
-                    if let Err(e) = io.send_packet(&plain).await {
-                        note_drop(&d_tcp, &format!("tcp tun write failed: {e:?}"));
-                    }
+                    let _ = io.send_packet(&plain).await;
                     t.lock().await.touch(cid);
                     if started.elapsed() > PEER_TTL { break; }
                 }
