@@ -300,10 +300,12 @@ async fn main() {
                 Ok(v) => v,
                 Err(e) => { eprintln!("assign frame: {e:?}"); return; }
             };
+            // Register before writing so an interrupted handshake is already
+            // owned by the idle reaper and its address/IP cannot leak.
+            if let Ok(addr) = stream.peer_addr() { t.lock().await.register(cid, addr, sess); }
             if stream.write_all(&frame).await.is_err() { return; }
             if stream.flush().await.is_err() { return; }
-            if let Ok(addr) = stream.peer_addr() { t.lock().await.register(cid, addr, sess); }
-            
+
             eprintln!("peer {} connected", cid_tag(cid));
             if verbose { eprintln!("peer {} assigned {ip}", cid_tag(cid)); }
 
