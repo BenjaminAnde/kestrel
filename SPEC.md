@@ -208,7 +208,10 @@ uint8  xor_payload[N];   // N = max(lengths); short packets zero-extended
 `xor_payload = P0 XOR P1 XOR ... XOR P7`. A receiver holding any seven packets
 plus the FEC packet reconstructs the missing one as
 `XOR(received, padded) XOR xor_payload`, truncated to `lengths[missing]`, with no
-retransmission request. Groups older than 512 sequence numbers MAY be pruned.
+retransmission request. The decoder keeps at most 512 groups (LRU) and prunes
+groups older than `seq - 512*8` on each datagram. A completed group is immutable:
+late FEC cannot overwrite its lengths or payload. FEC packets carry no tag on the
+v1.1 wire, so a reconstructed packet is AEAD-verified before it is delivered.
 
 ## 10. UDP ↔ TCP state machine
 

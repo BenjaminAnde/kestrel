@@ -3,7 +3,7 @@
 //! Kestrel dual transport: QUIC-shaped UDP datagrams, XOR-FEC, token-bucket
 //! pacer, port hopping, quality monitor and seamless TCP failover.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -171,27 +171,56 @@ pub struct FecDecoder {
     data: HashMap<u64, [Option<Vec<u8>>; FEC_GROUP]>,
     lens: HashMap<u64, [u16; FEC_GROUP]>,
     fec: HashMap<u64, Vec<u8>>,
+    order: VecDeque<u64>,
+    completed: HashSet<u64>,
 }
 
 impl FecDecoder {
     fn slot(seq: u64) -> usize { (seq % FEC_GROUP as u64) as usize }
     fn base(seq: u64) -> u64 { seq - Self::slot(seq) as u64 }
+    pub fn len(&self) -> usize { self.data.len() }
+    pub fn is_empty(&self) -> bool { self.data.is_empty() }
+
+    fn touch(&mut self, base: u64) {
+        self.order.retain(|b| *b != base);
+        self.order.push_back(base);
+        while self.order.len() > 512 {
+            if let Some(old) = self.order.pop_front() {
+                self.data.remove(&old);
+                self.lens.remove(&old);
+                self.fec.remove(&old);
+                self.completed.remove(&old);
+            }
+        }
+    }
 
     pub fn on_data(&mut self, seq: u64, payload: &[u8]) -> Option<(u64, Vec<u8>)> {
         if payload.len() > 2048 { return None; }
         let base = Self::base(seq);
+        if self.completed.contains(&base) { return None; }
         let slot = Self::slot(seq);
         let entry = self.data.entry(base).or_insert_with(|| std::array::from_fn(|_| None));
         if let Some(s) = entry.get_mut(slot) { *s = Some(payload.to_vec()); }
         let lengths = self.lens.entry(base).or_insert([0u16; FEC_GROUP]);
         if let Some(l) = lengths.get_mut(slot) { *l = payload.len() as u16; }
+        self.touch(base);
         self.try_recover(base)
     }
 
     pub fn on_fec(&mut self, base: u64, lens: [u16; FEC_GROUP], xor: &[u8]) -> Option<(u64, Vec<u8>)> {
         if xor.len() > 2048 || lens.iter().any(|l| *l as usize > 2048) { return None; }
-        self.lens.insert(base, lens);
+        if self.completed.contains(&base) { return None; }
+        // Never let an unauthenticated FEC overwrite lengths learned from
+        // already-authenticated data packets.
+        if let Some(cur) = self.lens.get_mut(&base) {
+            for (i, l) in lens.iter().enumerate() {
+                if cur.get(i).copied() == Some(0) && let Some(slot) = cur.get_mut(i) { *slot = *l; }
+            }
+        } else {
+            self.lens.insert(base, lens);
+        }
         self.fec.insert(base, xor.to_vec());
+        self.touch(base);
         self.try_recover(base)
     }
 
@@ -215,6 +244,7 @@ impl FecDecoder {
             if j < len && let Some(o) = out.get_mut(j) { *o ^= *b; }
         }
         if let Some(s) = self.data.get_mut(&base).and_then(|v| v.get_mut(idx)) { *s = Some(out.clone()); }
+        self.completed.insert(base);
         self.fec.remove(&base);
         
         
@@ -225,6 +255,8 @@ impl FecDecoder {
         self.data.retain(|k, _| *k >= before);
         self.lens.retain(|k, _| *k >= before);
         self.fec.retain(|k, _| *k >= before);
+        self.order.retain(|k| *k >= before);
+        self.completed.retain(|k| *k >= before);
     }
 }
 
@@ -817,8 +849,12 @@ impl ServerTransport {
             Some(v) => v,
             None => {   return Ok(None); }
         };
-        
-        
+        if self.fec.len() > 512 {
+            let floor = hdr.seq.saturating_sub(512 * FEC_GROUP as u64);
+            self.fec.prune(floor);
+        }
+        // FEC has no AEAD tag on the v1 wire: its output is authenticated in
+        // open_data() before delivery, and completed groups are never overwritten.
         if hdr.flags & FLAG_FEC != 0 {
             if payload.len() < 16 { return Ok(None); }
             let mut lens = [0u16; FEC_GROUP];
@@ -1077,6 +1113,15 @@ mod tests {
         ok(srv.send(cid, b"once!").await);
         let got = match c.recv_once().await { Some(v) => ok(v), None => panic!("no datagram") };
         assert_eq!(got, b"once!");
+    }
+
+    #[test]
+    fn fec_decoder_is_bounded_and_pins_completed_groups() {
+        let mut dec = FecDecoder::default();
+        for i in 0..600u64 { let _ = dec.on_data(i * FEC_GROUP as u64, b"x"); }
+        assert!(dec.len() <= 512);
+        dec.completed.insert(7);
+        assert!(dec.on_fec(7, [8u16; FEC_GROUP], &[0u8; 8]).is_none());
     }
 
     #[test]
