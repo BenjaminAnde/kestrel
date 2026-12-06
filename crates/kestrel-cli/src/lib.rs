@@ -1,0 +1,624 @@
+#![forbid(unsafe_code)]
+
+//! Kestrel CLI shared library: TOML config, keygen, kestrel:// URI, engine helpers.
+
+use std::io::Write as _;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine;
+use kestrel_stealth::StealthConfig;
+use kestrel_tun::{AllowedIps, TunError};
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
+
+pub fn cid_tag(cid: u64) -> String {
+    let h = blake3::hash(&cid.to_be_bytes());
+    hex::encode(h.as_bytes().get(..4).unwrap_or_default())
+}
+
+/// Block loopback/link-local/LAN, except the Kestrel TUN `10.0.0.0/24`.
+pub fn is_forbidden_dst(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            let [a, b, c, _] = v.octets();
+            a == 127 || (a == 169 && b == 254) || (a == 10 && (b != 0 || c != 0))
+                || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
+        }
+        IpAddr::V6(v) => match v.to_ipv4_mapped() {
+            Some(v4) => is_forbidden_dst(IpAddr::V4(v4)),
+            None => {
+                // The tunnel itself lives in fd00:6b65:7374::/64 (ULA): allow it.
+                let tun = v.segments()[..4] == [0xfd00, 0x6b65, 0x7374, 0];
+                !tun && (v.is_loopback() || v.is_unicast_link_local() || v.is_unique_local())
+            }
+        },
+    }
+}
+
+pub fn blocked_packet(p: &[u8]) -> bool {
+    let dst = match p.first().copied().unwrap_or(0) >> 4 {
+        4 => p.get(16..20).and_then(|v| <[u8; 4]>::try_from(v).ok()).map(|v| IpAddr::V4(Ipv4Addr::from(v))),
+        6 => p.get(24..40).and_then(|v| <[u8; 16]>::try_from(v).ok()).map(|v| IpAddr::V6(Ipv6Addr::from(v))),
+        _ => None,
+    };
+    dst.map(is_forbidden_dst).unwrap_or(false)
+}
+
+type UsedIps = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<Ipv4Addr, u64>>>;
+pub struct IpReservation { pub committed: bool, pub ip: Ipv4Addr, pub ip6: Ipv6Addr, pub cid: u64, pub used: UsedIps, pub allowed: std::sync::Arc<AllowedIps> }
+impl Drop for IpReservation { fn drop(&mut self) { if !self.committed { if let Ok(mut m) = self.used.lock() { m.remove(&self.ip); } self.allowed.remove_host(&IpAddr::V4(self.ip), self.cid); self.allowed.remove_host(&IpAddr::V6(self.ip6), self.cid); } } }
+
+pub async fn terminated(sig: &mut Option<tokio::signal::unix::Signal>) {
+    match sig { Some(s) => { let _ = s.recv().await; } None => std::future::pending::<()>().await }
+}
+
+#[derive(Debug)]
+pub enum ConfigError { Format(String), Length, Crypto(kestrel_crypto::CryptoError), Tun(TunError) }
+impl From<kestrel_crypto::CryptoError> for ConfigError { fn from(e: kestrel_crypto::CryptoError) -> Self { Self::Crypto(e) } }
+impl From<TunError> for ConfigError { fn from(e: TunError) -> Self { Self::Tun(e) } }
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ServerConfig {
+    pub listen: String,
+    pub fallback_addr: String,
+    pub sni: String,
+    pub stealth_psk: String,
+    pub server_seed_hex: String,
+    pub tun_name: String,
+    pub tun_ip: String,
+    #[serde(default = "default_tun_ip6")] pub tun_ip6: String,
+    pub allowed_ips: Vec<String>,
+    pub brutal_mbps: Option<f64>,
+    #[serde(default)] pub udp_port_range: Option<[u16; 2]>,
+    #[serde(default)] pub auto_route: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ClientConfig {
+    pub server: String,
+    pub server_ek_b64: String,
+    pub stealth_psk: String,
+    pub sni: String,
+    pub tun_name: String,
+    pub tun_ip: String,
+    #[serde(default = "default_tun_ip6")] pub tun_ip6: String,
+    pub allowed_ips: Vec<String>,
+    pub brutal_mbps: Option<f64>,
+    pub fallback_addr: String,
+    #[serde(default)] pub assign_ip_from_server: bool,
+    #[serde(default)] pub udp_port_range: Option<[u16; 2]>,
+    #[serde(default)] pub auto_route: bool,
+}
+
+fn default_tun_ip6() -> String { "fd00:6b65:7374::1".into() }
+
+pub fn decode_ek(s: &str) -> Option<Vec<u8>> {
+    if let Ok(v) = URL_SAFE_NO_PAD.decode(s) { return Some(v); }
+    STANDARD.decode(s).ok()
+}
+
+pub fn decode_psk(s: &str) -> Option<[u8; 32]> {
+    let raw = hex::decode(s).ok()?;
+    if raw.len() != 32 || raw.iter().all(|b| *b == 0) { return None; }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&raw);
+    Some(out)
+}
+
+pub fn seed_from_hex(s: &str) -> Result<[u8; 64], ConfigError> {
+    let raw = hex::decode(s).map_err(|e| ConfigError::Format(e.to_string()))?;
+    if raw.len() != 64 { return Err(ConfigError::Length); }
+    let mut out = [0u8; 64];
+    out.copy_from_slice(&raw);
+    Ok(out)
+}
+
+pub fn validate_server(c: &ServerConfig) -> Result<(), ConfigError> {
+    c.listen.parse::<SocketAddr>().map_err(|e| ConfigError::Format(e.to_string()))?;
+    if c.fallback_addr != "auto"
+        && c.fallback_addr.parse::<SocketAddr>().is_err()
+        && !c.fallback_addr.contains(':')
+    {
+        return Err(ConfigError::Format("fallback_addr must be auto, host:port or ip:port".into()));
+    }
+    let _ = seed_from_hex(&c.server_seed_hex)?;
+    if decode_psk(&c.stealth_psk).is_none() { return Err(ConfigError::Length); }
+    let _ = c.tun_ip.parse::<std::net::IpAddr>().map_err(|e| ConfigError::Format(e.to_string()))?;
+    if c.allowed_ips.is_empty() { return Err(ConfigError::Format("allowed_ips is empty".into())); }
+    Ok(())
+}
+
+pub fn validate_client(c: &ClientConfig) -> Result<(), ConfigError> {
+    c.server.parse::<SocketAddr>().map_err(|e| ConfigError::Format(e.to_string()))?;
+    if decode_ek(&c.server_ek_b64).map(|v| v.len()) != Some(1184) { return Err(ConfigError::Length); }
+    if decode_psk(&c.stealth_psk).is_none() { return Err(ConfigError::Length); }
+    let _ = c.tun_ip.parse::<std::net::IpAddr>().map_err(|e| ConfigError::Format(e.to_string()))?;
+    if c.allowed_ips.is_empty() { return Err(ConfigError::Format("allowed_ips is empty".into())); }
+    Ok(())
+}
+
+pub fn load_server(path: &str) -> Result<ServerConfig, ConfigError> {
+    let s = std::fs::read_to_string(path).map_err(|e| ConfigError::Format(e.to_string()))?;
+    let c: ServerConfig = toml::from_str(&s).map_err(|e| ConfigError::Format(e.to_string()))?;
+    validate_server(&c)?;
+    Ok(c)
+}
+
+pub fn load_client(path: &str) -> Result<ClientConfig, ConfigError> {
+    let s = std::fs::read_to_string(path).map_err(|e| ConfigError::Format(e.to_string()))?;
+    let c: ClientConfig = toml::from_str(&s).map_err(|e| ConfigError::Format(e.to_string()))?;
+    validate_client(&c)?;
+    Ok(c)
+}
+
+pub struct KeyMaterial { pub seed_hex: String, pub ek_b64: String, pub psk_hex: String, pub uri: String }
+
+pub fn genkey(host: &str, port: u16, sni: &str) -> Result<KeyMaterial, ConfigError> {
+    let mut seed = [0u8; 64];
+    let mut psk = [0u8; 32];
+    getrandom::fill(&mut seed).map_err(|_| ConfigError::Format("RNG failed".into()))?;
+    getrandom::fill(&mut psk).map_err(|_| ConfigError::Format("RNG failed".into()))?;
+    let kp = kestrel_crypto::KemKeypair::from_seed(seed)?;
+    let ek = URL_SAFE_NO_PAD.encode(&kp.ek);
+    let psk_hex = hex::encode(psk);
+    let uri = format!("kestrel://{}:{}@{}:{}?sni={}#kestrel", ek, psk_hex, host, port, sni);
+    Ok(KeyMaterial { seed_hex: hex::encode(seed), ek_b64: ek, psk_hex, uri })
+}
+
+pub struct ConnectionUri {
+    pub ek_b64: String,
+    pub psk_hex: String,
+    pub host: String,
+    pub port: u16,
+    pub sni: String,
+    pub mbps: Option<f64>,
+    pub name: String,
+}
+
+impl ConnectionUri {
+    pub fn parse(s: &str) -> Result<Self, ConfigError> {
+        let rest = s.strip_prefix("kestrel://").ok_or_else(|| ConfigError::Format("missing kestrel://".into()))?;
+        let (ek, after) = rest.split_once('@').ok_or_else(|| ConfigError::Format("missing @".into()))?;
+        let (ek, psk_hex) = ek.split_once(':').ok_or_else(|| ConfigError::Format("missing stealth PSK".into()))?;
+        if decode_psk(psk_hex).is_none() { return Err(ConfigError::Length); }
+        let (hp, name) = match after.split_once('#') {
+            Some((a, n)) => (a, n.to_string()),
+            None => (after, "kestrel".to_string()),
+        };
+        let (addr, query) = match hp.split_once('?') {
+            Some((a, q)) => (a, q),
+            None => (hp, ""),
+        };
+        let (host, port) = addr.rsplit_once(':').ok_or_else(|| ConfigError::Format("missing port".into()))?;
+        let port = port.parse::<u16>().map_err(|e| ConfigError::Format(e.to_string()))?;
+        if decode_ek(ek).map(|v| v.len()) != Some(1184) { return Err(ConfigError::Length); }
+        let mut sni = "cloudflare.com".to_string();
+        let mut mbps = None;
+        for kv in query.split('&') {
+            if let Some((k, v)) = kv.split_once('=') {
+                if k == "sni" { sni = v.to_string(); }
+                if k == "mbps" { mbps = v.parse::<f64>().ok(); }
+            }
+        }
+        Ok(Self { ek_b64: ek.to_string(), psk_hex: psk_hex.to_string(), host: host.to_string(), port, sni, mbps, name })
+    }
+
+    pub fn into_client_config(self, listen: &str) -> ClientConfig {
+        let server = format!("{}:{}", self.host, self.port);
+        ClientConfig {
+            server,
+            server_ek_b64: self.ek_b64,
+            stealth_psk: self.psk_hex,
+            sni: self.sni,
+            tun_name: "kestrel0".into(),
+            tun_ip: "10.0.0.2".into(),
+            tun_ip6: default_tun_ip6(),
+            allowed_ips: vec!["0.0.0.0/0".into(), "::/0".into()],
+            brutal_mbps: self.mbps,
+            fallback_addr: listen.to_string(),
+            assign_ip_from_server: true,
+            udp_port_range: Some([58300, 58399]),
+            auto_route: true,
+        }
+    }
+}
+
+pub fn stealth_config(sni: &str, fallback: &str) -> StealthConfig {
+    let mut cfg = StealthConfig { sni: sni.to_string(), ..StealthConfig::default() };
+    if fallback == "auto" {
+        cfg.fallback_sni = true;
+    } else if let Ok(addr) = fallback.parse::<SocketAddr>() {
+        cfg.fallback_addr = addr;
+    } else {
+        cfg.fallback_host = Some(fallback.to_string());
+    }
+    cfg
+}
+
+pub fn build_allowed(prefixes: &[String], conn_id: u64) -> Result<AllowedIps, ConfigError> {
+    let mut t = AllowedIps::new();
+    for p in prefixes { t.add(p, conn_id)?; }
+    Ok(t)
+}
+
+pub const ASSIGN_MAGIC: u8 = 0x1A;
+
+/// AEAD-protected first control frame: MAGIC | conn_id(8) | len(2) | ciphertext.
+pub fn make_assign_frame(session: &mut kestrel_crypto::Session, conn_id: u64, ip: Ipv4Addr, ip6: Ipv6Addr)
+    -> Result<Vec<u8>, ConfigError>
+{
+    let mut b = kestrel_crypto::alloc(20);
+    if let Some(p) = b.get_mut(kestrel_crypto::HEADROOM..) {
+        if let Some(v) = p.get_mut(..4) { v.copy_from_slice(&ip.octets()); }
+        if let Some(v) = p.get_mut(4..20) { v.copy_from_slice(&ip6.octets()); }
+    }
+    let _ = session.seal(&conn_id.to_be_bytes(), &mut b)?;
+    let ct = b.get(kestrel_crypto::HEADROOM..).ok_or(ConfigError::Length)?;
+    let mut out = Vec::with_capacity(11 + ct.len());
+    out.push(ASSIGN_MAGIC);
+    out.extend_from_slice(&conn_id.to_be_bytes());
+    out.extend_from_slice(&(ct.len() as u16).to_be_bytes());
+    out.extend_from_slice(ct);
+    Ok(out)
+}
+
+pub fn parse_assign_frame(ct: &[u8], conn_id: u64, session: &mut kestrel_crypto::Session)
+    -> Result<(Ipv4Addr, Ipv6Addr), ConfigError>
+{
+    let mut full = bytes::BytesMut::with_capacity(kestrel_crypto::HEADROOM + ct.len());
+    full.resize(kestrel_crypto::HEADROOM, 0);
+    full.extend_from_slice(ct);
+    session.open(0, &conn_id.to_be_bytes(), &mut full)?;
+    let body = full.get(kestrel_crypto::HEADROOM..).ok_or(ConfigError::Length)?;
+    let v4: [u8; 4] = body.get(..4).and_then(|v| v.try_into().ok()).ok_or(ConfigError::Length)?;
+    let v6: [u8; 16] = body.get(4..20).and_then(|v| v.try_into().ok()).ok_or(ConfigError::Length)?;
+    Ok((Ipv4Addr::from(v4), Ipv6Addr::from(v6)))
+}
+
+async fn read_exact_timeout<R: AsyncReadExt + Unpin>(r: &mut R, n: usize) -> Result<Vec<u8>, String> {
+    let fut = async {
+        let mut out = vec![0u8; n];
+        let mut off = 0usize;
+        while off < n {
+            let got = r.read(out.get_mut(off..).ok_or("bad buffer slice")?).await.map_err(|e| e.to_string())?;
+            if got == 0 { return Err("connection closed".to_string()); }
+            off += got;
+        }
+        Ok(out)
+    };
+    tokio::time::timeout(Duration::from_secs(5), fut).await
+        .map_err(|_| "handshake timeout".to_string())?
+}
+
+/// Read exactly one TLS handshake record. Crucially, this never over-reads
+/// the following assign frame into a discarded 8 KB scratch buffer.
+pub async fn read_tls_record<R: AsyncReadExt + Unpin>(r: &mut R) -> Result<Vec<u8>, String> {
+    let head = read_exact_timeout(r, 5).await?;
+    if head.first().copied() != Some(0x16) { return Err("not a TLS handshake record".into()); }
+    let len = head.get(3..5)
+        .and_then(|s| Some(u16::from_be_bytes([*s.first()?, *s.get(1)?]) as usize))
+        .ok_or("bad TLS record length")?;
+    if len > 16_384 { return Err("TLS record too large".into()); }
+    let body = read_exact_timeout(r, len).await?;
+    let mut out = Vec::with_capacity(5 + len);
+    out.extend_from_slice(&head);
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+/// Read the AEAD-protected 0x1A assignment frame that follows ServerHello.
+pub async fn read_assign_frame<R: AsyncReadExt + Unpin>(r: &mut R, session: &mut kestrel_crypto::Session)
+    -> Result<(u64, Ipv4Addr, Ipv6Addr), String>
+{
+    let head = read_exact_timeout(r, 11).await?;
+    if head.first().copied() != Some(ASSIGN_MAGIC) { return Err("bad assign frame magic".into()); }
+    let cid = head.get(1..9)
+        .and_then(|s| s.try_into().ok())
+        .map(u64::from_be_bytes)
+        .ok_or("bad assign conn_id")?;
+    let len = head.get(9..11)
+        .and_then(|s| Some(u16::from_be_bytes([*s.first()?, *s.get(1)?]) as usize))
+        .ok_or("bad assign length")?;
+    if len > 256 { return Err("assign frame too large".into()); }
+    let ct = read_exact_timeout(r, len).await?;
+    let (ip, ip6) = parse_assign_frame(&ct, cid, session).map_err(|e| format!("{e:?}"))?;
+    Ok((cid, ip, ip6))
+}
+
+/// Route/sysctl/nft changes with automatic rollback on drop (kill-switch).
+pub struct RouteGuard { undo: Vec<Vec<String>>, sysctl: Vec<(String, String)>, nft: bool }
+
+fn undo_args(args: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    if let Some(i) = out.iter().position(|s| s == "replace") { out[i] = "del".into(); }
+    out
+}
+
+impl RouteGuard {
+    pub fn empty() -> Self { Self { undo: Vec::new(), sysctl: Vec::new(), nft: false } }
+
+    fn run(args: &[&str]) -> Result<String, String> {
+        let out = Command::new(args[0]).args(&args[1..]).output().map_err(|e| e.to_string())?;
+        if !out.status.success() { return Err(format!("{} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim())); }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    fn add(&mut self, args: &[&str]) -> Result<(), String> {
+        Self::run(args)?;
+        self.undo.push(undo_args(args));
+        Ok(())
+    }
+
+    fn default_dev() -> Option<String> {
+        let out = Self::run(&["ip", "route", "show", "default"]).ok()?;
+        let fields: Vec<&str> = out.split_whitespace().collect();
+        fields.iter().position(|v| *v == "dev").and_then(|i| fields.get(i + 1)).map(|s| s.to_string())
+    }
+
+    pub fn apply_client(&mut self, server_ip: &str, tun: &str) -> Result<(), String> {
+        let out = Self::run(&["ip", "route", "show", "default"])?;
+        let f: Vec<&str> = out.split_whitespace().collect();
+        let gw = f.iter().position(|v| *v == "via").and_then(|i| f.get(i + 1)).ok_or("no default gateway")?;
+        let dev = f.iter().position(|v| *v == "dev").and_then(|i| f.get(i + 1)).ok_or("no default device")?;
+        self.add(&["ip", "route", "replace", &format!("{server_ip}/32"), "via", gw, "dev", dev])?;
+        self.add(&["ip", "route", "replace", "0.0.0.0/1", "dev", tun])?;
+        self.add(&["ip", "route", "replace", "128.0.0.0/1", "dev", tun])?;
+        let _ = self.add(&["ip", "-6", "route", "replace", "::/1", "dev", tun]);
+        let _ = self.add(&["ip", "-6", "route", "replace", "8000::/1", "dev", tun]);
+        Ok(())
+    }
+
+    pub fn apply_server(&mut self) -> Result<(), String> {
+        for key in ["net.ipv4.ip_forward", "net.ipv6.conf.all.forwarding"] {
+            if let Ok(v) = Self::run(&["sysctl", "-q", key]) {
+                let old = v.split('=').nth(1).unwrap_or("0").trim().to_string();
+                self.sysctl.push((key.to_string(), old));
+            }
+            let _ = Self::run(&["sysctl", "-qw", &format!("{key}=1")]);
+        }
+        let dev = Self::default_dev().ok_or("no default device")?;
+        let cfg = format!(
+            "table inet kestrel_nat {{\n  chain postrouting {{\n    type nat hook postrouting priority 100 ;\n    oifname \"{}\" masquerade\n  }}\n}}\n",
+            dev
+        );
+        let mut child = Command::new("nft").args(["-f", "-"]).stdin(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+        if let Some(mut stdin) = child.stdin.take() { let _ = stdin.write_all(cfg.as_bytes()); }
+        if !child.wait().map_err(|e| e.to_string())?.success() { return Err("nft kestrel_nat failed".into()); }
+        self.nft = true;
+        Ok(())
+    }
+}
+
+impl Drop for RouteGuard {
+    fn drop(&mut self) {
+        for cmd in self.undo.iter().rev() {
+            let _ = Command::new(&cmd[0]).args(&cmd[1..]).status();
+        }
+        for (key, old) in &self.sysctl {
+            let _ = Command::new("sysctl").args(["-qw", &format!("{key}={old}")]).status();
+        }
+        if self.nft { let _ = Command::new("nft").args(["delete", "table", "inet", "kestrel_nat"]).status(); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    const TEST_PSK: [u8; 32] = [3u8; 32];
+
+    fn err<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
+        match r { Ok(v) => v, Err(e) => panic!("kestrel engine error: {e:?}") }
+    }
+
+    use super::*;
+    use bytes::BytesMut;
+    use kestrel_crypto::{client_finish, server_accept, Session, HEADROOM};
+    use kestrel_stealth::{
+        build_client_hello, build_server_hello, parse_client_hello, parse_server_hello,
+        server_confirm, stealth_key,
+    };
+    use kestrel_transport::{write_tcp_frame, ClientTransport};
+    use kestrel_tun::{extract_addrs, recv_into, MemoryIo, PacketIo};
+    use tokio::io::{duplex, AsyncWriteExt};
+
+    fn ip4(src: [u8; 4], dst: [u8; 4]) -> Vec<u8> {
+        let mut p = vec![0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0];
+        p.extend_from_slice(&src);
+        p.extend_from_slice(&dst);
+        p
+    }
+
+    #[test]
+    fn acl_blocks_loopback_metadata_and_lan_but_not_tun() {
+        assert!(is_forbidden_dst(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(is_forbidden_dst(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
+        assert!(is_forbidden_dst(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(is_forbidden_dst(IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 254))));
+        assert!(is_forbidden_dst(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1))));
+        assert!(!is_forbidden_dst(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7))));
+        assert!(!is_forbidden_dst(IpAddr::V6(Ipv6Addr::new(0xfd00, 0x6b65, 0x7374, 0, 0, 0, 0, 1))));
+    }
+
+    #[test]
+    fn ip_reservation_releases_uncommitted_ip() {
+        let used = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::from([(Ipv4Addr::LOCALHOST, 7u64)])));
+        let a = std::sync::Arc::new(AllowedIps::new());
+        let r = IpReservation { committed: false, ip: Ipv4Addr::LOCALHOST, ip6: Ipv6Addr::LOCALHOST, cid: 7, used: used.clone(), allowed: a }; drop(r);
+        assert_eq!(used.lock().map(|m| m.len()).unwrap_or(99), 0);
+    }
+    #[test]
+    fn route_guard_undo_uses_route_del() {
+        let undo = undo_args(&["ip", "route", "replace", "0.0.0.0/1", "dev", "tun0"]);
+        assert_eq!(undo, ["ip", "route", "del", "0.0.0.0/1", "dev", "tun0"]);
+        let undo6 = undo_args(&["ip", "-6", "route", "replace", "::/1", "dev", "tun0"]);
+        assert_eq!(undo6, ["ip", "-6", "route", "del", "::/1", "dev", "tun0"]);
+    }
+
+    #[tokio::test]
+    async fn assign_frame_survives_coalesced_tcp_write() {
+        let kp = kestrel_crypto::KemKeypair::generate();
+        let ek = kp.ek.clone();
+        let cfg = stealth_config("cloudflare.com", "1.1.1.1:443");
+        let cfg = StealthConfig { stealth_psk: TEST_PSK, ..cfg };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        let (ch, offer) = err(build_client_hello(&ek, &cfg, now));
+        let info = match parse_client_hello(&ch) { Some(v) => v, None => panic!("CH parse") };
+        let acc = err(server_accept(&kp, &info.x_pk, &info.kem_ct));
+        let conf = server_confirm(&stealth_key(&TEST_PSK), &info.session_id, &acc.x_pk);
+        let sh = build_server_hello(&acc.x_pk, &conf);
+        let cid = 0x5A5A123456789ABCu64;
+        let assigned = Ipv4Addr::new(10, 0, 0, 2);
+        let mut srv_session = acc.session;
+        let frame = err(make_assign_frame(&mut srv_session, cid, assigned, Ipv6Addr::new(0xfd00, 0x6b65, 0x7374, 0, 0, 0, 0, 9)));
+
+        let (mut tx, mut rx) = duplex(8192);
+        let writer = tokio::spawn(async move {
+            // Single write: this exact case used to break the old client.
+            let mut both = sh;
+            both.extend_from_slice(&frame);
+            let _ = tx.write_all(&both).await;
+            let _ = tx.flush().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let record = err(read_tls_record(&mut rx).await);
+        let shi = match parse_server_hello(&record) { Some(v) => v, None => panic!("SH parse") };
+        let mut client = err(client_finish(offer, &shi.x_pk));
+        let (got_cid, got_ip, _got_ip6) = err(read_assign_frame(&mut rx, &mut client).await);
+        assert_eq!(got_cid, cid);
+        assert_eq!(got_ip, assigned);
+        let _ = writer.await;
+    }
+
+    #[tokio::test]
+    async fn tcp_failover_data_roundtrip() {
+        let kp = kestrel_crypto::KemKeypair::generate();
+        let ek = kp.ek.clone();
+        let cfg = stealth_config("cloudflare.com", "1.1.1.1:443");
+        let cfg = StealthConfig { stealth_psk: TEST_PSK, ..cfg };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        let (ch, offer) = err(build_client_hello(&ek, &cfg, now));
+        let info = match parse_client_hello(&ch) { Some(v) => v, None => panic!("CH parse") };
+        let acc = err(server_accept(&kp, &info.x_pk, &info.kem_ct));
+        let client_session = err(client_finish(offer, &acc.x_pk));
+
+        let listener = err(tokio::net::TcpListener::bind("127.0.0.1:0").await);
+        let tcp_addr = err(listener.local_addr());
+        let new_cid = 0xF00DBAAD12345678u64;
+        let new_ip = Ipv4Addr::new(10, 0, 0, 9);
+        let mock = tokio::spawn(async move {
+            let (mut s, _) = match listener.accept().await { Ok(v) => v, Err(_) => return };
+            let mut hello = [0u8; 8192];
+            let n = match s.read(&mut hello).await { Ok(v) => v, Err(_) => return };
+            let hi = match parse_client_hello(hello.get(..n).unwrap_or_default()) { Some(v) => v, None => return };
+            let a = match server_accept(&kp, &hi.x_pk, &hi.kem_ct) { Ok(v) => v, Err(_) => return };
+            let conf = server_confirm(&stealth_key(&TEST_PSK), &hi.session_id, &a.x_pk);
+            if s.write_all(&build_server_hello(&a.x_pk, &conf)).await.is_err() { return; }
+            let mut server_session = a.session;
+            let assign = match make_assign_frame(&mut server_session, new_cid, new_ip, Ipv6Addr::LOCALHOST) { Ok(v) => v, Err(_) => return };
+            if s.write_all(&assign).await.is_err() { return; }
+            let mh = match read_exact_timeout(&mut s, 19).await { Ok(v) => v, Err(_) => return };
+            let ml = u16::from_be_bytes([mh.get(9).copied().unwrap_or(0), mh.get(10).copied().unwrap_or(0)]) as usize;
+            let _ = read_exact_timeout(&mut s, ml).await;
+            let fh = match read_exact_timeout(&mut s, 19).await { Ok(v) => v, Err(_) => return };
+            let fl = u16::from_be_bytes([fh.get(9).copied().unwrap_or(0), fh.get(10).copied().unwrap_or(0)]) as usize;
+            let fseq = u64::from_be_bytes(fh.get(11..19).unwrap_or(&[0; 8]).try_into().unwrap_or([0; 8]));
+            let fct = match read_exact_timeout(&mut s, fl).await { Ok(v) => v, Err(_) => return };
+            let mut full = bytes::BytesMut::with_capacity(kestrel_crypto::HEADROOM + fct.len());
+            full.resize(kestrel_crypto::HEADROOM, 0);
+            full.extend_from_slice(&fct);
+            if server_session.open(fseq, &fseq.to_be_bytes(), &mut full).is_err() { return; }
+            let plain = full.get(kestrel_crypto::HEADROOM..).unwrap_or_default().to_vec();
+            if extract_addrs(&plain).map(|(src, dst)| (src.to_string(), dst.to_string())) != Some(("10.0.0.9".into(), "10.0.0.1".into())) { return; }
+            let mut out = kestrel_crypto::alloc(4);
+            if let Some(p) = out.get_mut(kestrel_crypto::HEADROOM..) { p.copy_from_slice(b"PONG"); }
+            let out_seq = server_session.tx_seq();
+            if server_session.seal(&out_seq.to_be_bytes(), &mut out).is_err() { return; }
+            let ct = out.get(kestrel_crypto::HEADROOM..).unwrap_or_default();
+            let _ = write_tcp_frame(&mut s, new_cid, out_seq, ct).await;
+        });
+
+        let blackhole: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap_or_else(|_| unreachable!());
+        let mut transport = err(ClientTransport::new(
+            "127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()),
+            blackhole, tcp_addr, 0xABCDEF0123456789u64, client_session, None,
+        ));
+        for _ in 0..10 { transport.note_sent(); }
+        assert!(err(transport.maybe_failover(&ek, &cfg).await));
+        assert!(transport.on_tcp());
+        err(transport.send(&ip4([10, 0, 0, 9], [10, 0, 0, 1])).await);
+        let got = err(transport.recv().await);
+        assert_eq!(got, b"PONG");
+        let _ = mock.await;
+    }
+
+    #[test]
+    fn genkey_uri_roundtrip() {
+        let k = err(genkey("127.0.0.1", 58321, "cloudflare.com"));
+        assert_eq!(hex::decode(&k.seed_hex).map(|v| v.len()).ok(), Some(64));
+        assert_eq!(decode_ek(&k.ek_b64).map(|v| v.len()), Some(1184));
+        assert!(decode_psk(&k.psk_hex).is_some());
+        let u = err(ConnectionUri::parse(&k.uri));
+        assert_eq!(u.port, 58321);
+        assert_eq!(u.sni, "cloudflare.com");
+        assert_eq!(u.psk_hex, k.psk_hex);
+        let c = u.into_client_config("1.1.1.1:443");
+        assert!(c.auto_route);
+        assert!(c.allowed_ips.iter().any(|p| p == "::/0"));
+        err(validate_client(&c));
+    }
+
+    #[test]
+    fn e2e_memory_full_stack() {
+        let (mut client_io, mut server_io) = MemoryIo::pair();
+        let kp = kestrel_crypto::KemKeypair::generate();
+        let ek = kp.ek.clone();
+        let cfg = stealth_config("cloudflare.com", "1.1.1.1:443");
+        let cfg = StealthConfig { stealth_psk: TEST_PSK, ..cfg };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        let (ch, offer) = err(build_client_hello(&ek, &cfg, now));
+        let info = match parse_client_hello(&ch) { Some(v) => v, None => panic!("CH parse") };
+        let acc = err(server_accept(&kp, &info.x_pk, &info.kem_ct));
+        let conf = server_confirm(&stealth_key(&TEST_PSK), &info.session_id, &acc.x_pk);
+        let sh = build_server_hello(&acc.x_pk, &conf);
+        let shi = match parse_server_hello(&sh) { Some(v) => v, None => panic!("SH parse") };
+        let mut client: Session = err(client_finish(offer, &shi.x_pk));
+        let mut server: Session = acc.session;
+        let allowed = err(build_allowed(&["10.0.0.0/8".into()], 7));
+
+        // client -> server
+        server_io.inject(ip4([10, 0, 0, 2], [10, 0, 0, 3]));
+        let mut buf = BytesMut::with_capacity(HEADROOM + 64);
+        let n = err(recv_into(&mut client_io, &mut buf));
+        let pkt = buf.get(HEADROOM..HEADROOM + n).unwrap_or_default();
+        let cid = match allowed.route_out(pkt) { Some(v) => v, None => panic!("no route") };
+        let seq = client.tx_seq();
+        let aad = [0u8; kestrel_transport::HEADER_LEN];
+        err(client.seal(&aad, &mut buf));
+        err(server.open(seq, &aad, &mut buf));
+        let plain = buf.get(HEADROOM..).unwrap_or_default();
+        assert!(allowed.allows_in(plain, cid));
+        err(server_io.send_packet(plain));
+
+        // server -> client
+        client_io.inject(ip4([10, 0, 0, 3], [10, 0, 0, 2]));
+        let mut rbuf = BytesMut::with_capacity(HEADROOM + 64);
+        let n = err(recv_into(&mut server_io, &mut rbuf));
+        let _rpkt = rbuf.get(HEADROOM..HEADROOM + n).unwrap_or_default();
+        let seq2 = server.tx_seq();
+        err(server.seal(&aad, &mut rbuf));
+        err(client.open(seq2, &aad, &mut rbuf));
+        let back = rbuf.get(HEADROOM..).unwrap_or_default();
+        assert!(allowed.allows_in(back, 7));
+        assert_eq!(extract_addrs(back).map(|v| v.1.to_string()), Some("10.0.0.2".to_string()));
+
+        for i in 0..1_000u32 {
+            let mut b = kestrel_crypto::alloc(4);
+            if let Some(p) = b.get_mut(kestrel_crypto::HEADROOM..) { p.copy_from_slice(&i.to_be_bytes()); }
+            let seq = err(client.seal(&aad, &mut b));
+            err(server.open(seq, &aad, &mut b));
+        }
+    }
+}

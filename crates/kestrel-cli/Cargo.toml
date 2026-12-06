@@ -1,0 +1,35 @@
+[package]
+name = "kestrel-cli"
+version.workspace = true
+rust-version = "1.100.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+
+[lib]
+name = "kestrel_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kestrel"
+path = "src/bin/kestrel.rs"
+
+[[bin]]
+name = "kestreld"
+path = "src/bin/kestreld.rs"
+
+[dependencies]
+base64 = "0.22"
+blake3 = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+getrandom = "0.4"
+hex = "0.4"
+kestrel-crypto = { path = "../kestrel-crypto" }
+kestrel-stealth = { path = "../kestrel-stealth" }
+kestrel-transport = { path = "../kestrel-transport" }
+kestrel-tun = { path = "../kestrel-tun" }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1.54", features = ["full"] }
+toml = "0.9"

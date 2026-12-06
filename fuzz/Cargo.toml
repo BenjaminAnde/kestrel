@@ -1,0 +1,30 @@
+[package]
+name = "kestrel-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[package.metadata.cargo-fuzz]
+targets = ["fuzz_client_hello", "fuzz_data_frame", "fuzz_udp_packet"]
+
+[[bin]]
+name = "fuzz_client_hello"
+path = "fuzz_targets/fuzz_client_hello.rs"
+
+[[bin]]
+name = "fuzz_data_frame"
+path = "fuzz_targets/fuzz_data_frame.rs"
+
+[[bin]]
+name = "fuzz_udp_packet"
+path = "fuzz_targets/fuzz_udp_packet.rs"
+
+[dependencies]
+bytes = "1"
+libfuzzer-sys = "0.4"
+kestrel-crypto = { path = "../crates/kestrel-crypto" }
+kestrel-stealth = { path = "../crates/kestrel-stealth" }
+kestrel-transport = { path = "../crates/kestrel-transport" }
+kestrel-tun = { path = "../crates/kestrel-tun" }

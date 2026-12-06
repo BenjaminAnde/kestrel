@@ -1,0 +1,9 @@
+# Source-of-truth for the 5 000 LoC budget: Rust sources only.
+exclude = [
+  "target",
+  "**/target",
+  ".git",
+  "docs",
+  ".combat",
+]
+types = ["Rust"]

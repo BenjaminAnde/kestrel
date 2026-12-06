@@ -1,0 +1,19 @@
+[package]
+name = "kestrel-crypto"
+version.workspace = true
+rust-version = "1.100.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+
+[dependencies]
+aes-gcm = { version = "0.11", features = ["bytes"] }
+blake3 = "1"
+bytes = "1"
+inout = "0.2"
+chacha20poly1305 = { version = "0.11", features = ["bytes"] }
+ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }
+subtle = "2"
+x25519-dalek = { version = "3", features = ["getrandom", "zeroize"] }
+zeroize = "1"

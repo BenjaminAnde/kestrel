@@ -1,0 +1,36 @@
+# Rust build
+/target/
+**/target/
+**/*.rs.bk
+
+# Combat test artifacts
+/.combat/
+/diagnostics/
+*.pcap
+*.log
+cli_nft.txt
+srv_nft.txt
+cli_route.txt
+
+# Secrets
+server.toml
+client.toml
+!*.toml.example
+*.pem
+*.key
+*.p12
+*.pfx
+seal.key
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# Local env
+.env
+.env.local
