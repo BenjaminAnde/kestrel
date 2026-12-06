@@ -331,7 +331,8 @@ async fn main() {
                             (Some(a), Some(b)) => a == b.ip(),
                             _ => false,
                         };
-                        if !bound {
+                        let fresh = !t.lock().await.inactive_since(Duration::from_secs(30)).contains(&old_cid);
+                        if !bound || !fresh {
                             break;
                         }
                         let adopted = match assigned_c.lock() {
