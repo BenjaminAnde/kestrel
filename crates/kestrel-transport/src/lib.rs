@@ -873,12 +873,12 @@ pub struct PeerState {
     pub addr: SocketAddr,
     pub session: Arc<Mutex<Session>>,
     pub hdr_key: [u8; 32],
+    pub fec: FecDecoder,
     pub last_seen: Instant,
 }
 
 pub struct ServerTransport {
     pub peers: Arc<RwLock<HashMap<u64, PeerState>>>,
-    fec: FecDecoder,
     socket: Arc<UdpSocket>,
     hdr_key: [u8; 32],
     probe_replies: Mutex<HashMap<u64, (Instant, u32)>>,
@@ -893,12 +893,12 @@ impl ServerTransport {
         s.bind(&socket2::SockAddr::from(bind))?;
         s.set_nonblocking(true)?;
         let std: std::net::UdpSocket = s.into();
-        Ok(Self { peers: Arc::new(RwLock::new(HashMap::new())), fec: FecDecoder::default(), socket: Arc::new(UdpSocket::from_std(std)?), hdr_key: [0u8; 32], probe_replies: Mutex::new(HashMap::new()), verbose: false })
+        Ok(Self { peers: Arc::new(RwLock::new(HashMap::new())), socket: Arc::new(UdpSocket::from_std(std)?), hdr_key: [0u8; 32], probe_replies: Mutex::new(HashMap::new()), verbose: false })
     }
     pub fn register(&self, conn_id: u64, addr: SocketAddr, session: Session) {
         let hdr_key = header_key(session.master_secret());
         if let Ok(mut p) = self.peers.write() {
-            p.insert(conn_id, PeerState { addr, session: Arc::new(Mutex::new(session)), hdr_key, last_seen: Instant::now() });
+            p.insert(conn_id, PeerState { addr, session: Arc::new(Mutex::new(session)), hdr_key, fec: FecDecoder::default(), last_seen: Instant::now() });
         }
     }
 
@@ -919,26 +919,28 @@ impl ServerTransport {
         p.get(&conn_id).map(|v| v.session.clone())
     }
     /// Returns (conn_id, peer_addr, plaintext) after AEAD + roaming update.
-    pub fn handle_datagram(&mut self, raw: &[u8], from: SocketAddr) -> Result<Option<(u64, SocketAddr, Vec<u8>)>, TransportError> {
+    pub fn handle_datagram(&self, raw: &[u8], from: SocketAddr) -> Result<Option<(u64, SocketAddr, Vec<u8>)>, TransportError> {
         let (_, hdr, payload, _) = match self.unmask_peer(raw) {
             Some(v) => v,
             None => {   return Ok(None); }
         };
-        if self.fec.len() > 512 {
-            let floor = hdr.seq.saturating_sub(512 * FEC_GROUP as u64);
-            self.fec.prune(floor);
-        }
-        // FEC has no AEAD tag on the v1 wire: its output is authenticated in
-        // open_data() before delivery, and completed groups are never overwritten.
-        if hdr.flags & FLAG_FEC != 0 {
-            if payload.len() < 16 { return Ok(None); }
-            let mut lens = [0u16; FEC_GROUP];
-            for (i, l) in lens.iter_mut().enumerate() { *l = match u16_at(payload, i * 2) { Some(v) => v, None => return Ok(None) }; }
-            let xor = match payload.get(16..) { Some(v) => v, None => return Ok(None) };
-            let rec = self.fec.on_fec(hdr.seq, lens, xor);
-            return match rec { Some((seq, p)) => self.open_data(hdr.conn_id, seq, &p, from), None => Ok(None) };
-        }
-        let rec = self.fec.on_data(hdr.seq, payload);
+        // Each peer owns its FEC groups: identical base seq from two clients must
+        // never overwrite one another. Drop the lock before open_data() re-locks peers.
+        let rec = {
+            let mut peers = match self.peers.write() { Ok(v) => v, Err(_) => return Err(TransportError::Lock) };
+            let peer = match peers.get_mut(&hdr.conn_id) { Some(v) => v, None => return Ok(None) };
+            let fec = &mut peer.fec;
+            if fec.len() > 512 { fec.prune(hdr.seq.saturating_sub(512 * FEC_GROUP as u64)); }
+            if hdr.flags & FLAG_FEC != 0 {
+                if payload.len() < 16 { return Ok(None); }
+                let mut lens = [0u16; FEC_GROUP];
+                for (i, l) in lens.iter_mut().enumerate() { *l = match u16_at(payload, i * 2) { Some(v) => v, None => return Ok(None) }; }
+                let xor = match payload.get(16..) { Some(v) => v, None => return Ok(None) };
+                fec.on_fec(hdr.seq, lens, xor)
+            } else {
+                fec.on_data(hdr.seq, payload)
+            }
+        };
         match rec {
             Some((seq, p)) => self.open_data(hdr.conn_id, seq, &p, from),
             None => self.open_data(hdr.conn_id, hdr.seq, payload, from),
@@ -1061,7 +1063,10 @@ impl ServerTransport {
             && let Some(v) = p.get_mut(&conn_id) { v.last_seen = Instant::now(); }
     }
     pub fn remove(&self, conn_id: u64) {
-        if let Ok(mut p) = self.peers.write() { p.remove(&conn_id); }
+        if let Ok(mut p) = self.peers.write() {
+            if let Some(peer) = p.get_mut(&conn_id) { peer.fec.prune(u64::MAX); }
+            p.remove(&conn_id);
+        }
     }
     pub fn inactive_since(&self, ttl: Duration) -> Vec<u64> {
         match self.peers.read() {
@@ -1204,9 +1209,24 @@ mod tests {
         let raw = b.get(..n).unwrap_or_default();
         let primary = match c.hopper.load(0).and_then(|s| s.local_addr().ok()) { Some(v) => v, None => panic!("primary") };
         assert_eq!(from.port(), primary.port());
-        let mut server = srv;
+        let server = srv;
         let out = ok(server.handle_datagram(raw, from));
         match out { Some((id, addr, p)) => { assert_eq!(id, cid); assert_eq!(addr.port(), primary.port()); assert_eq!(p, b"roam"); }, None => panic!("no decrypt") }
+    }
+
+    #[tokio::test]
+    async fn fec_decoders_are_isolated_per_peer() {
+        let (_, a_srv, _) = pair();
+        let (_, b_srv, _) = pair();
+        let srv = match ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())) { Ok(v) => v, Err(e) => panic!("{e:?}") };
+        srv.register(1, srv.socket().local_addr().unwrap_or_else(|_| unreachable!()), a_srv);
+        srv.register(2, srv.socket().local_addr().unwrap_or_else(|_| unreachable!()), b_srv);
+        if let Ok(mut peers) = srv.peers.write() {
+            if let Some(a) = peers.get_mut(&1) { let _ = a.fec.on_fec(0, [8u16; FEC_GROUP], &[1u8; 8]); }
+            if let Some(b) = peers.get_mut(&2) { let _ = b.fec.on_fec(0, [8u16; FEC_GROUP], &[2u8; 8]); }
+            assert_eq!(peers.get(&1).map(|v| v.fec.fec.get(&0)), Some(Some(&vec![1u8; 8])));
+            assert_eq!(peers.get(&2).map(|v| v.fec.fec.get(&0)), Some(Some(&vec![2u8; 8])));
+        }
     }
 
     #[tokio::test]
@@ -1371,7 +1391,7 @@ mod tests {
     #[tokio::test]
     async fn replayed_packet_cannot_hijack_address() {
         let (client_s, server_s, _) = pair();
-        let mut srv = match ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())) { Ok(v) => v, Err(e) => panic!("{e:?}") };
+        let srv = match ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())) { Ok(v) => v, Err(e) => panic!("{e:?}") };
         let srv_addr = match srv.socket().local_addr() { Ok(v) => v, Err(e) => panic!("{e:?}") };
         let cid = 0xC1C2C3C4C5C6C7C8u64;
         srv.register(cid, srv_addr, server_s);
@@ -1409,7 +1429,7 @@ mod tests {
     #[tokio::test]
     async fn nat_rewritten_source_is_accepted_and_addr_updated_after_open() {
         let (client_s, server_s, _) = pair();
-        let mut srv = match ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())) { Ok(v) => v, Err(e) => panic!("{e:?}") };
+        let srv = match ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())) { Ok(v) => v, Err(e) => panic!("{e:?}") };
         let srv_addr = match srv.socket().local_addr() { Ok(v) => v, Err(e) => panic!("{e:?}") };
         let cid = 0x1234567887654321u64;
         let stale: SocketAddr = "127.0.0.1:40000".parse().unwrap_or_else(|_| unreachable!());
@@ -1494,7 +1514,7 @@ mod tests {
         let mut seen = Vec::new();
         for _ in 0..2 {
             let mut buf = BytesMut::with_capacity(2048);
-            let mut g = srv.lock().await;
+            let g = srv.lock().await;
             let (n, from) = ok(g.recv_from(&mut buf).await);
             let raw = match buf.get(..n).map(|v| v.to_vec()) { Some(v) => v, None => continue };
             if let Some(out) = ok(g.handle_datagram(&raw, from)) { seen.push(out.2); }
@@ -1551,7 +1571,7 @@ mod tests {
 
         ok(a.send(b"after").await);
         let mut buf = BytesMut::with_capacity(2048);
-        let mut g = srv.lock().await;
+        let g = srv.lock().await;
         let (n, from) = ok(ok(tokio::time::timeout(Duration::from_secs(2), g.recv_from(&mut buf)).await));
         let raw = match buf.get(..n).map(|v| v.to_vec()) { Some(v) => v, None => panic!("short") };
         if let Some(out) = ok(g.handle_datagram(&raw, from)) { assert_eq!(out.2, b"after"); }

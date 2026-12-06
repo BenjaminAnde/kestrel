@@ -40,7 +40,7 @@ fn forged(flags: u8, cid: u64, seq: u64, payload: &[u8], key: &[u8; 32]) -> Vec<
 #[tokio::test]
 async fn forged_replay_seq_does_not_poison_the_session() {
     let (client_s, server_s) = pair();
-    let mut srv = ok(ServerTransport::new(addr("127.0.0.1:0")));
+    let srv = ok(ServerTransport::new(addr("127.0.0.1:0")));
     let srv_addr = ok(srv.socket().local_addr());
     let cid = 0xC0FFEEu64;
     let hkey = header_key(client_s.master_secret());
