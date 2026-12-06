@@ -102,7 +102,9 @@ async fn main() {
     let mut stealth_cfg = stealth_config(&cfg.sni, &cfg.fallback_addr);
     stealth_cfg.stealth_psk = match decode_psk(&cfg.stealth_psk) { Some(v) => v, None => die("bad stealth_psk") };
     let stealth = Arc::new(kestrel_stealth::StealthServer::new(kp, stealth_cfg));
-    let server_transport = match ServerTransport::new(bind) { Ok(v) => v, Err(e) => die(e) };
+    let mut server_transport = match ServerTransport::new(bind) { Ok(v) => v, Err(e) => die(e) };
+    server_transport.set_verbose(verbose);
+    let probe_verbose = verbose;
     let transport = Arc::new(tokio::sync::Mutex::new(server_transport));
     let _hop_nft = match cfg.udp_port_range {
         Some(r) => match NftGuard::hop(bind.port(), r) { Ok(g) => Some(g), Err(e) => { eprintln!("nft port hop: {e}"); None } },
@@ -131,6 +133,7 @@ async fn main() {
             if let Ok((n, from)) = sock.recv_from(&mut b).await {
                 let raw = match b.get(..n).map(|v| v.to_vec()) { Some(v) => v, None => continue };
                 if let Some(h) = t_udp.lock().await.check_probe(&raw) {
+                    if probe_verbose { eprintln!("[SRV] received UDP probe from {from}, sending reply"); }
                     let adopted = match assigned_udp.lock() {
                         Ok(m) => m.iter().find(|(_, v)| **v == h.conn_id).map(|(k, _)| *k),
                         Err(_) => None,
@@ -145,6 +148,7 @@ async fn main() {
                 }
                 let handled = { t_udp.lock().await.handle_datagram(&raw, from) };
                 if let Ok(Some((cid, _, plain))) = handled {
+                    if probe_verbose { eprintln!("[SRV] UDP datagram from {from}, cid {cid:#x}: restoring UDP_ACTIVE"); }
                     t_udp.lock().await.touch(cid);
                     // A valid UDP datagram means the client is back in UDP_ACTIVE:
                     // drop its (possibly dead) TCP writer and re-bind the assigned

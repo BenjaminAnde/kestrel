@@ -185,6 +185,12 @@ ping_check "udp_blocked_tcp_failover"
 
 log "unblock UDP -> expect UDP failback within 30s"
 ip netns exec "$CNS" nft delete table inet kestrel_block
+if ip netns exec "$SNS" nft list table inet kestrel_hop >/dev/null 2>&1; then
+  log "PORT_HOP_REDIRECT OK (inet kestrel_hop intact in server netns)"
+else
+  log "PORT_HOP_REDIRECT FAIL: server-side redirect was lost"
+  FAIL_COUNT=$((FAIL_COUNT + 1))
+fi
 sleep 35
 ping_check "udp_restored_failback"
 

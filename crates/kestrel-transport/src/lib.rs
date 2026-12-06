@@ -468,6 +468,7 @@ pub struct ClientTransport {
     hop_base: SocketAddr,
     hdr_key: [u8; 32],
     junk_sent: bool,
+    verbose: bool,
 }
 
 impl ClientTransport {
@@ -486,7 +487,7 @@ impl ClientTransport {
             fec_enc: FecEncoder::default(), fec_dec: FecDecoder::default(),
             pacer: Pacer::new(mbps), quality: QualityMonitor::default(),
             tcp_write: None, tcp_rx: None, buffers, udp_blocked: false, udp_conn_id: conn_id,
-            hop_base: server_udp, hdr_key, junk_sent: false,
+            hop_base: server_udp, hdr_key, junk_sent: false, verbose: false,
         })
     }
 
@@ -494,6 +495,13 @@ impl ClientTransport {
     pub fn on_tcp(&self) -> bool { self.tcp_write.is_some() }
     pub fn udp_blocked(&self) -> bool { self.udp_blocked }
     pub fn set_header_key(&mut self, key: [u8; 32]) { self.hdr_key = key; }
+    pub fn set_verbose(&mut self, verbose: bool) { self.verbose = verbose; }
+    /// Recompute the current hop slot; required after a long TCP fallback where
+    /// the cached destination port may belong to an expired 45 s slot.
+    pub fn refresh_slot_now(&mut self) -> SocketAddr {
+        if let Some(addr) = self.hopper.refresh_slot(self.hop_base) { self.server_udp = addr; }
+        self.server_udp
+    }
     pub fn note_sent(&mut self) { self.quality.on_sent(); }
 
     /// Three high-entropy junk datagrams before the first real packet.
@@ -606,8 +614,10 @@ impl ClientTransport {
                 let mut pbuf = BytesMut::from(payload);
                 let ok = match udps.lock() { Ok(mut s) => s.open_raw(hdr.seq, &aad, &mut pbuf).is_ok(), Err(_) => false };
                 if ok {
+                    if self.verbose { eprintln!("[CLI] received Probe Reply, switching to UDP_ACTIVE"); }
                     self.session = udps;
                     self.conn_id = self.udp_conn_id;
+                    self.refresh_slot_now();
                     self.udp_session = None;
                     // Explicit FIN: otherwise the server keeps a live tcp_writer
                     // for this conn_id and routes UDP replies into a dead socket.
@@ -770,9 +780,12 @@ impl ClientTransport {
     }
 
     /// Send three UDP probe datagrams while in TCP fallback mode.
-    pub async fn send_probes(&self) -> Result<(), TransportError> {
-        let udps = match self.udp_session.as_ref() { Some(v) => v, None => return Ok(()) };
-        
+    pub async fn send_probes(&mut self) -> Result<(), TransportError> {
+        let udps = match self.udp_session.as_ref() { Some(v) => v.clone(), None => return Ok(()) };
+        // A 60 s TCP fallback spans more than one hop slot: never probe the
+        // port cached before the block.
+        let dest = self.refresh_slot_now();
+        if self.verbose { eprintln!("[CLI] sending UDP probe on port {}", dest.port()); }
         let sock = self.hopper.active().ok_or(TransportError::Length)?;
         for _ in 0..3 {
             let mut b = alloc(0);
@@ -820,6 +833,7 @@ pub struct ServerTransport {
     socket: Arc<UdpSocket>,
     hdr_key: [u8; 32],
     probe_replies: Mutex<HashMap<u64, (Instant, u32)>>,
+    verbose: bool,
 }
 
 impl ServerTransport {
@@ -830,7 +844,7 @@ impl ServerTransport {
         s.bind(&socket2::SockAddr::from(bind))?;
         s.set_nonblocking(true)?;
         let std: std::net::UdpSocket = s.into();
-        Ok(Self { peers: Arc::new(RwLock::new(HashMap::new())), fec: FecDecoder::default(), socket: Arc::new(UdpSocket::from_std(std)?), hdr_key: [0u8; 32], probe_replies: Mutex::new(HashMap::new()) })
+        Ok(Self { peers: Arc::new(RwLock::new(HashMap::new())), fec: FecDecoder::default(), socket: Arc::new(UdpSocket::from_std(std)?), hdr_key: [0u8; 32], probe_replies: Mutex::new(HashMap::new()), verbose: false })
     }
     pub fn register(&self, conn_id: u64, addr: SocketAddr, session: Session) {
         let hdr_key = header_key(session.master_secret());
@@ -917,6 +931,7 @@ impl ServerTransport {
     pub fn check_probe(&self, raw: &[u8]) -> Option<UdpHeader> {
         let (_, _, payload, key) = self.unmask_peer(raw)?;
         let hdr = ServerTransport::is_probe(raw, &key)?;
+        if self.verbose { eprintln!("[SRV] received UDP probe for cid {:#x}, sending reply", hdr.conn_id); }
         let shared = self.session(hdr.conn_id)?;
         let mut buf = BytesMut::from(payload);
         let mut aad = [0u8; HEADER_LEN];
@@ -984,6 +999,8 @@ impl ServerTransport {
     pub fn socket(&self) -> Arc<UdpSocket> { self.socket.clone() }
     pub fn set_header_key(&mut self, key: [u8; 32]) { self.hdr_key = key; }
     pub fn header_key(&self) -> [u8; 32] { self.hdr_key }
+    pub fn set_verbose(&mut self, verbose: bool) { self.verbose = verbose; }
+    pub fn verbose(&self) -> bool { self.verbose }
     pub fn contains(&self, conn_id: u64) -> bool {
         self.peers.read().map(|p| p.contains_key(&conn_id)).unwrap_or(false)
     }
@@ -1139,6 +1156,46 @@ mod tests {
         assert!(dec.len() <= 512);
         dec.completed.insert(7);
         assert!(dec.on_fec(7, [8u16; FEC_GROUP], &[0u8; 8]).is_none());
+    }
+
+    #[tokio::test]
+    async fn probes_refresh_expired_hop_slot() {
+        let (client_s, server_s, _) = pair();
+        let secret = [9u8; 32];
+        let range = [30000u16, 30100];
+        let now_slot = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() / 45;
+        let port = derive_hop_port(&secret, now_slot, range);
+        let srv: SocketAddr = SocketAddr::new("127.0.0.1".parse().unwrap_or_else(|_| unreachable!()), port);
+        let cid = 0x4242u64;
+        let mut srv = match ServerTransport::new(srv) { Ok(v) => v, Err(e) => panic!("{e:?}") };
+        srv.set_verbose(true);
+        let srv_addr = match srv.socket.local_addr() { Ok(v) => v, Err(e) => panic!("{e:?}") };
+        let mut c = match ClientTransport::new(
+            "127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()),
+            srv_addr, srv_addr, cid, client_s, None,
+        ) { Ok(v) => v, Err(e) => panic!("{e:?}") };
+        c.set_verbose(true);
+        c.set_hop_schedule(range, secret);
+        let c_addr = match c.hopper.active().and_then(|s| s.local_addr().ok()) { Some(v) => v, None => panic!("local") };
+        srv.register(cid, c_addr, server_s);
+        // Simulate a 60 s TCP fallback: the cached slot is long expired.
+        c.hopper.slot = 0;
+        c.server_udp = SocketAddr::new(srv_addr.ip(), derive_hop_port(&secret, 0, range));
+        c.udp_session = Some(c.session.clone());
+
+        ok(c.send_probes().await);
+        assert_eq!(c.server_udp.port(), port);
+        let mut buf = BytesMut::with_capacity(2048);
+        let (n, from) = ok(srv.recv_from(&mut buf).await);
+        let raw = match buf.get(..n).map(|v| v.to_vec()) { Some(v) => v, None => panic!("short") };
+        let hdr = match srv.check_probe(&raw) { Some(v) => v, None => panic!("probe rejected") };
+        ok(srv.reply_probe(hdr, from).await);
+        for _ in 0..8 {
+            if c.udp_session.is_none() { break; }
+            let _ = c.recv_once().await;
+        }
+        assert!(c.udp_session.is_none(), "Probe Reply was not processed");
     }
 
     #[test]

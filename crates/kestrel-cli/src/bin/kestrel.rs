@@ -106,6 +106,7 @@ async fn main() {
     if let Some(range) = cfg.udp_port_range {
         transport.set_hop_schedule(range, hop_secret);
     }
+    transport.set_verbose(args.verbose);
     let transport = Arc::new(tokio::sync::Mutex::new(transport));
     let device = match OsTun::create_with_addr(&cfg.tun_name, &tunnel_ip.to_string()) { Ok(v) => v, Err(e) => die(e) };
     // Reassert the address/route granted in the assign frame before the main
@@ -193,7 +194,7 @@ async fn main() {
                     && let Err(e) = t.maybe_failover(&ek, &scfg).await { eprintln!("failover: {e:?}"); }
             }
             _ = probe.tick() => {
-                let t = transport.lock().await;
+                let mut t = transport.lock().await;
                 if t.on_tcp()
                     && let Err(e) = t.send_probes().await { eprintln!("udp probes: {e:?}"); }
             }
