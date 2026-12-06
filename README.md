@@ -60,8 +60,13 @@ site for active probers.
 curl -fsSL https://raw.githubusercontent.com/kestrel-vpn/kestrel/v1.1.0/scripts/install.sh | sudo bash
 ```
 
-The installer detects `x86_64`/`aarch64`, downloads a verified release tarball
-(or builds from source), generates keys, writes `/etc/kestrel/server.toml` with
+> **TOFU / root warning.** The one-liner runs as root via `sudo bash`. The first
+> install trusts the GitHub release and its `.sha256` from the same source — there
+> is no independent trust anchor. Verify the release fingerprint out-of-band
+> before deploying; a source fallback logs the exact git commit it built.
+
+The installer detects `x86_64`/`aarch64`, downloads a release tarball and requires
+a matching SHA256 checksum (or builds from source), generates keys, writes `/etc/kestrel/server.toml` with
 `auto_route = true` and `fallback_addr = "auto"`, registers and starts
 `kestreld.service`, then prints a ready connection URI.
 

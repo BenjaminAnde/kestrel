@@ -60,12 +60,13 @@ BIN_SERVER=""
 if curl -fsSL --retry 3 --max-time 120 "$URL" -o "$TMP/$ASSET"; then
     log "downloaded $ASSET"
     SHA_URL="https://github.com/${REPO}/releases/download/${VERSION}/kestrel-${VERSION}-linux-${ARCH}.sha256"
-    if curl -fsSL --max-time 30 "$SHA_URL" -o "$TMP/checksums.txt" && command -v sha256sum >/dev/null 2>&1; then
-        expected="$(awk -v f="$ASSET" '$2 == f {print $1; exit}' "$TMP/checksums.txt")"
-        actual="$(sha256sum "$TMP/$ASSET" | awk '{print $1}')"
-        [[ -n "$expected" && "$expected" == "$actual" ]] || die "SHA256 mismatch for $ASSET"
-        log "checksum verified"
-    fi
+    command -v sha256sum >/dev/null 2>&1 || die "Checksum missing, aborting"
+    curl -fsSL --max-time 30 "$SHA_URL" -o "$TMP/checksums.txt" || die "Checksum missing, aborting"
+    expected="$(awk -v f="$ASSET" '$2 == f {print $1; exit}' "$TMP/checksums.txt")"
+    [[ -n "$expected" ]] || die "Checksum missing, aborting"
+    actual="$(sha256sum "$TMP/$ASSET" | awk '{print $1}')"
+    [[ "$expected" == "$actual" ]] || die "SHA256 mismatch for $ASSET"
+    log "checksum verified"
     tar -xzf "$TMP/$ASSET" -C "$TMP"
     BIN_CLIENT="$(find "$TMP" -type f -name kestrel -perm -u+x | head -n1)"
     BIN_SERVER="$(find "$TMP" -type f -name kestreld -perm -u+x | head -n1)"
@@ -75,6 +76,8 @@ else
     command -v cargo >/dev/null 2>&1 || die "cargo is required for source build (or fix KESTREL_REPO/KESTREL_VERSION)"
     git clone --depth 1 --branch "$VERSION" "https://github.com/${REPO}.git" "$TMP/src" \
         || git clone --depth 1 "https://github.com/${REPO}.git" "$TMP/src"
+    SOURCE_COMMIT="$(git -C "$TMP/src" rev-parse HEAD)"
+    log "source build pinned at ${SOURCE_COMMIT}"
     cargo build --release --manifest-path "$TMP/src/Cargo.toml" -p kestrel-cli --bins
     BIN_CLIENT="$TMP/src/target/release/kestrel"
     BIN_SERVER="$TMP/src/target/release/kestreld"
