@@ -206,12 +206,12 @@ impl ConnectionUri {
             tun_name: "kestrel0".into(),
             tun_ip: "10.0.0.2".into(),
             tun_ip6: default_tun_ip6(),
-            allowed_ips: vec!["0.0.0.0/0".into()],
+            allowed_ips: vec!["0.0.0.0/0".into(), "::/0".into()],
             brutal_mbps: self.mbps,
             fallback_addr: listen.to_string(),
             assign_ip_from_server: true,
             udp_port_range: Some([58300, 58399]),
-            auto_route: false,
+            auto_route: true,
         }
     }
 }
@@ -546,6 +546,8 @@ mod tests {
         assert_eq!(u.sni, "cloudflare.com");
         assert_eq!(u.psk_hex, k.psk_hex);
         let c = u.into_client_config("1.1.1.1:443");
+        assert!(c.auto_route);
+        assert!(c.allowed_ips.iter().any(|p| p == "::/0"));
         err(validate_client(&c));
     }
 
