@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use blake3::Hasher;
@@ -15,6 +15,7 @@ use kestrel_crypto::{
     client_offer, server_accept, CryptoError, KemKeypair, Offer, Accepted, HEADROOM, TAG_LEN,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Semaphore;
 
 pub const KEY_SHARE_GROUP: u16 = 0x11EC; // X25519MLKEM768
 const WINDOW: u64 = 60;
@@ -586,17 +587,46 @@ pub struct StealthServer {
     secret: [u8; 32],
     cache: ReplayCache,
     cfg: StealthConfig,
+    relay_permits: Arc<Semaphore>,
+    clients: Mutex<HashMap<IpAddr, (Instant, u32)>>,
 }
 
 impl StealthServer {
     pub fn new(kp: KemKeypair, cfg: StealthConfig) -> Self {
         let secret = stealth_key(&cfg.stealth_psk);
-        Self { kp, secret, cache: ReplayCache::default(), cfg }
+        Self {
+            kp, secret, cache: ReplayCache::default(), cfg,
+            relay_permits: Arc::new(Semaphore::new(64)),
+            clients: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn allow_peer(&self, ip: Option<IpAddr>) -> bool {
+        let ip = match ip { Some(v) => v, None => return false };
+        let mut g = match self.clients.lock() { Ok(v) => v, Err(_) => return false };
+        let now = Instant::now();
+        let e = g.entry(ip).or_insert((now, 0));
+        if now.duration_since(e.0) >= Duration::from_secs(10) { *e = (now, 0); }
+        if e.1 >= 8 { return false; }
+        e.1 += 1;
+        true
+    }
+
+    /// One permit and one hard deadline for the entire handshake/relay session.
+    pub async fn handle(&self, stream: tokio::net::TcpStream)
+        -> Result<(Option<AcceptedHandshake>, tokio::net::TcpStream), StealthError>
+    {
+        let peer = stream.peer_addr().ok().map(|a| a.ip());
+        if !self.allow_peer(peer) { return Err(StealthError::Format); }
+        let _permit = tokio::time::timeout(Duration::from_secs(10), self.relay_permits.acquire())
+            .await.map_err(|_| StealthError::Timeout)?.map_err(|_| StealthError::Timeout)?;
+        tokio::time::timeout(Duration::from_secs(300), self.handle_inner(stream))
+            .await.map_err(|_| StealthError::Timeout)?
     }
 
     /// Reads the first fragment. Authentic -> ServerHello and session material;
     /// anything else -> transparent TCP relay to cfg.fallback_addr.
-    pub async fn handle(&self, mut stream: tokio::net::TcpStream)
+    async fn handle_inner(&self, mut stream: tokio::net::TcpStream)
         -> Result<(Option<AcceptedHandshake>, tokio::net::TcpStream), StealthError>
     {
         // Read incrementally and decide as soon as the record is complete (or is
@@ -766,6 +796,14 @@ mod tests {
             ok(server_session.open(seq, b"aad", &mut full));
             assert_eq!(&full.get(HEADROOM..).unwrap_or_default(), b"0123456789abcdefghijkl12");
         }
+    }
+
+    #[test]
+    fn relay_rate_limit_blocks_burst_from_one_ip() {
+        let server = StealthServer::new(KemKeypair::generate(), cfg(SocketAddr::from(([127, 0, 0, 1], 1))));
+        let ip = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)));
+        for _ in 0..8 { assert!(server.allow_peer(ip)); }
+        assert!(!server.allow_peer(ip));
     }
 
     #[test]

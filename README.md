@@ -36,7 +36,8 @@ site for active probers.
 2. **REALITY-style decoy.** A probe that fails the stealth check is relayed
    unchanged to `fallback_addr = "auto"` — i.e. `<sni>:443`, but only for public
    DNS names resolving to global addresses; IP literals, loopback/private/link-local
-   targets go to the fixed decoy instead. No protocol error is ever leaked.
+   targets go to the fixed decoy instead. Relays are capped at 64 concurrent
+   sessions with a per-IP limit and a hard deadline. No protocol error is ever leaked.
 3. **Stealth tag + replay cache.** A 32-byte `session_id` carries a timestamped
    BLAKE3 tag keyed by a pre-shared `stealth_psk` (distributed in the URI), not
    by the public EK; a 16 384-entry ring cache rejects valid-but-replayed tags

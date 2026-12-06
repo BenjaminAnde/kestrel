@@ -116,8 +116,10 @@ relay of the already-read bytes to `fallback_addr`:
 * `host:port` — resolve at connect time;
 * `ip:port` — connect directly.
 
-The active prober therefore receives a genuine TLS certificate from the decoy
-site. Kestrel emits no protocol-specific error.
+Relays are bounded by a global semaphore (64 concurrent sessions), a per-IP rate
+limit (8 handshakes / 10 s) and a single 300 s deadline covering the whole
+`handle()` call (10 s to obtain a permit). The active prober therefore receives a
+genuine TLS certificate from the decoy site. Kestrel emits no protocol-specific error.
 
 ## 6. TCP control/data framing (0x18 / 0x1A / 0x4D)
 
