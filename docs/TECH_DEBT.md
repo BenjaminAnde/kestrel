@@ -1,4 +1,19 @@
-# Kestrel v1.1.0 — Technical Debt (carry into v1.1.1)
+# Kestrel v1.1.1 — Technical Debt
+
+## Resolved in v1.1.1 (final audit P0)
+
+The following P0 findings are **fixed and closed** in v1.1.1:
+
+- ~~A-001~~ failover condition (`!failback_done()` → `!on_tcp()`) — `83e2b1d`
+- ~~A-002~~ unbounded TCP failover handshake (8 s timeout) — `074d7ac`
+- ~~A-003~~ IP assigned before peer registration — `03e959b`
+- ~~A-004~~ FEC decoder shared between peers — `8159cf0`
+- ~~A-005~~ relay semaphore held during authentic handshakes — `0595bfd`
+- ~~A-006~~ SSRF via IPv4-mapped/reserved IPv6 — `9d0bc2d`
+- ~~A-007~~ fuzz targets did not compile — `1bde80e`
+- ~~A-008~~ unbounded per-IP HashMap — `823b154`
+
+## Still open — wire-format changes (carry into v1.2.0)
 
 These two items were **accepted deviations** from the audit during Wave 3.
 Both require a wire-format change, so they were deliberately kept out of v1.1.0.
