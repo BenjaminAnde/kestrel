@@ -84,7 +84,7 @@ sudo kestrel --uri 'kestrel://<ek>:<psk>@<vps-ip>:58321?sni=cloudflare.com#kestr
 
 `--auto-route` installs split routes (`0.0.0.0/1`, `128.0.0.0/1`, `::/1`,
 `8000::/1`) plus an exception for the server address, and rolls everything back
-on exit — including SIGINT. See `server.toml.example` and `client.toml.example`.
+on exit — including SIGINT and SIGTERM. See `server.toml.example` and `client.toml.example`.
 
 ## Build and verify
 

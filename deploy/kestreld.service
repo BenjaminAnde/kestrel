@@ -5,6 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+KillSignal=SIGINT
 User=root
 Group=root
 ExecStartPre=/sbin/sysctl -w net.ipv4.ip_forward=1

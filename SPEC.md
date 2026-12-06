@@ -240,7 +240,8 @@ With `auto_route = true` the client installs split routes (`0.0.0.0/1`,
 `128.0.0.0/1`, `::/1`, `8000::/1`) plus an explicit exception for the server's
 address through the original gateway, and enables forwarding plus an nftables
 `kestrel_nat` masquerade on the server. `RouteGuard`, `NftGuard` and the sysctl
-rollback restore the previous state on any exit path, including SIGINT.
+rollback restore the previous state on any exit path, including SIGINT and SIGTERM
+(the service unit uses `KillSignal=SIGINT`).
 
 ## 12. Security considerations
 

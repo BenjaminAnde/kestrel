@@ -288,10 +288,16 @@ pub async fn read_assign_frame<R: AsyncReadExt + Unpin>(r: &mut R, session: &mut
 }
 
 /// Route/sysctl/nft changes with automatic rollback on drop (kill-switch).
-pub struct RouteGuard { added: Vec<(String, Vec<String>)>, nft: bool }
+pub struct RouteGuard { undo: Vec<Vec<String>>, sysctl: Vec<(String, String)>, nft: bool }
+
+fn undo_args(args: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    if let Some(i) = out.iter().position(|s| s == "replace") { out[i] = "del".into(); }
+    out
+}
 
 impl RouteGuard {
-    pub fn empty() -> Self { Self { added: Vec::new(), nft: false } }
+    pub fn empty() -> Self { Self { undo: Vec::new(), sysctl: Vec::new(), nft: false } }
 
     fn run(args: &[&str]) -> Result<String, String> {
         let out = Command::new(args[0]).args(&args[1..]).output().map_err(|e| e.to_string())?;
@@ -301,7 +307,7 @@ impl RouteGuard {
 
     fn add(&mut self, args: &[&str]) -> Result<(), String> {
         Self::run(args)?;
-        self.added.push((args[0].to_string(), args[1..].iter().map(|s| s.to_string()).collect()));
+        self.undo.push(undo_args(args));
         Ok(())
     }
 
@@ -325,8 +331,13 @@ impl RouteGuard {
     }
 
     pub fn apply_server(&mut self) -> Result<(), String> {
-        let _ = Self::run(&["sysctl", "-qw", "net.ipv4.ip_forward=1"]);
-        let _ = Self::run(&["sysctl", "-qw", "net.ipv6.conf.all.forwarding=1"]);
+        for key in ["net.ipv4.ip_forward", "net.ipv6.conf.all.forwarding"] {
+            if let Ok(v) = Self::run(&["sysctl", "-q", key]) {
+                let old = v.split('=').nth(1).unwrap_or("0").trim().to_string();
+                self.sysctl.push((key.to_string(), old));
+            }
+            let _ = Self::run(&["sysctl", "-qw", &format!("{key}=1")]);
+        }
         let dev = Self::default_dev().ok_or("no default device")?;
         let cfg = format!(
             "table inet kestrel_nat {{\n  chain postrouting {{\n    type nat hook postrouting priority 100 ;\n    oifname \"{}\" masquerade\n  }}\n}}\n",
@@ -342,11 +353,11 @@ impl RouteGuard {
 
 impl Drop for RouteGuard {
     fn drop(&mut self) {
-        for (prog, args) in self.added.iter().rev() {
-            let mut cmd = Command::new(prog);
-            cmd.arg("del");
-            for a in args { cmd.arg(a); }
-            let _ = cmd.status();
+        for cmd in self.undo.iter().rev() {
+            let _ = Command::new(&cmd[0]).args(&cmd[1..]).status();
+        }
+        for (key, old) in &self.sysctl {
+            let _ = Command::new("sysctl").args(["-qw", &format!("{key}={old}")]).status();
         }
         if self.nft { let _ = Command::new("nft").args(["delete", "table", "inet", "kestrel_nat"]).status(); }
     }
@@ -376,6 +387,14 @@ mod tests {
         p.extend_from_slice(&src);
         p.extend_from_slice(&dst);
         p
+    }
+
+    #[test]
+    fn route_guard_undo_uses_route_del() {
+        let undo = undo_args(&["ip", "route", "replace", "0.0.0.0/1", "dev", "tun0"]);
+        assert_eq!(undo, ["ip", "route", "del", "0.0.0.0/1", "dev", "tun0"]);
+        let undo6 = undo_args(&["ip", "-6", "route", "replace", "::/1", "dev", "tun0"]);
+        assert_eq!(undo6, ["ip", "-6", "route", "del", "::/1", "dev", "tun0"]);
     }
 
     #[tokio::test]

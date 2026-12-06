@@ -21,6 +21,11 @@ use kestrel_transport::{
 use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::TcpListener;
+use tokio::signal::unix::{signal, SignalKind};
+
+async fn terminated(sig: &mut Option<tokio::signal::unix::Signal>) {
+    match sig { Some(s) => { let _ = s.recv().await; } None => std::future::pending::<()>().await }
+}
 
 const PEER_TTL: Duration = Duration::from_secs(180);
 
@@ -239,9 +244,13 @@ async fn main() {
     let listener = match TcpListener::bind(bind).await { Ok(v) => v, Err(e) => die(e) };
     let assigned_tcp = assigned.clone();
     println!("kestreld listening on {bind} (multi-peer, ttl={:?})", PEER_TTL);
+    let mut term = signal(SignalKind::terminate()).ok();
     loop {
-        let (stream, _) = match listener.accept().await { Ok(v) => v, Err(_) => continue };
-        
+        let (stream, _) = tokio::select! {
+            accepted = listener.accept() => match accepted { Ok(v) => v, Err(_) => continue },
+            _ = terminated(&mut term) => break,
+        };
+
         let h = stealth.clone();
         let t = transport.clone();
         let a = allowed.clone();
@@ -268,7 +277,10 @@ async fn main() {
 
             let mut sess = hs.accepted.session;
             let ip6 = assign_v6(ip);
-            let frame = match make_assign_frame(&mut sess, cid, ip, ip6) { Ok(v) => v, Err(e) => die(e) };
+            let frame = match make_assign_frame(&mut sess, cid, ip, ip6) {
+                Ok(v) => v,
+                Err(e) => { eprintln!("assign frame: {e:?}"); return; }
+            };
             if stream.write_all(&frame).await.is_err() { return; }
             if stream.flush().await.is_err() { return; }
             if let Ok(addr) = stream.peer_addr() { t.lock().await.register(cid, addr, sess); }

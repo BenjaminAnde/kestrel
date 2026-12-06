@@ -16,6 +16,11 @@ use kestrel_tun::OsTun;
 use kestrel_transport::ClientTransport;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
+use tokio::signal::unix::{signal, SignalKind};
+
+async fn terminated(sig: &mut Option<tokio::signal::unix::Signal>) {
+    match sig { Some(s) => { let _ = s.recv().await; } None => std::future::pending::<()>().await }
+}
 
 #[derive(Parser)]
 struct Args {
@@ -154,9 +159,11 @@ async fn main() {
         }
     });
     println!("kestrel connected to {server} (conn_id={cid:#x}, ip={tunnel_ip})");
+    let mut term = signal(SignalKind::terminate()).ok();
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
+            _ = terminated(&mut term) => break,
             Some(p) = rx.recv() => {
                 let mut t = transport.lock().await;
                 if let Err(e) = t.send(&p).await {
