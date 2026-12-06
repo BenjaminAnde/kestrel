@@ -145,8 +145,14 @@ fn is_public_ip(ip: IpAddr) -> bool {
                 || v.is_multicast() || o[0] == 0 || o[0] >= 224
                 || (o[0] == 100 && (o[1] & 0xC0) == 0x40))
         }
-        IpAddr::V6(v) => !(v.is_loopback() || v.is_unspecified() || v.is_multicast()
-            || v.is_unicast_link_local() || v.is_unique_local()),
+        IpAddr::V6(v) => {
+            if let Some(v4) = v.to_ipv4_mapped() { return is_public_ip(IpAddr::V4(v4)); }
+            let s = v.segments();
+            !(v.is_loopback() || v.is_unspecified() || v.is_multicast()
+                || v.is_unicast_link_local() || v.is_unique_local()
+                || (s[0] == 0x2001 && (s[1] == 0x0db8 || (s[1] == 0x0002 && s[2] == 0)))
+                || s[0] == 0x2002)
+        }
     }
 }
 
@@ -817,6 +823,14 @@ mod tests {
         assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
         assert!(!is_public_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
         assert!(is_public_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+    }
+
+    #[test]
+    fn fallback_allowlist_rejects_mapped_ipv4() {
+        for s in ["::ffff:127.0.0.1", "::ffff:169.254.169.254", "2001:db8::1", "2001:2::1", "2002::1"] {
+            let ip: IpAddr = s.parse().unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+            assert!(!is_public_ip(ip), "{s} must not be a fallback target");
+        }
     }
 
     #[test]
