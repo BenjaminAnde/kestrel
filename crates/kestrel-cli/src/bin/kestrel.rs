@@ -148,6 +148,8 @@ async fn main() {
         if let Err(e) = t.send_junk().await { eprintln!("junk: {e:?}"); }
     }
     let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut keepalive = tokio::time::interval(Duration::from_secs(60));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Dedicated reader: the select loop never holds the transport mutex while
     // waiting for a datagram, so send/tick/probe stay responsive in blackholes.
     let (net_tx, mut net_rx) = tokio::sync::mpsc::channel(64);
@@ -226,6 +228,10 @@ async fn main() {
                         Err(_) => eprintln!("failover: timed out"),
                     }
                 }
+            }
+            _ = keepalive.tick() => {
+                let mut t = transport.lock().await;
+                if let Err(e) = t.maybe_keepalive().await { eprintln!("keepalive: {e:?}"); }
             }
         }
     }

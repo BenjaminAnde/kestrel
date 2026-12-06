@@ -472,6 +472,7 @@ pub struct ClientTransport {
     udp_conn_id: u64,
     hop_base: SocketAddr,
     hdr_key: [u8; 32],
+    last_data_sent: Instant,
     junk_sent: bool,
     verbose: bool,
 }
@@ -492,7 +493,7 @@ impl ClientTransport {
             fec_enc: FecEncoder::default(), fec_dec: FecDecoder::default(),
             pacer: Pacer::new(mbps), quality: QualityMonitor::default(),
             tcp_write: None, tcp_rx: None, tcp_since: None, buffers, udp_blocked: false, udp_conn_id: conn_id,
-            hop_base: server_udp, hdr_key, junk_sent: false, verbose: false,
+            hop_base: server_udp, hdr_key, last_data_sent: Instant::now(), junk_sent: false, verbose: false,
         })
     }
 
@@ -536,6 +537,7 @@ impl ClientTransport {
         self.tcp_rx = None;
         self.tcp_since = None;
         self.udp_blocked = false;
+        self.last_data_sent = Instant::now();
         self.quality = QualityMonitor::default();
     }
     /// Recompute the current hop slot; required after a long TCP fallback where
@@ -545,6 +547,12 @@ impl ClientTransport {
         self.server_udp
     }
     pub fn note_sent(&mut self) { self.quality.on_sent(); }
+    /// Refresh the server-side peer TTL after 60 s without outbound data.
+    /// An empty UDP datagram still goes through AEAD and updates `last_seen`.
+    pub async fn maybe_keepalive(&mut self) -> Result<(), TransportError> {
+        if self.on_tcp() || self.last_data_sent.elapsed() < Duration::from_secs(60) { return Ok(()); }
+        self.send(&[]).await
+    }
 
     /// Three high-entropy junk datagrams before the first real packet.
     pub async fn send_junk(&mut self) -> Result<(), TransportError> {
@@ -569,6 +577,7 @@ impl ClientTransport {
     }
 
     pub async fn send(&mut self, plain: &[u8]) -> Result<(), TransportError> {
+        self.last_data_sent = Instant::now();
         if let Some(w) = self.tcp_write.as_mut() {
             let (seq, ct) = {
                 let mut s = match self.session.lock() { Ok(v) => v, Err(_) => return Err(TransportError::Lock) };
@@ -1033,6 +1042,7 @@ impl ServerTransport {
             return None;
         }
         entry.1 += 1;
+        self.touch(hdr.conn_id);
         Some(hdr)
     }
 
@@ -1245,6 +1255,29 @@ mod tests {
         ok(srv.send(cid, b"once!").await);
         let got = match c.recv_once().await { Some(v) => ok(v), None => panic!("no datagram") };
         assert_eq!(got, RecvEvent::Data(b"once!".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn valid_probe_touches_peer_last_seen() {
+        let (mut client_s, server_s, _) = pair();
+        let srv = ok(ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())));
+        let cid = 0x1234u64;
+        srv.register(cid, "127.0.0.1:1".parse().unwrap_or_else(|_| unreachable!()), server_s);
+        let hkey = ok(srv.peers.read()).get(&cid).map(|v| v.hdr_key).unwrap_or([0; 32]);
+        if let Some(p) = ok(srv.peers.write()).get_mut(&cid) { p.last_seen = Instant::now() - Duration::from_secs(200); }
+        assert!(srv.inactive_since(Duration::from_secs(180)).contains(&cid));
+        let seq = client_s.tx_seq();
+        let mut aad = [0u8; HEADER_LEN];
+        ok(write_header(&mut aad, UdpHeader { flags: FLAG_PROBE, conn_id: cid, seq }));
+        let mut b = alloc(0);
+        ok(client_s.seal(&aad, &mut b));
+        let off = HEADROOM - HEADER_LEN;
+        if let Some(h) = b.get_mut(off..off + HEADER_LEN) { ok(write_header(h, UdpHeader { flags: FLAG_PROBE, conn_id: cid, seq })); }
+        b.advance(off);
+        let m = header_mask(&hkey, b.get(HEADER_LEN..).unwrap_or_default());
+        if let Some(h) = b.get_mut(..HEADER_LEN) { apply_mask(h, &m); }
+        assert!(srv.check_probe(&b).is_some());
+        assert!(!srv.inactive_since(Duration::from_secs(180)).contains(&cid));
     }
 
     #[tokio::test]
