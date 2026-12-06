@@ -412,20 +412,20 @@ pub fn spawn_tcp_reader(r: tokio::net::tcp::OwnedReadHalf) -> mpsc::Receiver<Tcp
     tokio::spawn(async move {
         let mut r = r;
         loop {
-            let head = match read_exact_checked(&mut r, 19).await {
-                Ok(v) => v,
-                Err(_) => { break; }
+            let head = match tokio::time::timeout(Duration::from_secs(180), read_exact_checked(&mut r, 19)).await {
+                Ok(Ok(v)) => v,
+                _ => break,
             };
             let magic = head.first().copied().unwrap_or(0);
             let cid = u64::from_be_bytes(head.get(1..9).unwrap_or(&[0; 8]).try_into().unwrap_or([0; 8]));
             let len = match u16_at(&head, 9) { Some(v) => v as usize, None => break };
             if magic == MIGRATE_MAGIC {
-                let ct = match read_exact_checked(&mut r, len).await { Ok(v) => v, Err(_) => break };
+                let ct = match tokio::time::timeout(Duration::from_secs(180), read_exact_checked(&mut r, len)).await { Ok(Ok(v)) => v, _ => break };
                 let mseq = u64::from_be_bytes(head.get(11..19).unwrap_or(&[0; 8]).try_into().unwrap_or([0; 8]));
                 if tx.send(TcpMsg::Migration(cid, mseq, ct)).await.is_err() { break; }
             } else if magic == TCP_MAGIC {
                 let seq = u64::from_be_bytes(head.get(11..19).unwrap_or(&[0; 8]).try_into().unwrap_or([0; 8]));
-                let ct = match read_exact_checked(&mut r, len).await { Ok(v) => v, Err(_) => break };
+                let ct = match tokio::time::timeout(Duration::from_secs(180), read_exact_checked(&mut r, len)).await { Ok(Ok(v)) => v, _ => break };
                 if tx.send(TcpMsg::Frame(TcpFrame { conn_id: cid, seq, ciphertext: ct })).await.is_err() { break; }
             } else {
                 break;

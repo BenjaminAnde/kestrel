@@ -313,7 +313,7 @@ async fn main() {
             if let Ok(mut m) = writers_tcp.lock() { m.insert(cid, Arc::new(tokio::sync::Mutex::new(w))); }
             let mut rx = spawn_tcp_reader(r);
             let started = Instant::now();
-            while let Some(msg) = rx.recv().await {
+            while let Ok(Some(msg)) = tokio::time::timeout(PEER_TTL, rx.recv()).await {
                 if let TcpMsg::Migration(mcid, mseq, mct) = msg {
                     let mut mbuf = BytesMut::from(mct.as_slice());
                     let maad = migrate_aad(mcid, mseq);
