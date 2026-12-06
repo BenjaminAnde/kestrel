@@ -11,7 +11,7 @@ use kestrel_transport::{
     apply_mask, header_key, header_mask, write_header, ClientTransport, ServerTransport, UdpHeader,
     FLAG_PROBE, HEADER_LEN,
 };
-use tokio::net::UdpSocket;
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
     match r { Ok(v) => v, Err(e) => panic!("unexpected error: {e:?}") }
@@ -63,6 +63,43 @@ async fn forged_replay_seq_does_not_poison_the_session() {
     let raw = match buf.get(..n).map(|v| v.to_vec()) { Some(v) => v, None => panic!("short") };
     let out = ok(srv.handle_datagram(&raw, from));
     assert_eq!(out.map(|v| v.2), Some(b"after".to_vec()));
+}
+
+#[tokio::test]
+async fn pong_in_tcp_fallback_restores_udp_without_blocking() {
+    let (client_s, server_s) = pair();
+    let mut srv = ok(ServerTransport::new(addr("127.0.0.1:0")));
+    let srv_addr = ok(srv.socket().local_addr());
+    let cid = 0x5152u64;
+    srv.set_verbose(true);
+    srv.register(cid, srv_addr, server_s);
+    let mut c = ok(ClientTransport::new(addr("127.0.0.1:0"), srv_addr, srv_addr, cid, client_s, None));
+    c.set_verbose(true);
+    let listener = ok(TcpListener::bind(addr("127.0.0.1:0")).await);
+    let stream = ok(TcpStream::connect(ok(listener.local_addr())).await);
+    let (peer, _) = ok(listener.accept().await);
+    let (r, w) = stream.into_split();
+    c.install_tcp_fallback(r, w);
+    let _peer = peer;
+    assert!(!c.failback_done());
+
+    ok(c.send_probes().await);
+    let mut buf = BytesMut::with_capacity(2048);
+    let (n, from) = ok(srv.recv_from(&mut buf).await);
+    let raw = match buf.get(..n).map(|v| v.to_vec()) { Some(v) => v, None => panic!("short") };
+    let hdr = match srv.check_probe(&raw) { Some(v) => v, None => panic!("probe rejected") };
+    ok(srv.reply_probe(hdr, from).await);
+
+    let mut sentinel = false;
+    for _ in 0..8 {
+        match c.recv_once().await {
+            Some(Ok(v)) if v.is_empty() => { sentinel = true; break; }
+            _ => {}
+        }
+        if c.failback_done() { break; }
+    }
+    assert!(sentinel, "main loop never saw the Pong");
+    assert!(c.failback_done(), "client stayed in TCP_FALLBACK");
 }
 
 #[tokio::test]

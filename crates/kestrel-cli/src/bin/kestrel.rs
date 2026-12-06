@@ -206,6 +206,10 @@ async fn main() {
             }
             Some(out) = net_rx.recv() => {
                 match out {
+                    Ok(p) if p.is_empty() => {
+                        let t = transport.lock().await;
+                        if verbose { eprintln!("[CLI] main loop: Pong applied, failback_done={}", t.failback_done()); }
+                    }
                     Ok(p) => { if let Err(e) = tun.send_packet(&p).await { eprintln!("tun write: {e:?}"); } }
                     Err(e) => eprintln!("recv: {e:?}"),
                 }

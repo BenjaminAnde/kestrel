@@ -496,6 +496,12 @@ impl ClientTransport {
     pub fn udp_blocked(&self) -> bool { self.udp_blocked }
     pub fn set_header_key(&mut self, key: [u8; 32]) { self.hdr_key = key; }
     pub fn set_verbose(&mut self, verbose: bool) { self.verbose = verbose; }
+    /// Install a TCP fallback manually (used by the state-machine integration test).
+    pub fn install_tcp_fallback(&mut self, r: tokio::net::tcp::OwnedReadHalf, w: tokio::net::tcp::OwnedWriteHalf) {
+        self.tcp_rx = Some(spawn_tcp_reader(r));
+        self.tcp_write = Some(w);
+        self.udp_session = Some(self.session.clone());
+    }
     /// Recompute the current hop slot; required after a long TCP fallback where
     /// the cached destination port may belong to an expired 45 s slot.
     pub fn refresh_slot_now(&mut self) -> SocketAddr {
@@ -553,7 +559,10 @@ impl ClientTransport {
             return Ok(());
         }
 
-        let sock = self.hopper.active().ok_or(TransportError::Length)?;
+        // Same socket as send_probes()/recv_once(): one stable source port for
+        // the whole session, otherwise the server's Pong lands on a port we
+        // are not reading from.
+        let sock = self.hopper.socks.first().cloned().ok_or(TransportError::Length)?;
         let (seq, mut buf) = {
             let mut s = match self.session.lock() { Ok(v) => v, Err(_) => return Err(TransportError::Lock) };
             let seq = s.tx_seq();
@@ -698,8 +707,11 @@ impl ClientTransport {
                     if self.verbose && hdr.flags != 0 {
                         eprintln!("[CLI] received packet from {from}, flags={:#x}, len={}", hdr.flags, n);
                     }
+                    let was_tcp = self.tcp_write.is_some();
                     match self.process_payload(hdr, p).await {
                         Ok(Some(out)) => return Some(Ok(out)),
+                        // Empty payload is the Pong sentinel for the main loop.
+                        Ok(None) if was_tcp && self.tcp_write.is_none() => return Some(Ok(Vec::new())),
                         Ok(None) => {}
                         Err(e) => return Some(Err(e)),
                     }
@@ -1172,10 +1184,11 @@ mod tests {
         let mut b = BytesMut::with_capacity(2048);
         let (n, from) = ok(srv.recv_from(&mut b).await);
         let raw = b.get(..n).unwrap_or_default();
-        assert_eq!(from.port(), p1);
+        let primary = match c.hopper.socks.first().and_then(|s| s.local_addr().ok()) { Some(v) => v, None => panic!("primary") };
+        assert_eq!(from.port(), primary.port());
         let mut server = srv;
         let out = ok(server.handle_datagram(raw, from));
-        match out { Some((id, addr, p)) => { assert_eq!(id, cid); assert_eq!(addr.port(), p1); assert_eq!(p, b"roam"); }, None => panic!("no decrypt") }
+        match out { Some((id, addr, p)) => { assert_eq!(id, cid); assert_eq!(addr.port(), primary.port()); assert_eq!(p, b"roam"); }, None => panic!("no decrypt") }
     }
 
     #[tokio::test]
