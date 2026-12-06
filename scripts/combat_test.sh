@@ -84,6 +84,21 @@ ping_check() {
   fi
 }
 
+kill_stale() {
+  # `ip netns del` leaves already-running processes in an anonymous netns with
+  # the OLD nft rules and an open /tmp/cli.log fd. They are invisible to
+  # `ip netns pids $CNS`, so kill by binary name across all namespaces.
+  pkill -TERM -x kestrel 2>/dev/null || true
+  pkill -TERM -x kestreld 2>/dev/null || true
+  pkill -TERM -f 'python3 -c.*9443' 2>/dev/null || true
+  pkill -TERM -x tcpdump 2>/dev/null || true
+  sleep 1
+  pkill -KILL -x kestrel 2>/dev/null || true
+  pkill -KILL -x kestreld 2>/dev/null || true
+  pkill -KILL -f 'python3 -c.*9443' 2>/dev/null || true
+  pkill -KILL -x tcpdump 2>/dev/null || true
+}
+
 kill_ns_pids() {
   local ns="$1" p
   for p in $(ip netns pids "$ns" 2>/dev/null); do kill -TERM "$p" 2>/dev/null || true; done
@@ -97,10 +112,9 @@ cleanup() {
   for p in "$CLI_PID" "$SRV_PID" "$DECOY_PID"; do
     if [ -n "$p" ]; then kill -INT "$p" 2>/dev/null || true; kill "$p" 2>/dev/null || true; fi
   done
-  # Deleting a netns does NOT kill processes already inside it: stale clients
-  # from earlier runs keep probing and steal the Pong. Kill them explicitly.
   kill_ns_pids "$CNS"
   kill_ns_pids "$SNS"
+  kill_stale
   ip netns del "$SNS" 2>/dev/null || true
   ip netns del "$CNS" 2>/dev/null || true
 }
@@ -108,7 +122,15 @@ trap cleanup EXIT
 
 log "cleanup previous namespaces"
 cleanup
+if pgrep -x kestrel >/dev/null 2>&1 || pgrep -x kestreld >/dev/null 2>&1; then
+  log "FATAL: stale Kestrel processes survived cleanup — aborting"
+  exit 1
+fi
 mkdir -p "$WORK"
+# Fresh artifacts: a stale process holding an old fd would append here.
+: > /tmp/cli.log
+: > /tmp/srv.log
+rm -f "$CLI_PCAP" "$SRV_PCAP"
 
 log "generate server identity"
 KEYOUT="$($CLI --genkey --host 10.42.0.1 --port "$PORT" --sni cloudflare.com)"
