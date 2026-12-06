@@ -1,4 +1,4 @@
-# Kestrel v1.1.0 — Protocol Specification
+# Kestrel v1.1.2 — Protocol Specification
 
 ## 1. Scope and conventions
 

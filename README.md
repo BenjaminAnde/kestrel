@@ -8,7 +8,7 @@ hybrid `X25519 + ML-KEM-768` key share; its data plane adds a masked header,
 BLAKE3 port hopping, XOR-FEC (8+1), and transparent fallback to a real decoy
 site for active probers.
 
-> **Status:** v1.1.0 (released 2026-12-06) — engineering release, **not independently audited**.
+> **Status:** v1.1.2 (prepared 2026-12-07) — engineering release, **not independently audited**.
 > Known follow-ups for the next wire-format bump are tracked in
 > [docs/TECH_DEBT.md](docs/TECH_DEBT.md).
 > Wire format: [SPEC.md](SPEC.md). MIT licensed — [LICENSE](LICENSE).
@@ -26,7 +26,7 @@ site for active probers.
 | Port hopping | **BLAKE3, 45 s slots** | — | — | — |
 | Loss recovery | **XOR-FEC (8+1) + TCP failover** | retransmission | retransmission | retransmission |
 | Dual stack | IPv4 + IPv6 assign frame | IPv6 supported | IPv6 supported | IPv6 supported |
-| Rust code size | **4 971 LoC** | ~4 000 (C) | fork of WG | large (Go) |
+| Rust code size | **4 993 LoC** | ~4 000 (C) | fork of WG | large (Go) |
 | Memory safety | **`#![forbid(unsafe_code)]`** | C | C | Go GC |
 
 ## 5 layers of DPI defense
@@ -115,8 +115,8 @@ push/PR and builds the release artifacts from the tag.
 
 * Every crate begins with **`#![forbid(unsafe_code)]`**.
 * No `.unwrap()`, `.expect()`, `todo!()` or `unimplemented!()` in the codebase.
-* **4 971 Rust LoC total** (4 374 lines of code only) — under the **5 000 LoC**
-  budget, 29 lines of headroom. Code size is strictly checked with `tokei` in CI.
+* **4 993 Rust LoC total** (4 440 lines of code only) — under the **5 000 LoC**
+  budget, 7 lines of headroom. Code size is strictly checked with `tokei` in CI.
 
 Fuzz targets live in the excluded `fuzz/` workspace (`fuzz_client_hello`,
 `fuzz_data_frame`, `fuzz_udp_packet`).
