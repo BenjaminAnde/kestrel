@@ -76,10 +76,8 @@ async fn main() {
     let mut stream = match TcpStream::connect(server).await { Ok(v) => v, Err(e) => die(e) };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
     let (ch, offer) = match build_client_hello(&ek, &scfg, now) { Ok(v) => v, Err(e) => die(e) };
-    
     if let Err(e) = stream.write_all(&ch).await { die(e); }
     let sh = match read_tls_record(&mut stream).await { Ok(v) => v, Err(e) => die(e) };
-    
     let shi = match parse_server_hello(&sh) { Some(v) => v, None => die("bad ServerHello") };
     let mut session = match client_finish(offer, &shi.x_pk) { Ok(v) => v, Err(e) => die(e) };
 
@@ -89,7 +87,6 @@ async fn main() {
         Ok(v) => v,
         Err(e) => die(e),
     };
-    
     let tunnel_ip = if cfg.assign_ip_from_server { assigned_ip } else {
         match cfg.tun_ip.parse::<Ipv4Addr>() { Ok(v) => v, Err(e) => die(e) }
     };

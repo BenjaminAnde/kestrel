@@ -125,10 +125,8 @@ impl OsTun {
     }
 
     fn run_ip(args: &[&str]) -> Result<(), TunError> {
-        
         let out = Command::new("ip").args(args).output()?;
         if !out.status.success() {
-            
             Err(TunError::Format(format!("ip {} failed", args.join(" "))))
         } else {
             Ok(())

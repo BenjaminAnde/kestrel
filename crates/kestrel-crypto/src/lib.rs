@@ -235,6 +235,7 @@ pub struct Session {
 
 impl Session {
     pub fn seal(&mut self, aad: &[u8], buf: &mut BytesMut) -> Result<u64, CryptoError> {
+        if self.tx_seq == u64::MAX { return Err(CryptoError::Nonce); }
         let seq = self.tx_seq;
         seal(&self.tx, &self.salt_tx, seq, aad, buf)?;
         self.tx_seq = self.tx_seq.checked_add(1).ok_or(CryptoError::Nonce)?;

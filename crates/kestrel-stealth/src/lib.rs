@@ -444,7 +444,6 @@ pub fn inspect_first_bytes(bytes: &[u8], secret: &[u8; 32], cache: &ReplayCache,
     key_share.extend_from_slice(&info.x_pk);
     key_share.extend_from_slice(&info.kem_ct);
     if !verify_session_id(secret, &info.session_id, &key_share, now) {
-        
         return Verdict::Fallback;
     }
     let hash = blake3::hash(&info.session_id);
@@ -452,10 +451,8 @@ pub fn inspect_first_bytes(bytes: &[u8], secret: &[u8; 32], cache: &ReplayCache,
     let mut h = [0u8; 32];
     h.copy_from_slice(bytes);
     if !cache.insert_if_new(h) {
-        
         return Verdict::Fallback;
     }
-    
     Verdict::Authentic(info)
 }
 
@@ -662,54 +659,56 @@ impl StealthServer {
                 None => return Err(StealthError::Length),
             }
         }
-        
-        
         match inspect_first_bytes(&first, &self.secret, &self.cache, now_secs()) {
             Verdict::Authentic(info) => {
-                
-                let accepted = server_accept(&self.kp, &info.x_pk, &info.kem_ct)?;
+                let accepted = match server_accept(&self.kp, &info.x_pk, &info.kem_ct) {
+                    Ok(v) => v,
+                    Err(_) => return self.fallback(stream, first).await,
+                };
                 let confirm = server_confirm(&self.secret, &info.session_id, &accepted.x_pk);
                 let reply = build_server_hello(&accepted.x_pk, &confirm);
-                
-                
                 stream.write_all(&reply).await?;
                 Ok((Some(AcceptedHandshake { info, accepted }), stream))
             }
-            Verdict::Fallback => {
-                // Only probes count against the per-IP rate limit and relay slot.
-                let peer = stream.peer_addr().ok().map(|a| a.ip());
-                if !self.allow_peer(peer) { return Err(StealthError::Format); }
-                let _permit = tokio::time::timeout(Duration::from_secs(10), self.relay_permits.acquire())
-                    .await.map_err(|_| StealthError::Timeout)?.map_err(|_| StealthError::Timeout)?;
-                let sni = parse_client_hello(&first).map(|i| i.sni).unwrap_or_default();
-                let decoy = self.cfg.fallback_addr.to_string();
-                let target = if self.cfg.fallback_sni {
-                    let host = if sni.is_empty() { self.cfg.sni.clone() } else { sni };
-                    safe_fallback_target(&host, &decoy).await
-                } else if let Some(h) = self.cfg.fallback_host.as_ref() {
-                    h.clone()
-                } else {
-                    decoy
-                };
-
-                let connect = tokio::time::timeout(self.cfg.connect_timeout, tokio::net::TcpStream::connect(target.as_str())).await;
-                let mut up = match connect { Ok(Ok(v)) => v, Ok(Err(e)) => return Err(StealthError::Io(e)), Err(_) => return Err(StealthError::Timeout) };
-                let _ = up.set_nodelay(true);
-                // Critical: bytes already read from the client socket must reach
-                // the upstream BEFORE copy_bidirectional starts.
-                // Otherwise the decoy never sees the probe's HTTP request.
-                match tokio::time::timeout(self.cfg.connect_timeout, up.write_all(&first)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => return Err(StealthError::Io(e)),
-                    Err(_) => return Err(StealthError::Timeout),
-                }
-                let _ = tokio::time::timeout(self.cfg.connect_timeout, up.flush()).await;
-                if tokio::time::timeout(self.cfg.relay_timeout, tokio::io::copy_bidirectional(&mut stream, &mut up)).await.is_err() {
-                    return Err(StealthError::Timeout);
-                }
-                Ok((None, stream))
-            }
+            Verdict::Fallback => self.fallback(stream, first).await,
         }
+    }
+
+    async fn fallback(&self, mut stream: tokio::net::TcpStream, first: Vec<u8>)
+        -> Result<(Option<AcceptedHandshake>, tokio::net::TcpStream), StealthError>
+    {
+        // Only probes count against the per-IP rate limit and relay slot.
+        let peer = stream.peer_addr().ok().map(|a| a.ip());
+        if !self.allow_peer(peer) { return Err(StealthError::Format); }
+        let _permit = tokio::time::timeout(Duration::from_secs(10), self.relay_permits.acquire())
+            .await.map_err(|_| StealthError::Timeout)?.map_err(|_| StealthError::Timeout)?;
+        let sni = parse_client_hello(&first).map(|i| i.sni).unwrap_or_default();
+        let decoy = self.cfg.fallback_addr.to_string();
+        let target = if self.cfg.fallback_sni {
+            let host = if sni.is_empty() { self.cfg.sni.clone() } else { sni };
+            safe_fallback_target(&host, &decoy).await
+        } else if let Some(h) = self.cfg.fallback_host.as_ref() {
+            h.clone()
+        } else {
+            decoy
+        };
+
+        let connect = tokio::time::timeout(self.cfg.connect_timeout, tokio::net::TcpStream::connect(target.as_str())).await;
+        let mut up = match connect { Ok(Ok(v)) => v, Ok(Err(e)) => return Err(StealthError::Io(e)), Err(_) => return Err(StealthError::Timeout) };
+        let _ = up.set_nodelay(true);
+        // Critical: bytes already read from the client socket must reach
+        // the upstream BEFORE copy_bidirectional starts.
+        // Otherwise the decoy never sees the probe's HTTP request.
+        match tokio::time::timeout(self.cfg.connect_timeout, up.write_all(&first)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(StealthError::Io(e)),
+            Err(_) => return Err(StealthError::Timeout),
+        }
+        let _ = tokio::time::timeout(self.cfg.connect_timeout, up.flush()).await;
+        if tokio::time::timeout(self.cfg.relay_timeout, tokio::io::copy_bidirectional(&mut stream, &mut up)).await.is_err() {
+            return Err(StealthError::Timeout);
+        }
+        Ok((None, stream))
     }
 }
 

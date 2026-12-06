@@ -241,8 +241,6 @@ impl FecDecoder {
         if let Some(s) = self.data.get_mut(&base).and_then(|v| v.get_mut(idx)) { *s = Some(out.clone()); }
         self.completed.insert(base);
         self.fec.remove(&base);
-        
-        
         Some((base + idx as u64, out))
     }
 
@@ -413,8 +411,6 @@ pub fn spawn_tcp_reader(r: tokio::net::tcp::OwnedReadHalf) -> mpsc::Receiver<Tcp
                 Ok(v) => v,
                 Err(_) => { break; }
             };
-            
-            
             let magic = head.first().copied().unwrap_or(0);
             let cid = u64::from_be_bytes(head.get(1..9).unwrap_or(&[0; 8]).try_into().unwrap_or([0; 8]));
             let len = match u16_at(&head, 9) { Some(v) => v as usize, None => break };
@@ -427,7 +423,6 @@ pub fn spawn_tcp_reader(r: tokio::net::tcp::OwnedReadHalf) -> mpsc::Receiver<Tcp
                 let ct = match read_exact_checked(&mut r, len).await { Ok(v) => v, Err(_) => break };
                 if tx.send(TcpMsg::Frame(TcpFrame { conn_id: cid, seq, ciphertext: ct })).await.is_err() { break; }
             } else {
-                
                 break;
             }
         }
@@ -547,7 +542,6 @@ impl ClientTransport {
             let len = 64 + (u16::from_be_bytes(b) as usize % 449);
             let mut junk = vec![0u8; len];
             let _ = getrandom::fill(&mut junk);
-            
             sock.send_to(&junk, self.server_udp).await?;
         }
         Ok(())
@@ -570,8 +564,6 @@ impl ClientTransport {
                 let _ = s.seal(&aad, &mut b)?;
                 (seq, b.get(HEADROOM..).ok_or(TransportError::Length)?.to_vec())
             };
-            
-            
             write_tcp_frame(w, self.conn_id, seq, &ct).await?;
             return Ok(());
         }
@@ -594,9 +586,6 @@ impl ClientTransport {
         if let Some(h) = buf.get_mut(off..off + HEADER_LEN) { write_header(h, UdpHeader { flags: 0, conn_id: self.conn_id, seq })?; }
         else { return Err(TransportError::Length); }
         buf.advance(off);
-        
-        
-        
         let hmask = header_mask(&self.hdr_key, buf.get(HEADER_LEN..).unwrap_or_default());
         if let Some(h) = buf.get_mut(..HEADER_LEN) { apply_mask(h, &hmask); }
         if let Some(mut fec) = self.fec_enc.push(seq, buf.get(HEADER_LEN..).ok_or(TransportError::Length)?) {
@@ -609,8 +598,6 @@ impl ClientTransport {
                     apply_mask(h, &hmask);
                 }
             }
-            
-            
             self.pacer.wait(fec.len()).await;
             let res = sock.send_to(&fec, self.server_udp).await;
             if let Err(e) = res {
@@ -631,8 +618,6 @@ impl ClientTransport {
     }
 
     async fn process_payload(&mut self, hdr: UdpHeader, payload: &[u8]) -> Result<Option<Vec<u8>>, TransportError> {
-        
-        
         if hdr.flags & FLAG_PROBE != 0 {
             if hdr.flags & PROBE_REPLY != 0
                 && let Some(udps) = self.udp_session.clone() {
@@ -655,7 +640,6 @@ impl ClientTransport {
                     self.tcp_write = None;
                     self.tcp_rx = None;
                     self.udp_blocked = false;
-                    
                 }
             }
             return Ok(None);
@@ -685,8 +669,6 @@ impl ClientTransport {
         }
         self.quality.on_recv();
         let plain = buf.as_ref();
-        
-        
         Ok(Some(plain.to_vec()))
 }
 
@@ -744,7 +726,6 @@ impl ClientTransport {
 
     pub async fn maybe_failover(&mut self, server_ek: &[u8], cfg: &StealthConfig) -> Result<bool, TransportError> {
         if self.tcp_write.is_some() || !self.quality.degraded() { return Ok(false); }
-        
         let stream = TcpStream::connect(self.server_tcp).await?;
         stream.set_nodelay(true)?;
         let (ch, offer) = build_client_hello(server_ek, cfg, kestrel_stealth_now())?;
@@ -848,8 +829,6 @@ impl ClientTransport {
             b.advance(off);
             let hmask = header_mask(&self.hdr_key, b.get(HEADER_LEN..).unwrap_or_default());
             if let Some(h) = b.get_mut(..HEADER_LEN) { apply_mask(h, &hmask); }
-            
-            
             // Diagnostic only: state changes exclusively on a valid Pong.
             if let Err(e) = sock.send_to(&b, self.server_udp).await {
                 eprintln!("[CLI] probe send_to error: {:?}", e);
@@ -948,7 +927,6 @@ impl ServerTransport {
     }
     fn open_data(&self, conn_id: u64, seq: u64, ct: &[u8], from: SocketAddr) -> Result<Option<(u64, SocketAddr, Vec<u8>)>, TransportError> {
         let aad = data_aad(UdpHeader { flags: 0, conn_id, seq });
-        
         let mut full = BytesMut::with_capacity(HEADROOM + ct.len());
         full.resize(HEADROOM, 0);
         full.extend_from_slice(ct);
@@ -962,13 +940,10 @@ impl ServerTransport {
         let mut peers = match self.peers.write() { Ok(v) => v, Err(_) => return Err(TransportError::Lock) };
         let peer = match peers.get_mut(&conn_id) { Some(v) => v, None => return Ok(None) };
         if peer.addr != from {
-            
             peer.addr = from;
         }
         peer.last_seen = Instant::now();
         let plain = full.get(HEADROOM..).unwrap_or_default();
-        
-        
         Ok(Some((conn_id, peer.addr, plain.to_vec())))
     }
     /// Classify a datagram only after removing the header mask: the wire header
@@ -1015,6 +990,7 @@ impl ServerTransport {
         }
         let now = Instant::now();
         let mut seen = self.probe_replies.lock().ok()?;
+        seen.retain(|_, (t, _)| now.duration_since(*t) < Duration::from_secs(30));
         let entry = seen.entry(hdr.conn_id).or_insert((now, 0));
         if now.duration_since(entry.0) >= Duration::from_secs(30) { *entry = (now, 0); }
         if entry.1 >= 4 {
@@ -1051,8 +1027,6 @@ impl ServerTransport {
     /// Reply to an authenticated UDP probe with a sealed Pong.
     pub async fn reply_probe(&self, hdr: UdpHeader, from: SocketAddr) -> Result<(), TransportError> {
         if let Some(dg) = self.build_probe_reply(hdr) {
-            
-            
             self.socket.send_to(&dg, from).await?;
         }
         Ok(())

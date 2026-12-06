@@ -147,7 +147,6 @@ async fn main() {
                     };
                     if let Some(ip) = adopted {
                         a_udp.add_host(IpAddr::V4(ip), h.conn_id);
-                        
                     }
                     let reply = { t_udp.lock().await.build_probe_reply(h) };
                     if let Some(dg) = reply { let _ = sock.send_to(&dg, from).await; }
@@ -209,7 +208,6 @@ async fn main() {
                 Some(v) => v,
                 None => {  continue; }
             };
-            
             let writer = { writers_out.lock().ok().and_then(|m| m.get(&cid).cloned()) };
             if let Some(w) = writer {
                 // Reply goes through this peer's TCP fallback.
@@ -241,6 +239,7 @@ async fn main() {
     let t_idle = transport.clone();
     let a_idle = allowed.clone();
     let assigned_idle = assigned.clone();
+    let writers_idle = tcp_writers.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(30));
         loop {
@@ -248,9 +247,14 @@ async fn main() {
             let inactive = { t_idle.lock().await.inactive_since(PEER_TTL) };
             for cid in inactive {
                 t_idle.lock().await.remove(cid);
+                if let Ok(mut m) = writers_idle.lock() { m.remove(&cid); }
                 if let Ok(mut map) = assigned_idle.lock() {
                     let ips: Vec<Ipv4Addr> = map.iter().filter(|(_, v)| **v == cid).map(|(k, _)| *k).collect();
-                    for ip in ips { map.remove(&ip); a_idle.remove_host(&IpAddr::V4(ip), cid); }
+                    for ip in ips {
+                        map.remove(&ip);
+                        a_idle.remove_host(&IpAddr::V4(ip), cid);
+                        a_idle.remove_host(&IpAddr::V6(assign_v6(ip)), cid);
+                    }
                 }
             }
         }
@@ -313,12 +317,10 @@ async fn main() {
             let bound_addr = stream.peer_addr().ok().map(|a| a.ip());
             let (r, w) = stream.into_split();
             if let Ok(mut m) = writers_tcp.lock() { m.insert(cid, Arc::new(tokio::sync::Mutex::new(w))); }
-            
             let mut rx = spawn_tcp_reader(r);
             let started = Instant::now();
             while let Some(msg) = rx.recv().await {
                 if let TcpMsg::Migration(mcid, mseq, mct) = msg {
-                    
                     let mut mbuf = BytesMut::from(mct.as_slice());
                     let maad = migrate_aad(mcid, mseq);
                     let ok = match shared.lock() { Ok(mut s) => s.open_raw(mseq, &maad, &mut mbuf).is_ok(), Err(_) => false };
@@ -346,13 +348,11 @@ async fn main() {
                             a.add_host(IpAddr::V4(ip), cid);
                             a.add_host(IpAddr::V6(assign_v6(ip)), cid);
                             if let Err(e) = tun_route.add_routes(&[format!("{ip}/32")]) { eprintln!("tun route: {e:?}"); }
-                            
                         }
                     }
                     continue;
                 }
                 if let TcpMsg::Frame(fr) = msg {
-                    
                     let mut full = BytesMut::with_capacity(kestrel_crypto::HEADROOM + fr.ciphertext.len());
                     full.resize(kestrel_crypto::HEADROOM, 0);
                     full.extend_from_slice(&fr.ciphertext);
@@ -362,7 +362,6 @@ async fn main() {
                     }
                     let plain = full.get(kestrel_crypto::HEADROOM..).unwrap_or_default().to_vec();
                     let ok = a.allows_in(&plain, cid);
-                    
                     if !ok {
                         continue;
                     }
@@ -371,9 +370,7 @@ async fn main() {
                     if started.elapsed() > PEER_TTL { break; }
                 }
             }
-            
             if let Ok(mut m) = writers_tcp.lock() { m.remove(&cid); }
-            
         });
     }
 }
