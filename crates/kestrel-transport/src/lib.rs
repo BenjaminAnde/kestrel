@@ -295,6 +295,13 @@ impl QualityMonitor {
         self.sent = self.sent.saturating_add(1);
     }
     pub fn on_recv(&mut self) { self.recv = self.recv.saturating_add(1); self.last_rx = Instant::now(); }
+    /// EPERM from send_to means the datagram was dropped by the local firewall:
+    /// degrade immediately instead of waiting for the 2 s loss window.
+    pub fn note_blocked(&mut self) {
+        self.sent = self.sent.max(1);
+        self.recv = 0;
+        self.window = Instant::now();
+    }
     pub fn degraded(&self) -> bool {
         if self.sent == 0 { return false; }
         let silence = self.last_rx.elapsed() > SILENCE_LIMIT;
@@ -574,6 +581,7 @@ impl ClientTransport {
             let res = sock.send_to(&fec, self.server_udp).await;
             if let Err(e) = res {
                 Self::note_udp_error(&e, &mut self.udp_blocked);
+                if e.kind() == std::io::ErrorKind::PermissionDenied { self.quality.note_blocked(); }
             }
         }
         self.pacer.wait(buf.len()).await;
@@ -581,6 +589,7 @@ impl ClientTransport {
         let res = sock.send_to(buf.as_ref(), self.server_udp).await;
         if let Err(e) = res {
             Self::note_udp_error(&e, &mut self.udp_blocked);
+            if e.kind() == std::io::ErrorKind::PermissionDenied { self.quality.note_blocked(); }
             return Err(TransportError::Io(e));
         }
         Ok(())
@@ -600,6 +609,9 @@ impl ClientTransport {
                     self.session = udps;
                     self.conn_id = self.udp_conn_id;
                     self.udp_session = None;
+                    // Explicit FIN: otherwise the server keeps a live tcp_writer
+                    // for this conn_id and routes UDP replies into a dead socket.
+                    if let Some(w) = self.tcp_write.as_mut() { let _ = w.shutdown().await; }
                     self.tcp_write = None;
                     self.tcp_rx = None;
                     self.udp_blocked = false;

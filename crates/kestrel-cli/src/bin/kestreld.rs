@@ -122,6 +122,7 @@ async fn main() {
     let io_udp = tun.clone();
     let tr_udp = transport.clone();
     let assigned_udp = assigned.clone();
+    let writers_udp = tcp_writers.clone();
     tokio::spawn(async move {
         loop {
             let mut b = BytesMut::with_capacity(2048);
@@ -145,6 +146,18 @@ async fn main() {
                 let handled = { t_udp.lock().await.handle_datagram(&raw, from) };
                 if let Ok(Some((cid, _, plain))) = handled {
                     t_udp.lock().await.touch(cid);
+                    // A valid UDP datagram means the client is back in UDP_ACTIVE:
+                    // drop its (possibly dead) TCP writer and re-bind the assigned
+                    // addresses to this conn_id before checking the source.
+                    if let Ok(mut m) = writers_udp.lock() { m.remove(&cid); }
+                    if let Ok(m) = assigned_udp.lock() {
+                        for (ip, owner) in m.iter() {
+                            if *owner == cid {
+                                a_udp.add_host(IpAddr::V4(*ip), cid);
+                                a_udp.add_host(IpAddr::V6(assign_v6(*ip)), cid);
+                            }
+                        }
+                    }
                     if !a_udp.allows_in(&plain, cid) { continue; }
                     let _ = io_udp.send_packet(&plain).await;
                 }
