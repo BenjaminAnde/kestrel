@@ -375,10 +375,10 @@ mod tests {
     use bytes::BytesMut;
     use kestrel_crypto::{client_finish, server_accept, Session, HEADROOM};
     use kestrel_stealth::{
-        build_client_hello, build_server_hello, frame_packet, parse_client_hello, parse_frame,
-        parse_server_hello, server_confirm, stealth_key,
+        build_client_hello, build_server_hello, parse_client_hello, parse_server_hello,
+        server_confirm, stealth_key,
     };
-    use kestrel_transport::{parse_header, write_tcp_frame, ClientTransport};
+    use kestrel_transport::{write_tcp_frame, ClientTransport};
     use kestrel_tun::{extract_addrs, recv_into, MemoryIo, PacketIo};
     use tokio::io::{duplex, AsyncWriteExt};
 
@@ -535,15 +535,9 @@ mod tests {
         let cid = match allowed.route_out(pkt) { Some(v) => v, None => panic!("no route") };
         let seq = client.tx_seq();
         let aad = [0u8; kestrel_transport::HEADER_LEN];
-        let _ = err(client.seal(&aad, &mut buf));
-        err(frame_packet(&mut buf, seq, None));
-        let framed = buf.to_vec();
-        let fr = err(parse_frame(&framed));
-        let mut sbuf = BytesMut::with_capacity(HEADROOM + fr.ciphertext.len());
-        sbuf.resize(HEADROOM, 0);
-        sbuf.extend_from_slice(fr.ciphertext);
-        err(server.open(fr.seq, &aad, &mut sbuf));
-        let plain = sbuf.get(HEADROOM..).unwrap_or_default();
+        err(client.seal(&aad, &mut buf));
+        err(server.open(seq, &aad, &mut buf));
+        let plain = buf.get(HEADROOM..).unwrap_or_default();
         assert!(allowed.allows_in(plain, cid));
         err(server_io.send_packet(plain));
 
@@ -553,30 +547,17 @@ mod tests {
         let n = err(recv_into(&mut server_io, &mut rbuf));
         let _rpkt = rbuf.get(HEADROOM..HEADROOM + n).unwrap_or_default();
         let seq2 = server.tx_seq();
-        let _ = err(server.seal(&aad, &mut rbuf));
-        err(frame_packet(&mut rbuf, seq2, None));
-        let rframed = rbuf.to_vec();
-        let rfr = err(parse_frame(&rframed));
-        let mut cbuf = BytesMut::with_capacity(HEADROOM + rfr.ciphertext.len());
-        cbuf.resize(HEADROOM, 0);
-        cbuf.extend_from_slice(rfr.ciphertext);
-        err(client.open(rfr.seq, &aad, &mut cbuf));
-        let back = cbuf.get(HEADROOM..).unwrap_or_default();
+        err(server.seal(&aad, &mut rbuf));
+        err(client.open(seq2, &aad, &mut rbuf));
+        let back = rbuf.get(HEADROOM..).unwrap_or_default();
         assert!(allowed.allows_in(back, 7));
         assert_eq!(extract_addrs(back).map(|v| v.1.to_string()), Some("10.0.0.2".to_string()));
-
-        let _ = parse_header(&framed);
 
         for i in 0..1_000u32 {
             let mut b = kestrel_crypto::alloc(4);
             if let Some(p) = b.get_mut(kestrel_crypto::HEADROOM..) { p.copy_from_slice(&i.to_be_bytes()); }
             let seq = err(client.seal(&aad, &mut b));
-            err(frame_packet(&mut b, seq, if i < 12 { Some(900 + (i as usize % 480)) } else { None }));
-            let fr = err(parse_frame(&b));
-            let mut sb = bytes::BytesMut::with_capacity(kestrel_crypto::HEADROOM + fr.ciphertext.len());
-            sb.resize(kestrel_crypto::HEADROOM, 0);
-            sb.extend_from_slice(fr.ciphertext);
-            err(server.open(fr.seq, &aad, &mut sb));
+            err(server.open(seq, &aad, &mut b));
         }
     }
 }

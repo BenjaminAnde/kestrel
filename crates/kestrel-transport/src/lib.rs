@@ -357,7 +357,6 @@ impl PortHopper {
         }
     }
     pub fn active(&self) -> Option<Arc<UdpSocket>> { self.load(self.active).or_else(|| self.load(0)) }
-    pub fn active_index(&self) -> usize { self.active }
     pub fn hop(&mut self) {
         self.active = (self.active + 1) % self.socks.len().max(1);
         self.last_hop = Instant::now();
@@ -383,8 +382,6 @@ impl PortHopper {
         let port = derive_hop_port(&secret, self.slot, range);
         Some(SocketAddr::new(base.ip(), port))
     }
-    pub fn len(&self) -> usize { self.socks.len() }
-    pub fn is_empty(&self) -> bool { self.socks.is_empty() }
 }
 
 #[derive(Debug)]
@@ -496,7 +493,6 @@ impl ClientTransport {
     pub fn session(&self) -> Arc<Mutex<Session>> { self.session.clone() }
     pub fn on_tcp(&self) -> bool { self.tcp_write.is_some() }
     pub fn udp_blocked(&self) -> bool { self.udp_blocked }
-    pub fn set_header_key(&mut self, key: [u8; 32]) { self.hdr_key = key; }
     pub fn set_verbose(&mut self, verbose: bool) { self.verbose = verbose; }
     /// Local UDP port used by data, probes and Pong reception alike.
     pub fn probe_source_port(&self) -> u16 {
@@ -859,7 +855,6 @@ pub struct PeerState {
 pub struct ServerTransport {
     pub peers: Arc<RwLock<HashMap<u64, PeerState>>>,
     socket: Arc<UdpSocket>,
-    hdr_key: [u8; 32],
     probe_replies: Mutex<HashMap<u64, (Instant, u32)>>,
     verbose: bool,
 }
@@ -872,7 +867,7 @@ impl ServerTransport {
         s.bind(&socket2::SockAddr::from(bind))?;
         s.set_nonblocking(true)?;
         let std: std::net::UdpSocket = s.into();
-        Ok(Self { peers: Arc::new(RwLock::new(HashMap::new())), socket: Arc::new(UdpSocket::from_std(std)?), hdr_key: [0u8; 32], probe_replies: Mutex::new(HashMap::new()), verbose: false })
+        Ok(Self { peers: Arc::new(RwLock::new(HashMap::new())), socket: Arc::new(UdpSocket::from_std(std)?), probe_replies: Mutex::new(HashMap::new()), verbose: false })
     }
     pub fn register(&self, conn_id: u64, addr: SocketAddr, session: Session) {
         let hdr_key = header_key(session.master_secret());
@@ -1049,15 +1044,10 @@ impl ServerTransport {
         }
     }
     pub fn socket(&self) -> Arc<UdpSocket> { self.socket.clone() }
-    pub fn set_header_key(&mut self, key: [u8; 32]) { self.hdr_key = key; }
-    pub fn header_key(&self) -> [u8; 32] { self.hdr_key }
     pub fn set_verbose(&mut self, verbose: bool) { self.verbose = verbose; }
     pub fn verbose(&self) -> bool { self.verbose }
     pub fn contains(&self, conn_id: u64) -> bool {
         self.peers.read().map(|p| p.contains_key(&conn_id)).unwrap_or(false)
-    }
-    pub fn active_ids(&self) -> Vec<u64> {
-        match self.peers.read() { Ok(p) => p.keys().copied().collect(), Err(_) => Vec::new() }
     }
     pub fn addr_of(&self, conn_id: u64) -> Option<SocketAddr> {
         self.peers.read().ok()?.get(&conn_id).map(|v| v.addr)

@@ -10,9 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use blake3::Hasher;
-use bytes::{Buf, BytesMut};
 use kestrel_crypto::{
-    client_offer, server_accept, CryptoError, KemKeypair, Offer, Accepted, HEADROOM, TAG_LEN,
+    client_offer, server_accept, CryptoError, KemKeypair, Offer, Accepted,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
@@ -21,9 +20,6 @@ pub const KEY_SHARE_GROUP: u16 = 0x11EC; // X25519MLKEM768
 const WINDOW: u64 = 60;
 const CACHE_CAP: usize = 16_384;
 const CACHE_TTL: Duration = Duration::from_secs(90);
-const PAD_MIN: usize = 900;
-const PAD_MAX: usize = 1380;
-const VISION_PACKETS: u32 = 12;
 #[derive(Debug)]
 pub enum StealthError { Io(std::io::Error), Crypto(CryptoError), Length, Format, Random, Timeout }
 
@@ -70,12 +66,6 @@ impl Default for StealthConfig {
 
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
-}
-
-fn random_u16() -> Result<u16, StealthError> {
-    let mut b = [0u8; 2];
-    getrandom::fill(&mut b).map_err(|_| StealthError::Random)?;
-    Ok(u16::from_be_bytes(b))
 }
 
 /// Cursor over untrusted bytes: every read goes through get(), never indexing.
@@ -185,7 +175,6 @@ pub struct ClientHelloInfo {
     pub kem_ct: Vec<u8>,
     pub session_id: [u8; 32],
     pub sni: String,
-    pub raw: Vec<u8>,
 }
 
 /// Build a binary-valid TLS 1.3 ClientHello with key_share 0x11EC.
@@ -357,7 +346,7 @@ pub fn parse_client_hello(bytes: &[u8]) -> Option<ClientHelloInfo> {
         }
     }
     Some(ClientHelloInfo {
-        x_pk: x_pk?, kem_ct: kem_ct?, session_id, sni, raw: bytes.to_vec(),
+        x_pk: x_pk?, kem_ct: kem_ct?, session_id, sni,
     })
 }
 
@@ -528,61 +517,6 @@ pub fn parse_server_hello(bytes: &[u8]) -> Option<ServerHelloInfo> {
     None
 }
 
-/// Wrap ciphertext in TLS Application Data header + 8-byte seq + optional
-/// vision padding. Padding is encoded as pad bytes + final u16 pad_len.
-pub fn frame_packet(buf: &mut BytesMut, seq: u64, pad_to: Option<usize>) -> Result<(), StealthError> {
-    if buf.len() < HEADROOM + TAG_LEN { return Err(StealthError::Length); }
-    let ct_len = buf.len() - HEADROOM;
-    let pad = match pad_to {
-        Some(t) if t > ct_len + 10 => t - ct_len - 10,
-        _ => 0,
-    };
-    if pad > 4096 { return Err(StealthError::Length); }
-    if buf.capacity() < buf.len() + pad + 2 { buf.reserve(pad + 2); }
-    buf.resize(buf.len() + pad, 0);
-    buf.extend_from_slice(&(pad as u16).to_be_bytes());
-
-    let off = HEADROOM - 13;
-    let total = ct_len + pad + 10; // seq(8) + ct + pad + pad_len(2)
-    let len = u16::try_from(total).map_err(|_| StealthError::Length)?.to_be_bytes();
-    if let Some(h) = buf.get_mut(off..off + 13) {
-        if h.len() < 13 { return Err(StealthError::Length); }
-        h[0] = 0x17; h[1] = 0x03; h[2] = 0x03; h[3] = len[0]; h[4] = len[1];
-        if let Some(s) = h.get_mut(5..13) { s.copy_from_slice(&seq.to_be_bytes()); }
-    } else {
-        return Err(StealthError::Length);
-    }
-    buf.advance(off);
-    Ok(())
-}
-
-pub struct Frame<'a> { pub seq: u64, pub ciphertext: &'a [u8] }
-
-/// Zero-panic frame parser; returns borrowed ciphertext slice.
-pub fn parse_frame(buf: &[u8]) -> Result<Frame<'_>, StealthError> {
-    let h = buf.get(..3).ok_or(StealthError::Length)?;
-    if h != [0x17, 0x03, 0x03] { return Err(StealthError::Format); }
-    let rec = be_u16(buf.get(3..5).ok_or(StealthError::Length)?).ok_or(StealthError::Length)? as usize;
-    let end = 5usize.checked_add(rec).ok_or(StealthError::Length)?;
-    let payload = buf.get(5..end).ok_or(StealthError::Length)?;
-    if payload.len() < 10 { return Err(StealthError::Length); }
-    let mut sb = [0u8; 8];
-    sb.copy_from_slice(payload.get(..8).ok_or(StealthError::Length)?);
-    let tail = payload.get(payload.len() - 2..).ok_or(StealthError::Length)?;
-    let pad = be_u16(tail).ok_or(StealthError::Length)? as usize;
-    let body = payload.get(8..payload.len() - 2).ok_or(StealthError::Length)?;
-    let ct = body.get(..body.len().checked_sub(pad).ok_or(StealthError::Length)?)
-        .ok_or(StealthError::Length)?;
-    Ok(Frame { seq: u64::from_be_bytes(sb), ciphertext: ct })
-}
-
-/// Random target length for the first 12 session packets.
-pub fn vision_target(packet_index: u32) -> Option<usize> {
-    if packet_index >= VISION_PACKETS { return None; }
-    let r = random_u16().ok()?;
-    Some(PAD_MIN + (r as usize) % (PAD_MAX - PAD_MIN + 1))
-}
-
 pub struct AcceptedHandshake { pub info: ClientHelloInfo, pub accepted: Accepted }
 
 pub struct StealthServer {
@@ -719,7 +653,7 @@ mod tests {
     use std::sync::Arc;
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
-    use kestrel_crypto::{alloc, client_finish};
+    use kestrel_crypto::{alloc, client_finish, HEADROOM};
 
     fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
         match r { Ok(v) => v, Err(e) => panic!("unexpected error: {e:?}") }
@@ -753,7 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn full_handshake_and_vision_framing() {
+    fn full_handshake_seals_data() {
         let kp = KemKeypair::generate();
         let c = cfg(SocketAddr::from(([127, 0, 0, 1], 1)));
         let now = now_secs();
@@ -784,24 +718,12 @@ mod tests {
         let mut client_session = ok(client_finish(offer, &shi.x_pk));
         let mut server_session = srv.session;
 
-        for i in 0..14u32 {
+        for _ in 0..14u32 {
             let mut b = alloc(24);
             if let Some(p) = b.get_mut(HEADROOM..) { p.copy_from_slice(b"0123456789abcdefghijkl12"); }
             let seq = ok(client_session.seal(b"aad", &mut b));
-            let expected_ct = b.get(HEADROOM..).unwrap_or_default().to_vec();
-            let target = vision_target(i);
-            ok(frame_packet(&mut b, seq, target));
-            if let Some(t) = target {
-                assert!(b.len() >= t, "framed {} < target {}", b.len(), t);
-            }
-            let fr = ok(parse_frame(&b));
-            assert_eq!(fr.seq, seq);
-            assert_eq!(fr.ciphertext, expected_ct.as_slice());
-            let mut full = BytesMut::with_capacity(HEADROOM + fr.ciphertext.len());
-            full.resize(HEADROOM, 0);
-            full.extend_from_slice(fr.ciphertext);
-            ok(server_session.open(seq, b"aad", &mut full));
-            assert_eq!(&full.get(HEADROOM..).unwrap_or_default(), b"0123456789abcdefghijkl12");
+            ok(server_session.open(seq, b"aad", &mut b));
+            assert_eq!(&b.get(HEADROOM..).unwrap_or_default(), b"0123456789abcdefghijkl12");
         }
     }
 
@@ -877,7 +799,7 @@ mod tests {
         let secret = stealth_key(&TEST_PSK);
         let cache = ReplayCache::default();
         let mut state = 0x9E3779B97F4A7C15u64;
-        for i in 0..10_000usize {
+        for _ in 0..10_000usize {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
@@ -890,9 +812,6 @@ mod tests {
             let _ = parse_client_hello(&v);
             let _ = inspect_first_bytes(&v, &secret, &cache, now_secs());
             let _ = parse_server_hello(&v);
-            let _ = parse_frame(&v);
-            let mut b = BytesMut::from(v.as_slice());
-            let _ = frame_packet(&mut b, i as u64, Some(900 + (state % 480) as usize));
         }
     }
 
