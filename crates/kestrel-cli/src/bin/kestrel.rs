@@ -214,7 +214,7 @@ async fn main() {
             _ = tick.tick() => {
                 let mut t = transport.lock().await;
                 t.maybe_hop(Duration::from_millis(50));
-                if (t.loss_ratio() > 0.20 || t.udp_blocked()) && !t.failback_done()
+                if (t.loss_ratio() > 0.20 || t.udp_blocked()) && !t.on_tcp()
                     && let Err(e) = t.maybe_failover(&ek, &scfg).await { eprintln!("failover: {e:?}"); }
             }
         }
