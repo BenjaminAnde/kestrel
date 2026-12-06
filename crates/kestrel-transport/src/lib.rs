@@ -1,13 +1,10 @@
 #![forbid(unsafe_code)]
-
 //! Kestrel dual transport: QUIC-shaped UDP datagrams, XOR-FEC, token-bucket
 //! pacer, port hopping, quality monitor and seamless TCP failover.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
-
 use bytes::{Buf, BytesMut};
 use kestrel_crypto::{alloc, HEADROOM, Session};
 use kestrel_stealth::{build_client_hello, parse_server_hello, StealthConfig};
@@ -327,7 +324,7 @@ pub fn derive_hop_port(secret: &[u8; 32], slot: u64, range: [u16; 2]) -> u16 {
 
 /// Pool of four UDP sockets with enlarged kernel buffers.
 pub struct PortHopper {
-    socks: Vec<Arc<UdpSocket>>,
+    socks: Vec<Arc<RwLock<Arc<UdpSocket>>>>,
     active: usize,
     last_hop: Instant,
     baseline: Duration,
@@ -345,11 +342,22 @@ impl PortHopper {
             s.bind(&socket2::SockAddr::from(SocketAddr::new(bind.ip(), port)))?;
             s.set_nonblocking(true)?;
             let std: std::net::UdpSocket = s.into();
-            socks.push(Arc::new(UdpSocket::from_std(std)?));
+            socks.push(Arc::new(RwLock::new(Arc::new(UdpSocket::from_std(std)?))));
         }
         Ok(Self { socks, active: 0, last_hop: Instant::now(), baseline: Duration::from_millis(50), schedule: None, slot: 0 })
     }
-    pub fn active(&self) -> Option<Arc<UdpSocket>> { self.socks.get(self.active).or_else(|| self.socks.first()).cloned() }
+    /// Load the current socket; every send/receive path calls this so a rebind
+    /// is visible immediately, without a stale Arc clone.
+    pub fn load(&self, i: usize) -> Option<Arc<UdpSocket>> {
+        self.socks.get(i).and_then(|s| s.read().ok().map(|g| g.clone()))
+    }
+    pub fn store(&self, i: usize, sock: UdpSocket) -> bool {
+        match self.socks.get(i) {
+            Some(cell) => match cell.write() { Ok(mut g) => { *g = Arc::new(sock); true }, Err(_) => false },
+            None => false,
+        }
+    }
+    pub fn active(&self) -> Option<Arc<UdpSocket>> { self.load(self.active).or_else(|| self.load(0)) }
     pub fn active_index(&self) -> usize { self.active }
     pub fn hop(&mut self) {
         self.active = (self.active + 1) % self.socks.len().max(1);
@@ -496,7 +504,19 @@ impl ClientTransport {
     pub fn set_verbose(&mut self, verbose: bool) { self.verbose = verbose; }
     /// Local UDP port used by data, probes and Pong reception alike.
     pub fn probe_source_port(&self) -> u16 {
-        self.hopper.socks.first().and_then(|s| s.local_addr().ok()).map(|a| a.port()).unwrap_or(0)
+        self.hopper.load(0).and_then(|s| s.local_addr().ok()).map(|a| a.port()).unwrap_or(0)
+    }
+    /// Fresh primary socket; callers reload it through PortHopper::load().
+    pub fn rebind_primary_socket(&mut self) {
+        let ip = self.hopper.load(0).and_then(|s| s.local_addr().ok())
+            .map(|a| a.ip()).unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        let addr = SocketAddr::new(ip, 0);
+        let raw = match socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::DGRAM, Some(socket2::Protocol::UDP)) {
+            Ok(v) => v, Err(_) => return,
+        };
+        if raw.bind(&socket2::SockAddr::from(addr)).is_err() || raw.set_nonblocking(true).is_err() { return; }
+        let std_sock: std::net::UdpSocket = raw.into();
+        if let Ok(new) = UdpSocket::from_std(std_sock) { self.hopper.store(0, new); }
     }
     /// Install a TCP fallback manually (used by the state-machine integration test).
     pub fn install_tcp_fallback(&mut self, r: tokio::net::tcp::OwnedReadHalf, w: tokio::net::tcp::OwnedWriteHalf) {
@@ -516,7 +536,7 @@ impl ClientTransport {
     pub async fn send_junk(&mut self) -> Result<(), TransportError> {
         if self.junk_sent { return Ok(()); }
         self.junk_sent = true;
-        let sock = self.hopper.socks.first().cloned().ok_or(TransportError::Length)?;
+        let sock = self.hopper.load(0).ok_or(TransportError::Length)?;
         for _ in 0..3 {
             let mut b = [0u8; 2];
             let _ = getrandom::fill(&mut b);
@@ -564,7 +584,7 @@ impl ClientTransport {
         // Same socket as send_probes()/recv_once(): one stable source port for
         // the whole session, otherwise the server's Pong lands on a port we
         // are not reading from.
-        let sock = self.hopper.socks.first().cloned().ok_or(TransportError::Length)?;
+        let sock = self.hopper.load(0).ok_or(TransportError::Length)?;
         let (seq, mut buf) = {
             let mut s = match self.session.lock() { Ok(v) => v, Err(_) => return Err(TransportError::Lock) };
             let seq = s.tx_seq();
@@ -600,7 +620,10 @@ impl ClientTransport {
             let res = sock.send_to(&fec, self.server_udp).await;
             if let Err(e) = res {
                 Self::note_udp_error(&e, &mut self.udp_blocked);
-                if e.kind() == std::io::ErrorKind::PermissionDenied { self.quality.note_blocked(); }
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    self.quality.note_blocked();
+                    self.rebind_primary_socket();
+                }
             }
         }
         self.pacer.wait(buf.len()).await;
@@ -608,7 +631,10 @@ impl ClientTransport {
         let res = sock.send_to(buf.as_ref(), self.server_udp).await;
         if let Err(e) = res {
             Self::note_udp_error(&e, &mut self.udp_blocked);
-            if e.kind() == std::io::ErrorKind::PermissionDenied { self.quality.note_blocked(); }
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                self.quality.note_blocked();
+                self.rebind_primary_socket();
+            }
             return Err(TransportError::Io(e));
         }
         self.udp_blocked = false;
@@ -693,7 +719,7 @@ impl ClientTransport {
         // must share the same source port.
         let raw = {
             let b = match self.buffers.first_mut() { Some(v) => v, None => return Some(Err(TransportError::Length)) };
-            let sock = match self.hopper.socks.first().cloned() { Some(v) => v, None => return Some(Err(TransportError::Length)) };
+            let sock = match self.hopper.load(0) { Some(v) => v, None => return Some(Err(TransportError::Length)) };
             match tokio::time::timeout(Duration::from_millis(50), sock.recv_from(b)).await {
                 Ok(Ok((n, from))) => match b.get(..n).map(|v| v.to_vec()) {
                     Some(v) => (v, from),
@@ -808,12 +834,12 @@ impl ClientTransport {
         }
         // Probe from the primary socket that recv_once() always polls: using
         // hopper.active() may pick a different local port than the reader sees.
-        let sock = self.hopper.socks.first().cloned().ok_or(TransportError::Length)?;
-        if self.verbose {
-            let src = sock.local_addr().map(|a| a.port()).unwrap_or(0);
-            eprintln!("[CLI] probe source port {src}");
-        }
         for _ in 0..3 {
+            let sock = self.hopper.load(0).ok_or(TransportError::Length)?;
+            if self.verbose {
+                let src = sock.local_addr().map(|a| a.port()).unwrap_or(0);
+                eprintln!("[CLI] probe source port {src}");
+            }
             let mut b = alloc(0);
             let seq = {
                 let mut s = match udps.lock() { Ok(v) => v, Err(_) => return Err(TransportError::Lock) };
@@ -832,9 +858,15 @@ impl ClientTransport {
             if let Some(h) = b.get_mut(..HEADER_LEN) { apply_mask(h, &hmask); }
             
             
-            sock.send_to(&b, self.server_udp).await?;
-            // A successful UDP send is proof that the local firewall block is gone.
-            self.udp_blocked = false;
+            match sock.send_to(&b, self.server_udp).await {
+                Ok(_) => self.udp_blocked = false,
+                Err(e) => {
+                    // The kernel caches EPERM per socket: replace it so the next
+                    // probe leaves from a fresh source port.
+                    if e.kind() == std::io::ErrorKind::PermissionDenied { self.rebind_primary_socket(); }
+                    return Err(TransportError::Io(e));
+                }
+            }
         }
         Ok(())
     }
@@ -1181,7 +1213,7 @@ mod tests {
         let mut b = BytesMut::with_capacity(2048);
         let (n, from) = ok(srv.recv_from(&mut b).await);
         let raw = b.get(..n).unwrap_or_default();
-        let primary = match c.hopper.socks.first().and_then(|s| s.local_addr().ok()) { Some(v) => v, None => panic!("primary") };
+        let primary = match c.hopper.load(0).and_then(|s| s.local_addr().ok()) { Some(v) => v, None => panic!("primary") };
         assert_eq!(from.port(), primary.port());
         let mut server = srv;
         let out = ok(server.handle_datagram(raw, from));
@@ -1237,7 +1269,7 @@ mod tests {
         c.hopper.active = 2; // a hop changed the active index during fallback
         c.server_udp = SocketAddr::new(srv_addr.ip(), derive_hop_port(&secret, 0, range));
         c.udp_session = Some(c.session.clone());
-        let probe_src = match c.hopper.socks.first().and_then(|s| s.local_addr().ok()) {
+        let probe_src = match c.hopper.load(0).and_then(|s| s.local_addr().ok()) {
             Some(v) => v,
             None => panic!("probe socket"),
         };
