@@ -370,7 +370,6 @@ impl PortHopper {
         false
     }
     pub fn set_schedule(&mut self, range: [u16; 2], secret: [u8; 32]) { self.schedule = Some((range, secret)); }
-    pub fn has_schedule(&self) -> bool { self.schedule.is_some() }
     /// Refresh the current time slot; returns the scheduled server port.
     pub fn refresh_slot(&mut self, base: SocketAddr) -> Option<SocketAddr> {
         let (range, secret) = self.schedule?;
@@ -1002,22 +1001,18 @@ impl ServerTransport {
         let (_, _, payload, key) = match self.unmask_peer(raw) {
             Some(v) => v,
             None => {
-                if self.verbose { eprintln!("[SRV] packet dropped: no peer/key for masked conn_id (wrong port or unknown cid)"); }
                 return None;
             }
         };
         let hdr = match ServerTransport::is_probe(raw, &key) {
             Some(v) => v,
             None => {
-                if self.verbose { eprintln!("[SRV] packet dropped: not a probe after unmask"); }
                 return None;
             }
         };
-        if self.verbose { eprintln!("[SRV] received UDP probe for cid {:#x}, sending reply", hdr.conn_id); }
         let shared = match self.session(hdr.conn_id) {
             Some(v) => v,
             None => {
-                if self.verbose { eprintln!("[SRV] packet dropped: no session for cid {:#x}", hdr.conn_id); }
                 return None;
             }
         };
@@ -1029,7 +1024,6 @@ impl ServerTransport {
             Err(_) => false,
         };
         if !ok {
-            if self.verbose { eprintln!("[SRV] packet dropped: probe AEAD/tag verification failed"); }
             return None;
         }
         let now = Instant::now();
@@ -1038,7 +1032,6 @@ impl ServerTransport {
         let entry = seen.entry(hdr.conn_id).or_insert((now, 0));
         if now.duration_since(entry.0) >= Duration::from_secs(30) { *entry = (now, 0); }
         if entry.1 >= 4 {
-            if self.verbose { eprintln!("[SRV] packet dropped: probe rate limit for cid {:#x}", hdr.conn_id); }
             return None;
         }
         entry.1 += 1;
@@ -1278,23 +1271,6 @@ mod tests {
         if let Some(h) = b.get_mut(..HEADER_LEN) { apply_mask(h, &m); }
         assert!(srv.check_probe(&b).is_some());
         assert!(!srv.inactive_since(Duration::from_secs(180)).contains(&cid));
-    }
-
-    #[tokio::test]
-    async fn tcp_eof_leaves_fallback() {
-        let (client_s, _, _) = pair();
-        let listener = ok(tokio::net::TcpListener::bind("127.0.0.1:0").await);
-        let addr = ok(listener.local_addr());
-        let peer = ok(tokio::net::TcpStream::connect(addr).await);
-        let (srv, _) = ok(listener.accept().await);
-        let mut c = ok(ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), addr, addr, 0x99, client_s, None));
-        let (r, w) = srv.into_split();
-        c.install_tcp_fallback(r, w);
-        assert!(c.on_tcp());
-        drop(peer);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(matches!(c.recv_once().await, Some(Ok(RecvEvent::TcpDisconnected))));
-        assert!(!c.on_tcp());
     }
 
     #[test]

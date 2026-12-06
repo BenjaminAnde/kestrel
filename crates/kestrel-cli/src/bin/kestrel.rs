@@ -7,8 +7,8 @@ use std::time::Duration;
 use bytes::BytesMut;
 use clap::Parser;
 use kestrel_cli::{
-    decode_ek, decode_psk, genkey, load_client, read_assign_frame, read_tls_record, stealth_config,
-    validate_client, ConnectionUri, RouteGuard,
+    cid_tag, decode_ek, decode_psk, genkey, load_client, read_assign_frame, read_tls_record,
+    stealth_config, terminated, validate_client, ConnectionUri, RouteGuard,
 };
 use kestrel_crypto::client_finish;
 use kestrel_stealth::{build_client_hello, parse_server_hello};
@@ -17,10 +17,6 @@ use kestrel_transport::{ClientTransport, RecvEvent};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::signal::unix::{signal, SignalKind};
-
-async fn terminated(sig: &mut Option<tokio::signal::unix::Signal>) {
-    match sig { Some(s) => { let _ = s.recv().await; } None => std::future::pending::<()>().await }
-}
 
 #[derive(Parser)]
 struct Args {
@@ -35,11 +31,6 @@ struct Args {
 }
 
 fn die<E: std::fmt::Debug>(e: E) -> ! { eprintln!("kestrel: {e:?}"); std::process::exit(1) }
-
-fn cid_tag(cid: u64) -> String {
-    let h = blake3::hash(&cid.to_be_bytes());
-    hex::encode(h.as_bytes().get(..4).unwrap_or_default())
-}
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {

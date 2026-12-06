@@ -14,6 +14,15 @@ use kestrel_tun::{AllowedIps, TunError};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 
+pub fn cid_tag(cid: u64) -> String {
+    let h = blake3::hash(&cid.to_be_bytes());
+    hex::encode(h.as_bytes().get(..4).unwrap_or_default())
+}
+
+pub async fn terminated(sig: &mut Option<tokio::signal::unix::Signal>) {
+    match sig { Some(s) => { let _ = s.recv().await; } None => std::future::pending::<()>().await }
+}
+
 #[derive(Debug)]
 pub enum ConfigError { Format(String), Length, Crypto(kestrel_crypto::CryptoError), Tun(TunError) }
 impl From<kestrel_crypto::CryptoError> for ConfigError { fn from(e: kestrel_crypto::CryptoError) -> Self { Self::Crypto(e) } }

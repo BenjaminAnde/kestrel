@@ -253,9 +253,6 @@ impl AllowedIps {
             if owners.is_empty() { d.remove(ip); }
         }
     }
-    pub fn owners(&self, ip: IpAddr) -> Vec<u64> {
-        self.dynamic.read().ok().and_then(|d| d.get(&ip).cloned()).unwrap_or_default()
-    }
     /// Primary (most recent) owner for outbound routing.
     pub fn lookup_out(&self, ip: IpAddr) -> Option<u64> { self.longest_match(ip) }
     pub fn add(&mut self, cidr: &str, conn_id: u64) -> Result<(), TunError> {

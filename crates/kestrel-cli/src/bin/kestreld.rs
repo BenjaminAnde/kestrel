@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use bytes::BytesMut;
 use clap::Parser;
 use kestrel_cli::{
-    build_allowed, decode_psk, load_server, make_assign_frame, seed_from_hex, stealth_config, RouteGuard,
+    build_allowed, cid_tag, decode_psk, load_server, make_assign_frame, seed_from_hex,
+    stealth_config, terminated, RouteGuard,
 };
 use kestrel_crypto::{alloc, KemKeypair};
 use kestrel_tun::OsTun;
@@ -21,10 +22,6 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
-
-async fn terminated(sig: &mut Option<tokio::signal::unix::Signal>) {
-    match sig { Some(s) => { let _ = s.recv().await; } None => std::future::pending::<()>().await }
-}
 
 const PEER_TTL: Duration = Duration::from_secs(180);
 
@@ -60,11 +57,6 @@ struct Args {
 }
 
 fn die<E: std::fmt::Debug>(e: E) -> ! { eprintln!("kestreld: {e:?}"); std::process::exit(1) }
-
-fn cid_tag(cid: u64) -> String {
-    let h = blake3::hash(&cid.to_be_bytes());
-    hex::encode(h.as_bytes().get(..4).unwrap_or_default())
-}
 
 fn random_conn_id() -> Result<u64, String> {
     let mut b = [0u8; 8];
@@ -132,15 +124,10 @@ async fn main() {
             let sock = t_udp.lock().await.socket();
             if let Ok((n, from)) = sock.recv_from(&mut b).await {
                 let raw = match b.get(..n).map(|v| v.to_vec()) { Some(v) => v, None => continue };
-                if probe_verbose {
-                    let flags = raw.first().copied().unwrap_or(0);
-                    eprintln!("[SRV] raw packet from {from}, flags={flags:#x}, len={}", raw.len());
-                }
                 // The MutexGuard temporary in an `if let` scrutinee lives until
                 // the end of the whole block: re-locking t_udp inside would deadlock.
                 let probe = { t_udp.lock().await.check_probe(&raw) };
                 if let Some(h) = probe {
-                    if probe_verbose { eprintln!("[SRV] received UDP probe from {from}, sending reply"); }
                     let adopted = match assigned_udp.lock() {
                         Ok(m) => m.iter().find(|(_, v)| **v == h.conn_id).map(|(k, _)| *k),
                         Err(_) => None,
@@ -155,7 +142,6 @@ async fn main() {
                 let handled = { t_udp.lock().await.handle_datagram(&raw, from) };
                 match handled {
                     Ok(Some((cid, _, plain))) => {
-                        if probe_verbose { eprintln!("[SRV] UDP datagram from {from}, cid {cid:#x}: restoring UDP_ACTIVE"); }
                         t_udp.lock().await.touch(cid);
                         // A valid UDP datagram means the client is back in UDP_ACTIVE:
                         // drop its (possibly dead) TCP writer and re-bind the assigned
