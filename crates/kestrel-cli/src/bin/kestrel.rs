@@ -197,8 +197,13 @@ async fn main() {
                 let mut t = transport.lock().await;
                 if let Err(e) = t.send(&p).await {
                     eprintln!("send: {e:?}");
-                    if t.udp_blocked() && !t.on_tcp()
-                        && let Err(e) = t.maybe_failover(&ek, &scfg).await { eprintln!("failover: {e:?}"); }
+                    if t.udp_blocked() && !t.on_tcp() {
+                        match tokio::time::timeout(Duration::from_secs(8), t.maybe_failover(&ek, &scfg)).await {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => eprintln!("failover: {e:?}"),
+                            Err(_) => eprintln!("failover: timed out"),
+                        }
+                    }
                 }
             }
             Some(out) = net_rx.recv() => {
@@ -214,8 +219,13 @@ async fn main() {
             _ = tick.tick() => {
                 let mut t = transport.lock().await;
                 t.maybe_hop(Duration::from_millis(50));
-                if (t.loss_ratio() > 0.20 || t.udp_blocked()) && !t.on_tcp()
-                    && let Err(e) = t.maybe_failover(&ek, &scfg).await { eprintln!("failover: {e:?}"); }
+                if (t.loss_ratio() > 0.20 || t.udp_blocked()) && !t.on_tcp() {
+                    match tokio::time::timeout(Duration::from_secs(8), t.maybe_failover(&ek, &scfg)).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => eprintln!("failover: {e:?}"),
+                        Err(_) => eprintln!("failover: timed out"),
+                    }
+                }
             }
         }
     }
