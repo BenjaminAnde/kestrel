@@ -236,6 +236,10 @@ ping_check "udp_blocked_tcp_failover"
 
 log "unblock UDP -> expect UDP failback within 30s"
 ip netns exec "$CNS" nft delete table inet kestrel_block
+# nftables DROP leaves a refused conntrack entry behind: without a flush the
+# kernel keeps returning EPERM for another ~30 s even after the rule is gone.
+ip netns exec "$CNS" bash -c 'conntrack -F 2>/dev/null || echo 1 > /proc/sys/net/netfilter/nf_conntrack_flush 2>/dev/null || true'
+log "conntrack flushed in client netns"
 if ip netns exec "$SNS" nft list table inet kestrel_hop >/dev/null 2>&1; then
   log "PORT_HOP_REDIRECT OK (inet kestrel_hop intact in server netns)"
 else
