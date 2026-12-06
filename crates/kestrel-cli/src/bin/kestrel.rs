@@ -137,6 +137,20 @@ async fn main() {
     }
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut probe = tokio::time::interval(Duration::from_secs(30));
+    // Dedicated reader: the select loop never holds the transport mutex while
+    // waiting for a datagram, so send/tick/probe stay responsive in blackholes.
+    let (net_tx, mut net_rx) = tokio::sync::mpsc::channel(64);
+    let reader = transport.clone();
+    tokio::spawn(async move {
+        loop {
+            let next = { let mut t = reader.lock().await; t.recv_once().await };
+            let keep = match next {
+                Some(v) => net_tx.send(v).await.is_ok(),
+                None => true,
+            };
+            if !keep { break; }
+        }
+    });
     println!("kestrel connected to {server} (conn_id={cid:#x}, ip={tunnel_ip})");
     loop {
         tokio::select! {
@@ -149,7 +163,7 @@ async fn main() {
                         && let Err(e) = t.maybe_failover(&ek, &scfg).await { eprintln!("failover: {e:?}"); }
                 }
             }
-            out = async { let mut t = transport.lock().await; t.recv().await } => {
+            Some(out) = net_rx.recv() => {
                 match out {
                     Ok(p) => { if let Err(e) = tun.send_packet(&p).await { eprintln!("tun write: {e:?}"); } }
                     Err(e) => eprintln!("recv: {e:?}"),

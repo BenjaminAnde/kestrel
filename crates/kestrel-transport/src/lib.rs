@@ -600,40 +600,51 @@ impl ClientTransport {
         Ok(Some(plain.to_vec()))
 }
 
+    /// One bounded poll: releases the transport lock between idle cycles.
+    pub async fn recv_once(&mut self) -> Option<Result<Vec<u8>, TransportError>> {
+        if let Some(rx) = self.tcp_rx.as_mut()
+            && let Ok(TcpMsg::Frame(fr)) = rx.try_recv() {
+            let mut buf = BytesMut::from(fr.ciphertext.as_slice());
+            let aad = fr.seq.to_be_bytes();
+            let res = match self.session.lock() {
+                Ok(mut s) => s.open_raw(fr.seq, &aad, &mut buf).map_err(TransportError::from),
+                Err(_) => Err(TransportError::Lock),
+            };
+            if let Err(e) = res { return Some(Err(e)); }
+            self.quality.on_recv();
+            return Some(Ok(buf.to_vec()));
+        }
+        let mut results: Vec<RecvResult> = Vec::with_capacity(4);
+        for i in 0..4 {
+            if let Some(b) = self.buffers.get_mut(i) {
+                let sock = match self.hopper.socks.get(i).cloned() {
+                    Some(v) => v,
+                    None => return Some(Err(TransportError::Length)),
+                };
+                results.push(Some(tokio::time::timeout(Duration::from_millis(50), sock.recv_from(b)).await));
+            } else {
+                results.push(None);
+            }
+        }
+        for (i, res) in results.iter().enumerate() {
+            if let Some(Ok(Ok((n, _from)))) = res {
+                let raw_copy = self.buffers.get(i).and_then(|b| b.get(..*n)).map(|v| v.to_vec());
+                if let Some(raw) = raw_copy
+                    && let Some((hdr, p)) = unmask_header(&raw, &self.hdr_key) {
+                    match self.process_payload(hdr, p).await {
+                        Ok(Some(out)) => return Some(Ok(out)),
+                        Ok(None) => {}
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub async fn recv(&mut self) -> Result<Vec<u8>, TransportError> {
         loop {
-            if let Some(rx) = self.tcp_rx.as_mut()
-                && let Ok(TcpMsg::Frame(fr)) = rx.try_recv() {
-                let mut buf = BytesMut::from(fr.ciphertext.as_slice());
-                let aad = fr.seq.to_be_bytes();
-                {
-                    let mut s = match self.session.lock() { Ok(v) => v, Err(_) => return Err(TransportError::Lock) };
-                    s.open_raw(fr.seq, &aad, &mut buf)?;
-                }
-                self.quality.on_recv();
-                
-                
-                return Ok(buf.to_vec());
-            }
-            let idx = self.hopper.active_index();
-            let mut results: Vec<RecvResult> = Vec::with_capacity(4);
-            for i in 0..4 {
-                if let Some(b) = self.buffers.get_mut(i) {
-                    let sock = self.hopper.socks.get(i).cloned().ok_or(TransportError::Length)?;
-                    results.push(Some(tokio::time::timeout(Duration::from_millis(50), sock.recv_from(b)).await));
-                } else {
-                    results.push(None);
-                }
-            }
-            for (i, res) in results.iter().enumerate() {
-                if let Some(Ok(Ok((n, _from)))) = res {
-                    let raw_copy = self.buffers.get(i).and_then(|b| b.get(..*n)).map(|v| v.to_vec());
-                    if let Some(raw) = raw_copy
-                        && let Some((hdr, p)) = unmask_header(&raw, &self.hdr_key)
-                        && let Some(out) = self.process_payload(hdr, p).await? { return Ok(out); }
-                }
-            }
-            let _ = idx;
+            if let Some(r) = self.recv_once().await { return r; }
         }
     }
 
@@ -1002,6 +1013,20 @@ mod tests {
         let mut server = srv;
         let out = ok(server.handle_datagram(raw, from));
         match out { Some((id, addr, p)) => { assert_eq!(id, cid); assert_eq!(addr.port(), p1); assert_eq!(p, b"roam"); }, None => panic!("no decrypt") }
+    }
+
+    #[tokio::test]
+    async fn recv_once_is_bounded_and_delivers() {
+        let (client_s, server_s, _) = pair();
+        let cid = 0x77u64;
+        let srv = match ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())) { Ok(v) => v, Err(e) => panic!("{e:?}") };
+        let mut c = match ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), srv.socket().local_addr().unwrap_or_else(|_| unreachable!()), srv.socket().local_addr().unwrap_or_else(|_| unreachable!()), cid, client_s, None) { Ok(v) => v, Err(e) => panic!("{e:?}") };
+        let c_addr = match c.hopper.active().and_then(|s| s.local_addr().ok()) { Some(v) => v, None => panic!("local addr") };
+        srv.register(cid, c_addr, server_s);
+        assert!(c.recv_once().await.is_none());
+        ok(srv.send(cid, b"once!").await);
+        let got = match c.recv_once().await { Some(v) => ok(v), None => panic!("no datagram") };
+        assert_eq!(got, b"once!");
     }
 
     #[test]
