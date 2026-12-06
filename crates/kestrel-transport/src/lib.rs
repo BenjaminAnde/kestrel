@@ -10,7 +10,7 @@ use kestrel_crypto::{alloc, HEADROOM, Session};
 use kestrel_stealth::{build_client_hello, parse_server_hello, StealthConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::mpsc;
 
 pub const HEADER_LEN: usize = 17;
 pub const FEC_GROUP: usize = 8;
@@ -199,7 +199,7 @@ impl FecDecoder {
         let lengths = self.lens.entry(base).or_insert([0u16; FEC_GROUP]);
         if let Some(l) = lengths.get_mut(slot) { *l = payload.len() as u16; }
         self.touch(base);
-        self.try_recover(base)
+        None
     }
 
     pub fn on_fec(&mut self, base: u64, lens: [u16; FEC_GROUP], xor: &[u8]) -> Option<(u64, Vec<u8>)> {
@@ -332,7 +332,6 @@ pub struct PortHopper {
     baseline: Duration,
     schedule: Option<([u16; 2], [u8; 32])>,
     slot: u64,
-    pub socket_changed: Notify,
 }
 impl PortHopper {
     pub fn new(bind: SocketAddr, count: usize) -> Result<Self, TransportError> {
@@ -347,7 +346,7 @@ impl PortHopper {
             let std: std::net::UdpSocket = s.into();
             socks.push(Arc::new(RwLock::new(Arc::new(UdpSocket::from_std(std)?))));
         }
-        Ok(Self { socks, active: 0, last_hop: Instant::now(), baseline: Duration::from_millis(50), schedule: None, slot: 0, socket_changed: Notify::new() })
+        Ok(Self { socks, active: 0, last_hop: Instant::now(), baseline: Duration::from_millis(50), schedule: None, slot: 0 })
     }
     /// Load the current socket; every send/receive path calls this so a rebind
     /// is visible immediately, without a stale Arc clone.
@@ -470,7 +469,7 @@ pub struct ClientTransport {
     tcp_write: Option<tokio::net::tcp::OwnedWriteHalf>,
     tcp_rx: Option<mpsc::Receiver<TcpMsg>>,
     tcp_since: Option<Instant>,
-    buffers: Vec<BytesMut>,
+    buffer: BytesMut,
     udp_blocked: bool,
     udp_conn_id: u64,
     hop_base: SocketAddr,
@@ -483,11 +482,8 @@ pub struct ClientTransport {
 impl ClientTransport {
     pub fn new(bind: SocketAddr, server_udp: SocketAddr, server_tcp: SocketAddr, conn_id: u64, session: Session, mbps: Option<f64>) -> Result<Self, TransportError> {
         let hopper = PortHopper::new(bind, 4)?;
-        let buffers = (0..4).map(|_| {
-            let mut b = BytesMut::with_capacity(BUF_SIZE);
-            b.resize(BUF_SIZE, 0);
-            b
-        }).collect();
+        let mut buffer = BytesMut::with_capacity(BUF_SIZE);
+        buffer.resize(BUF_SIZE, 0);
         let hdr_key = header_key(session.master_secret());
         Ok(Self {
             conn_id, server_udp, server_tcp, hopper,
@@ -495,7 +491,7 @@ impl ClientTransport {
             udp_session: None,
             fec_enc: FecEncoder::default(), fec_dec: FecDecoder::default(),
             pacer: Pacer::new(mbps), quality: QualityMonitor::default(),
-            tcp_write: None, tcp_rx: None, tcp_since: None, buffers, udp_blocked: false, udp_conn_id: conn_id,
+            tcp_write: None, tcp_rx: None, tcp_since: None, buffer, udp_blocked: false, udp_conn_id: conn_id,
             hop_base: server_udp, hdr_key, last_data_sent: Instant::now(), junk_sent: false, verbose: false,
         })
     }
@@ -520,7 +516,6 @@ impl ClientTransport {
         let std_sock: std::net::UdpSocket = raw.into();
         if let Ok(new) = UdpSocket::from_std(std_sock) {
             self.hopper.store(0, new);
-            self.hopper.socket_changed.notify_waiters();
         }
     }
     /// Install a TCP fallback manually (used by the state-machine integration test).
@@ -737,17 +732,14 @@ impl ClientTransport {
                 Err(mpsc::error::TryRecvError::Empty) => {}
             }
         }
-        // Reload the socket each iteration; Notify breaks a pending recv on rebind.
+        // Reload the socket each iteration so a rebind is visible immediately.
         loop {
             let sock = match self.hopper.load(0) { Some(v) => v, None => return Some(Err(TransportError::Length)) };
             let got = {
-                let b = match self.buffers.first_mut() { Some(v) => v, None => return Some(Err(TransportError::Length)) };
-                tokio::select! {
-                    r = tokio::time::timeout(Duration::from_millis(50), sock.recv_from(b)) => match r {
-                        Ok(Ok((n, from))) => b.get(..n).map(|v| (v.to_vec(), from)),
-                        _ => None,
-                    },
-                    _ = self.hopper.socket_changed.notified() => continue,
+                let b = &mut self.buffer;
+                match tokio::time::timeout(Duration::from_millis(50), sock.recv_from(b)).await {
+                    Ok(Ok((n, from))) => b.get(..n).map(|v| (v.to_vec(), from)),
+                    _ => None,
                 }
             };
             let (raw, from) = match got { Some(v) => v, None => return None };
@@ -1088,11 +1080,13 @@ impl ServerTransport {
         if let Ok(mut p) = self.peers.write()
             && let Some(v) = p.get_mut(&conn_id) { v.last_seen = Instant::now(); }
     }
-    pub fn remove(&self, conn_id: u64) {
-        if let Ok(mut p) = self.peers.write() {
-            if let Some(peer) = p.get_mut(&conn_id) { peer.fec.prune(u64::MAX); }
-            p.remove(&conn_id);
-        }
+    /// Idle-reaper removal: re-check `last_seen` under the write lock so a
+    /// packet that refreshed the peer after the inactive scan is not reaped.
+    pub fn remove_if_inactive(&self, conn_id: u64, ttl: Duration) -> bool {
+        let Ok(mut p) = self.peers.write() else { return false };
+        if !p.get(&conn_id).is_some_and(|v| v.last_seen.elapsed() > ttl) { return false; }
+        p.remove(&conn_id);
+        true
     }
     pub fn inactive_since(&self, ttl: Duration) -> Vec<u64> {
         match self.peers.read() {

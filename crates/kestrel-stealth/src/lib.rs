@@ -141,7 +141,9 @@ fn is_public_ip(ip: IpAddr) -> bool {
             !(v.is_loopback() || v.is_unspecified() || v.is_multicast()
                 || v.is_unicast_link_local() || v.is_unique_local()
                 || (s[0] == 0x2001 && (s[1] == 0x0db8 || (s[1] == 0x0002 && s[2] == 0)))
-                || s[0] == 0x2002)
+                || s[0] == 0x2002
+                || (s[0] == 0 && s[1..6].iter().all(|x| *x == 0))
+                || (s[0] == 0x0064 && s[1] == 0xff9b && s[2..6].iter().all(|x| *x == 0)))
         }
     }
 }
@@ -273,7 +275,7 @@ pub fn build_client_hello(server_ek: &[u8], cfg: &StealthConfig, now: u64)
     let mut body = Vec::with_capacity(96 + exts.len());
     body.extend_from_slice(&0x0303u16.to_be_bytes());
     let mut random = [0u8; 32];
-    let _ = getrandom::fill(&mut random);
+    getrandom::fill(&mut random).map_err(|_| StealthError::Random)?;
     body.extend_from_slice(&random);
     body.extend_from_slice(&sid);
     let mut suites = Vec::new();

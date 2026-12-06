@@ -101,11 +101,6 @@ async fn main() {
     // loop, even if the interface was created with a different IP.
     if let Err(e) = device.reconfigure_v4(tunnel_ip) { die(e); }
     if let Err(e) = device.reconfigure_v6(tunnel_ip6) { die(e); }
-    if let Err(e) = device.add_routes(&cfg.allowed_ips) { die(e); }
-    // Final reassert after adding the default route: keep /24 and UP intact
-    // when the routing table changes.
-    if let Err(e) = device.reconfigure_v4(tunnel_ip) { die(e); }
-    if let Err(e) = device.reconfigure_v6(tunnel_ip6) { die(e); }
     if args.verbose { eprintln!("tun {} up -> {}/24", cfg.tun_name, tunnel_ip); }
     let tun = Arc::new(device);
     // Client-side AllowedIps enforcement is intentionally absent: the server
@@ -134,6 +129,13 @@ async fn main() {
         if let Err(e) = g.apply_client(&server.ip().to_string(), &cfg.tun_name) { die(e); }
         Some(g)
     } else { None };
+    // Install allowed_ips routes only after the guard captured the real default
+    // gateway: `0.0.0.0/0 dev tun` would otherwise hide it from apply_client.
+    if let Err(e) = tun.add_routes(&cfg.allowed_ips) { die(e); }
+    // Final reassert after adding the default route: keep /24 and UP intact
+    // when the routing table changes.
+    if let Err(e) = tun.reconfigure_v4(tunnel_ip) { die(e); }
+    if let Err(e) = tun.reconfigure_v6(tunnel_ip6) { die(e); }
     {
         let mut t = transport.lock().await;
         if let Err(e) = t.send_junk().await { eprintln!("junk: {e:?}"); }

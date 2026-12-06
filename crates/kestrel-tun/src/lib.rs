@@ -252,6 +252,14 @@ impl AllowedIps {
             if owners.is_empty() { d.remove(ip); }
         }
     }
+    /// Drop a conn_id from every dynamic owner list (peer teardown). A migrated
+    /// IP is owned by both the old and the new conn_id, so per-IP removal is
+    /// not enough: whichever peer dies first would leave the other stale.
+    pub fn remove_cid(&self, conn_id: u64) {
+        if let Ok(mut d) = self.dynamic.write() {
+            d.retain(|_, owners| { owners.retain(|v| *v != conn_id); !owners.is_empty() });
+        }
+    }
     /// Primary (most recent) owner for outbound routing.
     pub fn lookup_out(&self, ip: IpAddr) -> Option<u64> { self.longest_match(ip) }
     pub fn add(&mut self, cidr: &str, conn_id: u64) -> Result<(), TunError> {

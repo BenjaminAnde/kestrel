@@ -232,16 +232,10 @@ async fn main() {
             tick.tick().await;
             let inactive = { t_idle.lock().await.inactive_since(PEER_TTL) };
             for cid in inactive {
-                t_idle.lock().await.remove(cid);
+                if !t_idle.lock().await.remove_if_inactive(cid, PEER_TTL) { continue; }
                 if let Ok(mut m) = writers_idle.lock() { m.remove(&cid); }
-                if let Ok(mut map) = assigned_idle.lock() {
-                    let ips: Vec<Ipv4Addr> = map.iter().filter(|(_, v)| **v == cid).map(|(k, _)| *k).collect();
-                    for ip in ips {
-                        map.remove(&ip);
-                        a_idle.remove_host(&IpAddr::V4(ip), cid);
-                        a_idle.remove_host(&IpAddr::V6(assign_v6(ip)), cid);
-                    }
-                }
+                if let Ok(mut map) = assigned_idle.lock() { map.retain(|_, v| *v != cid); }
+                a_idle.remove_cid(cid);
             }
         }
     });
@@ -336,6 +330,10 @@ async fn main() {
                             Err(_) => None,
                         };
                         if let Some(ip) = adopted {
+                            // The adopted IP now belongs to the new conn_id for
+                            // accounting; the old owner stays in the ACL while
+                            // its UDP session is still alive (failback path).
+                            if let Ok(mut m) = assigned_c.lock() { m.insert(ip, cid); }
                             a.add_host(IpAddr::V4(ip), cid);
                             a.add_host(IpAddr::V6(assign_v6(ip)), cid);
                             if let Err(e) = tun_route.add_routes(&[format!("{ip}/32")]) { eprintln!("tun route: {e:?}"); }

@@ -27,7 +27,10 @@ pub fn is_forbidden_dst(ip: IpAddr) -> bool {
             a == 127 || (a == 169 && b == 254) || (a == 10 && (b != 0 || c != 0))
                 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
         }
-        IpAddr::V6(v) => v.is_loopback(),
+        IpAddr::V6(v) => match v.to_ipv4_mapped() {
+            Some(v4) => is_forbidden_dst(IpAddr::V4(v4)),
+            None => v.is_loopback() || v.is_unicast_link_local() || v.is_unique_local(),
+        },
     }
 }
 

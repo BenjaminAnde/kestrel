@@ -100,37 +100,22 @@ pub fn open0(cipher: &Cipher, salt: &[u8; 16], seq: u64, aad: &[u8], buf: &mut B
     -> Result<(), CryptoError>
 {
     if buf.len() < TAG_LEN { return Err(CryptoError::Length); }
-    let split = buf.len() - TAG_LEN;
-    let mut tag_bytes = [0u8; TAG_LEN];
-    match buf.get(split..) {
-        Some(t) => tag_bytes.copy_from_slice(t),
-        None => return Err(CryptoError::Length),
-    }
-    let ct = match buf.get(..split) { Some(v) => v.to_vec(), None => return Err(CryptoError::Length) };
-    let mut plain = vec![0u8; split];
+    let tag_bytes = buf.split_off(buf.len() - TAG_LEN);
     let ok = match cipher {
         Cipher::Aes(c) => {
             let n = aes_nonce(salt, seq);
-            let nonce = match aes_gcm::Nonce::try_from(&n[..]) { Ok(v) => v, Err(_) => return Err(CryptoError::Aead) };
-            let tag = match aes_gcm::Tag::try_from(&tag_bytes[..]) { Ok(v) => v, Err(_) => return Err(CryptoError::Aead) };
-            match InOutBuf::new(&ct, &mut plain) {
-                Ok(iob) => c.decrypt_inout_detached(&nonce, aad, iob, &tag).is_ok(),
-                Err(_) => false,
-            }
+            let nonce = aes_gcm::Nonce::try_from(&n[..]).map_err(|_| CryptoError::Aead)?;
+            let tag = aes_gcm::Tag::try_from(&tag_bytes[..]).map_err(|_| CryptoError::Aead)?;
+            c.decrypt_inout_detached(&nonce, aad, InOutBuf::from(buf.as_mut()), &tag).is_ok()
         }
         Cipher::ChaCha(c) => {
             let n = chacha_nonce(salt, seq);
-            let nonce = match XNonce::try_from(&n[..]) { Ok(v) => v, Err(_) => return Err(CryptoError::Aead) };
-            let tag = match chacha20poly1305::Tag::try_from(&tag_bytes[..]) { Ok(v) => v, Err(_) => return Err(CryptoError::Aead) };
-            match InOutBuf::new(&ct, &mut plain) {
-                Ok(iob) => c.decrypt_inout_detached(&nonce, aad, iob, &tag).is_ok(),
-                Err(_) => false,
-            }
+            let nonce = XNonce::try_from(&n[..]).map_err(|_| CryptoError::Aead)?;
+            let tag = chacha20poly1305::Tag::try_from(&tag_bytes[..]).map_err(|_| CryptoError::Aead)?;
+            c.decrypt_inout_detached(&nonce, aad, InOutBuf::from(buf.as_mut()), &tag).is_ok()
         }
     };
     if !ok { return Err(CryptoError::Aead); }
-    buf.clear();
-    buf.extend_from_slice(&plain);
     Ok(())
 }
 
@@ -202,7 +187,7 @@ impl ReplayWindow {
                     for i in (w + 1..32).rev() {
                         self.bits[i] = (self.bits[i - w] << b) | (self.bits[i - w - 1] >> (64 - b));
                     }
-                    self.bits[w] <<= b;
+                    self.bits[w] = self.bits[0] << b;
                 }
                 for word in self.bits.iter_mut().take(w) { *word = 0; }
             }
@@ -453,6 +438,25 @@ mod tests {
         assert!(!w.accept(0));
         assert!(w.accept(2049));
         assert!(!w.accept(1000));
+    }
+
+    #[test]
+    fn replay_window_matches_naive_model() {
+        let mut w = ReplayWindow::default();
+        let mut seen = std::collections::HashSet::new();
+        let mut max = 0u64;
+        let mut st = 0x9E3779B97F4A7C15u64;
+        for _ in 0..100_000 {
+            st ^= st << 13; st ^= st >> 7; st ^= st << 17;
+            let seq = st % 4096;
+            let want = seq > max || (max - seq < 2048 && !seen.contains(&seq));
+            assert_eq!(w.accept(seq), want, "seq={seq} max={max}");
+            if want {
+                max = max.max(seq);
+                seen.insert(seq);
+                seen.retain(|s| max - *s < 2048);
+            }
+        }
     }
 
     #[test]
