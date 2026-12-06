@@ -110,7 +110,9 @@ tag comparison; (3) test-and-insert `BLAKE3(session_id)` into a thread-safe ring
 cache of 16 384 entries with a 90 s TTL. Any failure results in a transparent
 relay of the already-read bytes to `fallback_addr`:
 
-* `auto` — take the SNI from the probe's ClientHello and connect to `<sni>:443`;
+* `auto` — take the SNI from the probe's ClientHello and connect to `<sni>:443`,
+  only if it is a public DNS name (no IP literals) and every resolved address is
+  global unicast; otherwise use the fixed configured decoy (SSRF/rebinding guard);
 * `host:port` — resolve at connect time;
 * `ip:port` — connect directly.
 

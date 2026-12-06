@@ -5,7 +5,7 @@
 //! TLS Application Data framing with vision padding.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -133,6 +133,44 @@ fn record(typ: u8, ver: u16, hs_type: u8, body: &[u8]) -> Vec<u8> {
 /// must not let an active prober mint valid session ids.
 pub fn stealth_key(psk: &[u8; 32]) -> [u8; 32] {
     blake3::derive_key("Kestrel-stealth/v1.1", psk)
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            let o = v.octets();
+            !(v.is_loopback() || v.is_private() || v.is_link_local()
+                || v.is_unspecified() || v.is_broadcast() || v.is_documentation()
+                || v.is_multicast() || o[0] == 0 || o[0] >= 224
+                || (o[0] == 100 && (o[1] & 0xC0) == 0x40))
+        }
+        IpAddr::V6(v) => !(v.is_loopback() || v.is_unspecified() || v.is_multicast()
+            || v.is_unicast_link_local() || v.is_unique_local()),
+    }
+}
+
+fn valid_dns_name(host: &str) -> bool {
+    !host.is_empty() && host.len() <= 253 && host.split('.').all(|l| {
+        !l.is_empty() && l.len() <= 63
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !l.starts_with('-') && !l.ends_with('-')
+    })
+}
+
+/// `auto` fallback may only reach a public DNS name; IP literals, reserved
+/// ranges and DNS names resolving into them are redirected to the fixed decoy.
+async fn safe_fallback_target(host: &str, decoy: &str) -> String {
+    if host.parse::<IpAddr>().is_ok() || !valid_dns_name(host) { return decoy.to_string(); }
+    let resolved = match tokio::net::lookup_host((host, 443)).await {
+        Ok(v) => v.collect::<Vec<_>>(),
+        Err(_) => return decoy.to_string(),
+    };
+    // Pin the checked address: connecting by name would re-resolve and allow
+    // a DNS-rebinding race between validation and connect.
+    match resolved.first() {
+        Some(a) if resolved.iter().all(|x| is_public_ip(x.ip())) => a.to_string(),
+        _ => decoy.to_string(),
+    }
 }
 
 pub struct ClientHelloInfo {
@@ -606,15 +644,16 @@ impl StealthServer {
             }
             Verdict::Fallback => {
                 let sni = parse_client_hello(&first).map(|i| i.sni).unwrap_or_default();
+                let decoy = self.cfg.fallback_addr.to_string();
                 let target = if self.cfg.fallback_sni {
                     let host = if sni.is_empty() { self.cfg.sni.clone() } else { sni };
-                    format!("{}:443", host)
+                    safe_fallback_target(&host, &decoy).await
                 } else if let Some(h) = self.cfg.fallback_host.as_ref() {
                     h.clone()
                 } else {
-                    self.cfg.fallback_addr.to_string()
+                    decoy
                 };
-                
+
                 let connect = tokio::time::timeout(self.cfg.connect_timeout, tokio::net::TcpStream::connect(target.as_str())).await;
                 let mut up = match connect { Ok(Ok(v)) => v, Ok(Err(e)) => return Err(StealthError::Io(e)), Err(_) => return Err(StealthError::Timeout) };
                 let _ = up.set_nodelay(true);
@@ -639,6 +678,7 @@ impl StealthServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::Arc;
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
@@ -726,6 +766,19 @@ mod tests {
             ok(server_session.open(seq, b"aad", &mut full));
             assert_eq!(&full.get(HEADROOM..).unwrap_or_default(), b"0123456789abcdefghijkl12");
         }
+    }
+
+    #[test]
+    fn fallback_allowlist_rejects_ip_literals_and_reserved_ranges() {
+        assert!("169.254.169.254".parse::<IpAddr>().is_ok());
+        assert!("127.0.0.1".parse::<IpAddr>().is_ok());
+        assert!(!valid_dns_name("a_b.example.com"));
+        assert!(valid_dns_name("cloudflare.com"));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
+        assert!(!is_public_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(is_public_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
     }
 
     #[test]

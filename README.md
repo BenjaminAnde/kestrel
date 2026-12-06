@@ -34,8 +34,9 @@ site for active probers.
    hybrid key share; padding to a 1300–1600 B ClientHello envelope. Passive
    fingerprints (JA3/JA4-relevant fields) look like hybrid-PQ Chrome.
 2. **REALITY-style decoy.** A probe that fails the stealth check is relayed
-   unchanged to `fallback_addr = "auto"` — i.e. `<sni>:443` — and receives a
-   genuine certificate from the real site. No protocol error is ever leaked.
+   unchanged to `fallback_addr = "auto"` — i.e. `<sni>:443`, but only for public
+   DNS names resolving to global addresses; IP literals, loopback/private/link-local
+   targets go to the fixed decoy instead. No protocol error is ever leaked.
 3. **Stealth tag + replay cache.** A 32-byte `session_id` carries a timestamped
    BLAKE3 tag keyed by a pre-shared `stealth_psk` (distributed in the URI), not
    by the public EK; a 16 384-entry ring cache rejects valid-but-replayed tags
