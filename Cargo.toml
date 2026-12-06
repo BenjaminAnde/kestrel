@@ -1,3 +1,4 @@
+# Kestrel v1.1.0 — security and stealth fixes (Waves 1-4).
 [workspace]
 resolver = "2"
 members = ["crates/kestrel-crypto", "crates/kestrel-stealth", "crates/kestrel-transport", "crates/kestrel-tun", "crates/kestrel-cli"]
