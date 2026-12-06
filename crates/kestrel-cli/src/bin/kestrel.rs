@@ -173,7 +173,6 @@ async fn main() {
     tokio::spawn(async move {
         let started = Instant::now();
         let mut last = started.checked_sub(Duration::from_secs(31)).unwrap_or(started);
-        let mut was_blocked = false;
         loop {
             tokio::time::sleep(Duration::from_millis(250)).await;
             let (on_tcp, blocked) = {
@@ -185,8 +184,6 @@ async fn main() {
             if last.elapsed() < period { continue; }
             let mut t = prober.lock().await;
             if !t.on_tcp() { continue; }
-            if was_blocked && !blocked { t.rebind_primary_socket(); }
-            was_blocked = blocked;
             last = Instant::now();
             if verbose { eprintln!("[CLI] probe timer: on_tcp=true blocked={blocked}"); }
             if let Err(e) = t.send_probes().await { eprintln!("udp probes: {e:?}"); }

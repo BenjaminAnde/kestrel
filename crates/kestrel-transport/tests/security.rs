@@ -83,7 +83,9 @@ async fn pong_in_tcp_fallback_restores_udp_without_blocking() {
     let _peer = peer;
     assert!(!c.failback_done());
 
+    let stable_port = c.probe_source_port();
     ok(c.send_probes().await);
+    assert_eq!(c.probe_source_port(), stable_port, "probe source port changed");
     let mut buf = BytesMut::with_capacity(2048);
     let (n, from) = ok(srv.recv_from(&mut buf).await);
     assert_eq!(from.port(), c.probe_source_port(), "probe source port differs from client log");

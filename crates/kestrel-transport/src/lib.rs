@@ -498,21 +498,6 @@ impl ClientTransport {
     pub fn probe_source_port(&self) -> u16 {
         self.hopper.socks.first().and_then(|s| s.local_addr().ok()).map(|a| a.port()).unwrap_or(0)
     }
-    /// Fresh UDP socket after a firewall unblock, in case the kernel cached EPERM.
-    pub fn rebind_primary_socket(&mut self) {
-        let ip = self.hopper.socks.first().and_then(|s| s.local_addr().ok())
-            .map(|a| a.ip()).unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-        let addr = SocketAddr::new(ip, 0);
-        let raw = match socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::DGRAM, Some(socket2::Protocol::UDP)) {
-            Ok(v) => v, Err(_) => return,
-        };
-        if raw.bind(&socket2::SockAddr::from(addr)).is_err() || raw.set_nonblocking(true).is_err() { return; }
-        let std_sock: std::net::UdpSocket = raw.into();
-        if let Ok(new) = UdpSocket::from_std(std_sock) {
-            if let Some(slot) = self.hopper.socks.first_mut() { *slot = Arc::new(new); }
-            if let Some(b) = self.buffers.first_mut() { b.clear(); b.resize(BUF_SIZE, 0); }
-        }
-    }
     /// Install a TCP fallback manually (used by the state-machine integration test).
     pub fn install_tcp_fallback(&mut self, r: tokio::net::tcp::OwnedReadHalf, w: tokio::net::tcp::OwnedWriteHalf) {
         self.tcp_rx = Some(spawn_tcp_reader(r));
@@ -531,7 +516,7 @@ impl ClientTransport {
     pub async fn send_junk(&mut self) -> Result<(), TransportError> {
         if self.junk_sent { return Ok(()); }
         self.junk_sent = true;
-        let sock = self.hopper.active().ok_or(TransportError::Length)?;
+        let sock = self.hopper.socks.first().cloned().ok_or(TransportError::Length)?;
         for _ in 0..3 {
             let mut b = [0u8; 2];
             let _ = getrandom::fill(&mut b);
