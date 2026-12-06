@@ -3,7 +3,7 @@
 //! Kestrel CLI shared library: TOML config, keygen, kestrel:// URI, engine helpers.
 
 use std::io::Write as _;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -17,6 +17,28 @@ use tokio::io::AsyncReadExt;
 pub fn cid_tag(cid: u64) -> String {
     let h = blake3::hash(&cid.to_be_bytes());
     hex::encode(h.as_bytes().get(..4).unwrap_or_default())
+}
+
+/// Block loopback, link-local/metadata and LAN destinations; the Kestrel TUN
+/// pool `10.0.0.0/24` stays reachable.
+pub fn is_forbidden_dst(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            let [a, b, c, _] = v.octets();
+            a == 127 || (a == 169 && b == 254) || (a == 10 && (b != 0 || c != 0))
+                || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
+        }
+        IpAddr::V6(v) => v.is_loopback(),
+    }
+}
+
+pub fn blocked_packet(p: &[u8]) -> bool {
+    let dst = match p.first().copied().unwrap_or(0) >> 4 {
+        4 => p.get(16..20).and_then(|v| <[u8; 4]>::try_from(v).ok()).map(|v| IpAddr::V4(Ipv4Addr::from(v))),
+        6 => p.get(24..40).and_then(|v| <[u8; 16]>::try_from(v).ok()).map(|v| IpAddr::V6(Ipv6Addr::from(v))),
+        _ => None,
+    };
+    dst.map(is_forbidden_dst).unwrap_or(false)
 }
 
 pub async fn terminated(sig: &mut Option<tokio::signal::unix::Signal>) {
@@ -396,6 +418,15 @@ mod tests {
         p.extend_from_slice(&src);
         p.extend_from_slice(&dst);
         p
+    }
+
+    #[test]
+    fn acl_blocks_loopback_metadata_and_lan_but_not_tun() {
+        assert!(is_forbidden_dst(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(is_forbidden_dst(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
+        assert!(is_forbidden_dst(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert!(is_forbidden_dst(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(!is_forbidden_dst(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7))));
     }
 
     #[test]

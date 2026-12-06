@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use bytes::BytesMut;
 use clap::Parser;
 use kestrel_cli::{
-    build_allowed, cid_tag, decode_psk, load_server, make_assign_frame, seed_from_hex,
-    stealth_config, terminated, RouteGuard,
+    blocked_packet, build_allowed, cid_tag, decode_psk, load_server, make_assign_frame,
+    seed_from_hex, stealth_config, terminated, RouteGuard,
 };
 use kestrel_crypto::{alloc, KemKeypair};
 use kestrel_tun::OsTun;
@@ -156,6 +156,7 @@ async fn main() {
                             }
                         }
                         if !a_udp.allows_in(&plain, cid) { continue; }
+                        if blocked_packet(&plain) { continue; }
                         let _ = io_udp.send_packet(&plain).await;
                     }
                     Ok(None) => {
@@ -355,7 +356,7 @@ async fn main() {
                     }
                     let plain = full.get(kestrel_crypto::HEADROOM..).unwrap_or_default().to_vec();
                     let ok = a.allows_in(&plain, cid);
-                    if !ok {
+                    if !ok || blocked_packet(&plain) {
                         continue;
                     }
                     let _ = io.send_packet(&plain).await;
