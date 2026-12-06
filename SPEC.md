@@ -221,7 +221,9 @@ TCP_FALLBACK -- valid probe reply within 30 s --> UDP_ACTIVE
 ```
 
 On failover the client opens a fresh stealth ClientHello over TCP and sends a
-`0x4D` migration frame. While in fallback it emits three `0x20` UDP probes every
+`0x4D` migration frame. The server MUST bind `old_conn_id` to the source IP of
+that same TCP connection before adopting any address; unbound migrations are
+dropped. While in fallback it emits three `0x20` UDP probes every
 30 s; the server answers `0x21`. A valid reply atomically restores the UDP
 session and closes the TCP stream.
 

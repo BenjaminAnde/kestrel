@@ -276,6 +276,7 @@ async fn main() {
             println!("peer {cid:#x} -> {ip}");
 
             let shared = match t.lock().await.session(cid) { Some(v) => v, None => return };
+            let bound_addr = stream.peer_addr().ok().map(|a| a.ip());
             let (r, w) = stream.into_split();
             if let Ok(mut m) = writers_tcp.lock() { m.insert(cid, Arc::new(tokio::sync::Mutex::new(w))); }
             
@@ -295,6 +296,16 @@ async fn main() {
                         .and_then(|v| v.try_into().ok())
                         .map(u64::from_be_bytes);
                     if let Some(old_cid) = old_cid {
+                        // The old conn_id must belong to the peer that owns this
+                        // TCP connection; otherwise any client could claim a victim's IP.
+                        let bound = match (bound_addr, t.lock().await.addr_of(old_cid)) {
+                            (Some(a), Some(b)) => a == b.ip(),
+                            _ => false,
+                        };
+                        if !bound {
+                            note_drop(&d_tcp, "migration old_cid is not bound to this peer");
+                            break;
+                        }
                         let adopted = match assigned_c.lock() {
                             Ok(m) => m.iter().find(|(_, v)| **v == old_cid).map(|(k, _)| *k),
                             Err(_) => None,

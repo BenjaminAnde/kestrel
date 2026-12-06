@@ -112,7 +112,8 @@ Fuzz targets live in the excluded `fuzz/` workspace (`fuzz_client_hello`,
 ## Limitations
 
 * Requires root / `CAP_NET_ADMIN` for TUN creation and route management.
-* Multi-peer addressing uses a `10.0.0.2..254` pool with a 180 s idle timeout.
+* Multi-peer addressing uses a `10.0.0.2..254` pool with a 180 s idle timeout;
+  migrations are bound to the source IP of the TCP connection.
 * "Byte-for-byte Chrome" is a structural clone, not a copy of a live session:
   GREASE values are random by design.
 * **No independent security audit has been performed.**
