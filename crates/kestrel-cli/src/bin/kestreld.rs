@@ -123,7 +123,7 @@ async fn main() {
             let sock = t_udp.lock().await.socket();
             if let Ok((n, from)) = sock.recv_from(&mut b).await {
                 let raw = match b.get(..n).map(|v| v.to_vec()) { Some(v) => v, None => continue };
-                if let Some(h) = ServerTransport::is_probe(&raw) {
+                if let Some(h) = t_udp.lock().await.check_probe(&raw) {
                     let adopted = match assigned_udp.lock() {
                         Ok(m) => m.iter().find(|(_, v)| **v == h.conn_id).map(|(k, _)| *k),
                         Err(_) => None,

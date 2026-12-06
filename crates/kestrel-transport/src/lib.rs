@@ -768,6 +768,7 @@ pub struct ServerTransport {
     fec: FecDecoder,
     socket: Arc<UdpSocket>,
     hdr_key: [u8; 32],
+    probe_replies: Mutex<HashMap<u64, (Instant, u32)>>,
 }
 
 impl ServerTransport {
@@ -778,7 +779,7 @@ impl ServerTransport {
         s.bind(&socket2::SockAddr::from(bind))?;
         s.set_nonblocking(true)?;
         let std: std::net::UdpSocket = s.into();
-        Ok(Self { peers: Arc::new(RwLock::new(HashMap::new())), fec: FecDecoder::default(), socket: Arc::new(UdpSocket::from_std(std)?), hdr_key: [0u8; 32] })
+        Ok(Self { peers: Arc::new(RwLock::new(HashMap::new())), fec: FecDecoder::default(), socket: Arc::new(UdpSocket::from_std(std)?), hdr_key: [0u8; 32], probe_replies: Mutex::new(HashMap::new()) })
     }
     pub fn register(&self, conn_id: u64, addr: SocketAddr, session: Session) {
         if let Ok(mut p) = self.peers.write() {
@@ -836,9 +837,33 @@ impl ServerTransport {
         
         Ok(Some((conn_id, peer.addr, plain.to_vec())))
     }
-    pub fn is_probe(raw: &[u8]) -> Option<UdpHeader> {
-        let h = parse_header(raw)?;
-        if h.flags & FLAG_PROBE != 0 { Some(h) } else { None }
+    /// Classify a datagram only after removing the header mask: the wire header
+    /// is never readable by an unauthenticated sender.
+    pub fn is_probe(raw: &[u8], key: &[u8; 32]) -> Option<UdpHeader> {
+        let (h, _) = unmask_header(raw, key)?;
+        if h.flags & FLAG_PROBE != 0 && h.flags & PROBE_REPLY == 0 { Some(h) } else { None }
+    }
+
+    /// Accept a probe only with a valid AEAD tag and at most 4 replies / 30 s / peer.
+    pub fn check_probe(&self, raw: &[u8]) -> Option<UdpHeader> {
+        let hdr = ServerTransport::is_probe(raw, &self.hdr_key)?;
+        let (_, payload) = unmask_header(raw, &self.hdr_key)?;
+        let shared = self.session(hdr.conn_id)?;
+        let mut buf = BytesMut::from(payload);
+        let mut aad = [0u8; HEADER_LEN];
+        write_header(&mut aad, UdpHeader { flags: FLAG_PROBE, conn_id: hdr.conn_id, seq: hdr.seq }).ok()?;
+        let ok = match shared.lock() {
+            Ok(mut s) => s.open_raw(hdr.seq, &aad, &mut buf).is_ok(),
+            Err(_) => false,
+        };
+        if !ok { return None; }
+        let now = Instant::now();
+        let mut seen = self.probe_replies.lock().ok()?;
+        let entry = seen.entry(hdr.conn_id).or_insert((now, 0));
+        if now.duration_since(entry.0) >= Duration::from_secs(30) { *entry = (now, 0); }
+        if entry.1 >= 4 { return None; }
+        entry.1 += 1;
+        Some(hdr)
     }
 
     /// Build a sealed Pong datagram without performing network I/O.
@@ -1142,6 +1167,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spoofed_probe_without_valid_tag_is_not_answered() {
+        let (_client_s, server_s, _) = pair();
+        let srv = match ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())) { Ok(v) => v, Err(e) => panic!("{e:?}") };
+        let addr = match srv.socket.local_addr() { Ok(v) => v, Err(e) => panic!("{e:?}") };
+        let cid = 0x5151u64;
+        srv.register(cid, addr, server_s);
+        let mut raw = vec![0u8; HEADER_LEN + 16];
+        ok(write_header(&mut raw, UdpHeader { flags: FLAG_PROBE, conn_id: cid, seq: u64::MAX }));
+        mask_raw(&mut raw, &[0u8; 32]);
+        assert!(ServerTransport::is_probe(&raw, &[0u8; 32]).is_some());
+        assert!(srv.check_probe(&raw).is_none());
+    }
+
+    #[tokio::test]
     async fn nat_rewritten_source_is_accepted_and_addr_updated_after_open() {
         let (client_s, server_s, _) = pair();
         let mut srv = match ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())) { Ok(v) => v, Err(e) => panic!("{e:?}") };
@@ -1199,7 +1238,7 @@ mod tests {
                 *b = state as u8;
             }
             let h = parse_header(&v);
-            let _ = ServerTransport::is_probe(&v);
+            let _ = ServerTransport::is_probe(&v, &[0u8; 32]);
             let _ = dec.on_data(i, &v);
             let mut lens = [0u16; FEC_GROUP];
             for l in lens.iter_mut() { *l = (state & 0xFFFF) as u16; state >>= 1; }
@@ -1271,8 +1310,7 @@ mod tests {
                 let mut buf = BytesMut::with_capacity(2048);
                 let g = srv_probe.lock().await;
                 if let Ok((n, from)) = g.recv_from(&mut buf).await
-                    && let Some((h, _)) = unmask_header(buf.get(..n).unwrap_or_default(), &[0u8; 32])
-                    && h.flags & FLAG_PROBE != 0 {
+                    && let Some(h) = g.check_probe(buf.get(..n).unwrap_or_default()) {
                     let _ = g.reply_probe(h, from).await;
                     answered += 1;
                 }
