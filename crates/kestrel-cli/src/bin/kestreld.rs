@@ -209,7 +209,11 @@ async fn main() {
                     (seq, match b.get(kestrel_crypto::HEADROOM..) { Some(v) => v.to_vec(), None => continue })
                 };
                 let mut wg = w.lock().await;
-                if let Err(e) = write_tcp_frame(&mut *wg, cid, seq, &ct).await { eprintln!("tcp reply: {e:?}"); }
+                if let Err(e) = tokio::time::timeout(Duration::from_secs(5), write_tcp_frame(&mut *wg, cid, seq, &ct)).await {
+                    eprintln!("tcp reply: {e:?}");
+                    drop(wg); drop(w);
+                    if let Ok(mut m) = writers_out.lock() { m.remove(&cid); }
+                }
             } else {
                 let prepared = t_out.lock().await.prepare_send(cid, &p);
                 match prepared {
