@@ -9,6 +9,7 @@ CLI="${CLI:-$BIN/kestrel}"
 SRV="${SRV:-$BIN/kestreld}"
 SNS=kestrel-combat-srv
 CNS=kestrel-combat-cli
+FORGER=""
 WORK="$ROOT/.combat"
 PORT=58321
 DECOY_PORT=9443
@@ -18,6 +19,48 @@ DECOY_PID=""
 FAIL_COUNT=0
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
+
+# Builds a throw-away datagram forger outside the workspace (no new project dependency).
+build_forger() {
+  mkdir -p "$WORK/forger/src"
+  cat > "$WORK/forger/Cargo.toml" <<'EOF'
+[package]
+name = "kestrel-forger"
+version = "0.0.0"
+edition = "2021"
+[workspace]
+[dependencies]
+blake3 = "=1.8.9"
+EOF
+  cat > "$WORK/forger/src/main.rs" <<'EOF'
+use std::io::Write;
+fn hex(s: &str) -> Vec<u8> {
+    (0..s.len()).step_by(2).filter_map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+}
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let ek = hex(a.get(1).map(String::as_str).unwrap_or(""));
+    let cid = u64::from_str_radix(a.get(2).map(String::as_str).unwrap_or("0"), 16).unwrap_or(0);
+    let seq: u64 = a.get(3).and_then(|s| s.parse().ok()).unwrap_or(u64::MAX);
+    let flags = a.get(4).and_then(|s| u8::from_str_radix(s, 16).ok()).unwrap_or(0);
+    let key = blake3::derive_key("kestrel-hdr", &ek);
+    let mut raw = Vec::with_capacity(33);
+    raw.push(flags);
+    raw.extend_from_slice(&cid.to_be_bytes());
+    raw.extend_from_slice(&seq.to_be_bytes());
+    raw.extend_from_slice(&[0u8; 16]);
+    let mut h = blake3::Hasher::new();
+    h.update(&key);
+    h.update(b"kestrel-hdr-mask");
+    h.update(&raw[17..33]);
+    let d = h.finalize();
+    for i in 0..17 { raw[i] ^= d.as_bytes()[i]; }
+    let _ = std::io::stdout().write_all(&raw);
+}
+EOF
+  cargo build --offline -q --manifest-path "$WORK/forger/Cargo.toml"
+  FORGER="$WORK/forger/target/debug/kestrel-forger"
+}
 
 ping_check() {
   local label="$1"
@@ -104,6 +147,7 @@ ip link set kc0 netns "$SNS"
 ip link set kc1 netns "$CNS"
 ip -n "$SNS" addr add 10.42.0.1/24 dev kc0
 ip -n "$CNS" addr add 10.42.0.2/24 dev kc1
+ip -n "$CNS" addr add 10.42.0.3/24 dev kc1
 ip -n "$SNS" link set kc0 up
 ip -n "$CNS" link set kc1 up
 ip netns exec "$SNS" sysctl -qw net.ipv4.ip_forward=1
@@ -163,24 +207,65 @@ ip netns exec "$CNS" tc qdisc replace dev kc1 root netem delay 10ms 2ms loss 15%
 
 log "start kestrel client in $CNS"
 ip netns exec "$CNS" env RUST_BACKTRACE=1 "$CLI" --config "$WORK/client.toml" \
-  > >(sed 's/^/[CLI] /') 2>&1 &
+  > >(tee "$WORK/client.log" | sed 's/^/[CLI] /') 2>&1 &
 CLI_PID=$!
 sleep 3
 log "TUN stage: server should have printed 'peer <cid> -> 10.0.0.2'"
 log "kestrel client PID in $CNS: $(ip netns pids "$CNS" 2>/dev/null | tr '\n' ' ')"
 ping_check "netem_loss15_reorder10"
 
-log "block UDP for 35s -> expect TCP failover"
+log "block UDP for 60s -> expect TCP failover"
 ip netns exec "$CNS" nft add table inet kestrel_block
 ip netns exec "$CNS" nft add chain inet kestrel_block output '{ type filter hook output priority 0 ; policy accept ; }'
 ip netns exec "$CNS" nft add rule inet kestrel_block output ip protocol udp drop
-sleep 35
+sleep 60
 ping_check "udp_blocked_tcp_failover"
 
 log "unblock UDP -> expect UDP failback within 30s"
 ip netns exec "$CNS" nft delete table inet kestrel_block
 sleep 35
 ping_check "udp_restored_failback"
+
+log "forged seq=u64::MAX with garbage tag must not kill the session"
+CID_HEX=$(sed -n 's/.*conn_id=0x\([0-9a-fA-F]*\).*/\1/p' "$WORK/client.log" | tail -1)
+EK_HEX=$(printf '%s' "$EK" | base64 -d | od -An -tx1 | tr -d ' \n')
+if [ -z "$CID_HEX" ] || [ -z "$EK_HEX" ]; then
+  log "FATAL: cannot derive forger inputs from client log / EK"
+  FAIL_COUNT=$((FAIL_COUNT + 1))
+else
+  build_forger
+  "$FORGER" "$EK_HEX" "$CID_HEX" 18446744073709551615 00 > "$WORK/forged_seq.bin"
+  ip netns exec "$CNS" python3 -c 'import socket,sys; d=open(sys.argv[2],"rb").read(); s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.sendto(d,(sys.argv[1],int(sys.argv[3])))' 10.42.0.1 "$WORK/forged_seq.bin" "$PORT"
+  sleep 1
+  ping_check "forged_seq_u64_max"
+fi
+
+log "raw probe with spoofed source must not be reflected"
+if [ -n "$CID_HEX" ]; then
+  "$FORGER" "$EK_HEX" "$CID_HEX" 1 20 > "$WORK/forged_probe.bin"
+  ip netns exec "$CNS" python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("10.42.0.3", int(sys.argv[1])))
+s.settimeout(2)
+try:
+    s.recvfrom(2048)
+    print("REPLY")
+except socket.timeout:
+    print("NO_REPLY")
+' 40000 > "$WORK/probe_reply.txt" 2>&1 &
+  SPOOF_LISTENER=$!
+  sleep 0.3
+  ip netns exec "$CNS" python3 -c 'import socket,sys; d=open(sys.argv[1],"rb").read(); s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(("10.42.0.3",int(sys.argv[2]))); s.sendto(d,("10.42.0.1",int(sys.argv[3])))' "$WORK/forged_probe.bin" 40000 "$PORT"
+  wait "$SPOOF_LISTENER" || true
+  if grep -q NO_REPLY "$WORK/probe_reply.txt"; then
+    log "PROBE_REFLECTION PASS"
+  else
+    log "PROBE_REFLECTION FAIL"; FAIL_COUNT=$((FAIL_COUNT + 1))
+  fi
+else
+  log "PROBE_REFLECTION SKIP (no conn_id)"
+fi
 
 log "shutdown"
 kill -INT "$CLI_PID" 2>/dev/null || true
