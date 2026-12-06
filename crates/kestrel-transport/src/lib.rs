@@ -531,7 +531,7 @@ impl ClientTransport {
         self.udp_session = Some(self.session.clone());
     }
     /// Abandon a dead fallback stream and restore the retained UDP session.
-    fn leave_tcp_fallback(&mut self) {
+    pub fn leave_tcp_fallback(&mut self) {
         if let Some(udps) = self.udp_session.take() {
             self.session = udps;
             self.conn_id = self.udp_conn_id;
@@ -581,7 +581,7 @@ impl ClientTransport {
 
     pub async fn send(&mut self, plain: &[u8]) -> Result<(), TransportError> {
         self.last_data_sent = Instant::now();
-        if let Some(w) = self.tcp_write.as_mut() {
+        if self.tcp_write.is_some() {
             let (seq, ct) = {
                 let mut s = match self.session.lock() { Ok(v) => v, Err(_) => return Err(TransportError::Lock) };
                 let seq = s.tx_seq();
@@ -591,8 +591,15 @@ impl ClientTransport {
                 let _ = s.seal(&aad, &mut b)?;
                 (seq, b.get(HEADROOM..).ok_or(TransportError::Length)?.to_vec())
             };
-            write_tcp_frame(w, self.conn_id, seq, &ct).await?;
-            return Ok(());
+            let res = match self.tcp_write.as_mut() {
+                Some(w) => tokio::time::timeout(Duration::from_secs(5), write_tcp_frame(w, self.conn_id, seq, &ct)).await,
+                None => return Err(TransportError::Length),
+            };
+            match res {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(e)) => { self.leave_tcp_fallback(); return Err(e); }
+                Err(_) => { self.leave_tcp_fallback(); return Err(TransportError::Timeout); }
+            }
         }
 
         // Same socket as send_probes()/recv_once(): one stable source port for

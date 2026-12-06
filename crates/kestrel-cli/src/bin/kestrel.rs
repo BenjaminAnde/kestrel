@@ -185,14 +185,22 @@ async fn main() {
             _ = terminated(&mut term) => break,
             Some(p) = rx.recv() => {
                 let mut t = transport.lock().await;
-                if let Err(e) = t.send(&p).await {
-                    eprintln!("send: {e:?}");
-                    if t.udp_blocked() && !t.on_tcp() {
-                        match tokio::time::timeout(Duration::from_secs(8), t.maybe_failover(&ek, &scfg)).await {
-                            Ok(Ok(_)) => {}
-                            Ok(Err(e)) => eprintln!("failover: {e:?}"),
-                            Err(_) => eprintln!("failover: timed out"),
+                match tokio::time::timeout(Duration::from_secs(2), t.send(&p)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        eprintln!("send: {e:?}");
+                        if t.on_tcp() { t.leave_tcp_fallback(); }
+                        else if t.udp_blocked() {
+                            match tokio::time::timeout(Duration::from_secs(8), t.maybe_failover(&ek, &scfg)).await {
+                                Ok(Ok(_)) => {}
+                                Ok(Err(e)) => eprintln!("failover: {e:?}"),
+                                Err(_) => eprintln!("failover: timed out"),
+                            }
                         }
+                    }
+                    Err(_) => {
+                        eprintln!("send: timed out");
+                        if t.on_tcp() { t.leave_tcp_fallback(); }
                     }
                 }
             }
