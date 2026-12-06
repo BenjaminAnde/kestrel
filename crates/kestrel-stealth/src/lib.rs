@@ -624,8 +624,6 @@ impl StealthServer {
     {
         let peer = stream.peer_addr().ok().map(|a| a.ip());
         if !self.allow_peer(peer) { return Err(StealthError::Format); }
-        let _permit = tokio::time::timeout(Duration::from_secs(10), self.relay_permits.acquire())
-            .await.map_err(|_| StealthError::Timeout)?.map_err(|_| StealthError::Timeout)?;
         tokio::time::timeout(Duration::from_secs(300), self.handle_inner(stream))
             .await.map_err(|_| StealthError::Timeout)?
     }
@@ -679,6 +677,9 @@ impl StealthServer {
                 Ok((Some(AcceptedHandshake { info, accepted }), stream))
             }
             Verdict::Fallback => {
+                // Only probes consume a relay slot; authentic handshakes never wait.
+                let _permit = tokio::time::timeout(Duration::from_secs(10), self.relay_permits.acquire())
+                    .await.map_err(|_| StealthError::Timeout)?.map_err(|_| StealthError::Timeout)?;
                 let sni = parse_client_hello(&first).map(|i| i.sni).unwrap_or_default();
                 let decoy = self.cfg.fallback_addr.to_string();
                 let target = if self.cfg.fallback_sni {
