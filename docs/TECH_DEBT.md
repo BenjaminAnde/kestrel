@@ -128,6 +128,29 @@ a misconfiguration) and do not represent an open security issue.
 
 ---
 
+## 4. Deferred to v3.1.0 (Ecosystem)
+
+The following ecosystem features from `AUDIT.md` are explicitly **not** part of
+v3.0.0. They were deferred because the production budget after Wire v3 and
+rustfmt is **4,665 / 5,000 LoC** (335 lines of headroom), while each of these
+items needs a dedicated transport or control-plane subsystem:
+
+- **`#12` — HTTPS/WebSocket third transport (`rustls` + `tokio-tungstenite`).**
+  Requires a new listener, TLS certificate handling, frame multiplexing and a
+  path-score state machine; well beyond the remaining budget.
+- **`#19` — SOCKS5 / HTTP CONNECT inbound (`--socks5`).** Requires a non-root
+  client path (no TUN) plus RFC 1928 TCP/UDP ASSOCIATE handling over the
+  existing transports.
+- **`#22` — Unix Socket API (`/run/kestreld.sock`) for Marzban/Xray panels.**
+  Needs a new authenticated control protocol (`Peers.List`, `Keys.Rotate`,
+  `Stats.Get`) and a `kestrel ctl` client.
+- **`#23` — Prometheus `/metrics` + `tracing` JSON logs.** Needs counter/histogram
+  plumbing through every transport path and a new HTTP endpoint.
+
+These are planned for **v3.1.0**, together with a re-evaluation of the
+5,000-line production cap (or a separate `kestrel-control` crate excluded from
+the core budget). Wire v3 remains frozen for the `v3.0.x` series.
+
 ## Appendix: Resolved History
 
 ### Closed in `v3.0.0` (Waves 2–5)
