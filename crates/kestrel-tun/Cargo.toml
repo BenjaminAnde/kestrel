@@ -9,6 +9,6 @@ description.workspace = true
 
 [dependencies]
 bytes = "1"
-kestrel-crypto = { version = "3.0.0", path = "../kestrel-crypto" }
+kestrel-crypto = { version = "3.0.1", path = "../kestrel-crypto" }
 tun = { version = "0.8", features = ["async"] }
 tokio = { version = "1.54", features = ["net", "io-util", "sync", "rt"] }

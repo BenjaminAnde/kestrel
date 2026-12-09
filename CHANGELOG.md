@@ -6,7 +6,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v3.0.0
 
 ## [Unreleased]
 
-## [2.0.0] - 2026-12-09
+## [3.0.1] - 2026-12-10
+
+Audit-response release: all CRITICAL, HIGH and MEDIUM findings from
+`AUDIT2026.md` are addressed. See `git log v3.0.0..v3.0.1` for per-finding
+commits.
+
+### Fixed
+
+- **CRIT-01:** FEC keys and salts are now derived per direction
+  (`fec-c2s`/`fec-s2c`); nonce reuse between the two directions is impossible.
+- **HIGH-01:** panic hook and explicit undo on `die()`, plus a systemd
+  `ExecStopPost` / `--cleanup-tun` rollback path for `SIGKILL`/OOM.
+- **HIGH-02:** read-only replay check and per-IP handshake budget before
+  ML-KEM decapsulation.
+- **HIGH-03:** IPv6 route errors are fatal; `accept_ra` is frozen and an
+  `inet kestrel_kill` output rule blocks non-tunnel egress.
+- **HIGH-04:** reconnect with exponential backoff after TCP fallback death,
+  replay/AEAD errors or sustained loss.
+- **HIGH-05:** server-assigned tunnel addresses are validated against
+  `10.0.0.2..254` and `fd00:6b65:7374::/64`.
+- **HIGH-06:** destination ACL blocks CGNAT, benchmark, AMT, `0/8`, multicast
+  and reserved IPv4/IPv6 ranges.
+- **HIGH-07:** rekey datagrams are retransmitted 3× (100/200/400 ms).
+- **HIGH-08 / MED-09:** transport locks are not held across long I/O;
+  `addr_of` is resolved before `match` scrutinees.
+- **HIGH-09:** installer refuses unpinned source fallback.
+- **MED-01..MED-10:** client-side downlink ACL, DNS pinning, 8-byte
+  `key_hint`, FEC group cap/pruning, AEAD outside the global peer lock, IP
+  reuse on migration, masked config debug + 0600 checks, server-assigned IP
+  required, lock scope cleanup, and `fuzz/Cargo.lock` removal.
+- **LOW-01..LOW-06:** checked `u16` conversions, test-only replay helper,
+  fallible FEC cipher derivation, refreshed security/provenance metadata,
+  strict `cargo deny` policy and a real iperf3/netem benchmark.
+
+### Added
+
+- Four fuzz targets (FEC, rekey, wire frames, ACL) and integration
+  regressions for invalid assign IPs, rekey loss, reconnect and the
+  CGNAT canary.
+
+## [3.0.0] - 2026-12-09
 
 Wire v3 release (wave 1 of the strategic audit roadmap).
 
@@ -25,8 +65,6 @@ Wire v3 release (wave 1 of the strategic audit roadmap).
 - KDF labels moved from `Kestrel-v1*` to `Kestrel-v2*`; v1.1.x peers are not
   interoperable with v3.0.0 peers.
 
-[2.0.0]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.0.0
-
 ## [1.1.4] - 2026-12-06
 
 First public release.
@@ -41,5 +79,7 @@ First public release.
 - IPv4/IPv6 dual stack and `--auto-route` with rollback on exit.
 - One-line server installer and `kestrel://` connection URIs.
 
-[Unreleased]: https://github.com/BenjaminAnde/kestrel/compare/v3.0.0...HEAD
+[Unreleased]: https://github.com/BenjaminAnde/kestrel/compare/v3.0.1...HEAD
+[3.0.1]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.0.1
+[3.0.0]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.0.0
 [1.1.4]: https://github.com/BenjaminAnde/kestrel/releases/tag/v1.1.4

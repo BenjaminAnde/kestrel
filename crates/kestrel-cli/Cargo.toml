@@ -30,10 +30,10 @@ bytes = "1"
 clap = { version = "4", features = ["derive"] }
 getrandom = "0.4"
 hex = "0.4"
-kestrel-crypto = { version = "3.0.0", path = "../kestrel-crypto" }
-kestrel-stealth = { version = "3.0.0", path = "../kestrel-stealth" }
-kestrel-transport = { version = "3.0.0", path = "../kestrel-transport" }
-kestrel-tun = { version = "3.0.0", path = "../kestrel-tun" }
+kestrel-crypto = { version = "3.0.1", path = "../kestrel-crypto" }
+kestrel-stealth = { version = "3.0.1", path = "../kestrel-stealth" }
+kestrel-transport = { version = "3.0.1", path = "../kestrel-transport" }
+kestrel-tun = { version = "3.0.1", path = "../kestrel-tun" }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1.54", features = ["full"] }
 toml = "0.9"

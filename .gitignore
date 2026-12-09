@@ -35,3 +35,9 @@ Thumbs.db
 .env
 .env.local
 fuzz/Cargo.lock
+
+# Independent audit report (input, not a release artifact — never commit)
+AUDIT2026.md
+
+# Generated benchmark output
+bench-results.json
