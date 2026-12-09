@@ -443,12 +443,15 @@ impl FecDecoder {
                 *o ^= *b;
             }
         }
-        if let Some(s) = self.data.get_mut(&base).and_then(|v| v.get_mut(idx)) {
-            *s = Some(out.clone());
-        }
+        // Wire v3 fix: do NOT mutate group state here. The caller verifies the
+        // reconstructed packet with AEAD; only `confirm()` may seal the group.
+        Some((base + idx as u64, out))
+    }
+
+    /// Called only after the reconstructed packet passed AEAD verification.
+    pub fn confirm(&mut self, base: u64) {
         self.completed.insert(base);
         self.fec.remove(&base);
-        Some((base + idx as u64, out))
     }
 
     pub fn prune(&mut self, before: u64) {
@@ -1145,7 +1148,8 @@ impl ClientTransport {
             }
             return Ok(None);
         }
-        let (seq, ct) = if hdr.flags & FLAG_FEC != 0 {
+        let recovered = hdr.flags & FLAG_FEC != 0;
+        let (seq, ct) = if recovered {
             let xor = match open_fec(&self.fec_cipher, hdr, payload) {
                 Ok(v) => v,
                 Err(_) => return Ok(None),
@@ -1175,6 +1179,9 @@ impl ClientTransport {
                 Err(_) => return Err(TransportError::Lock),
             };
             s.open_raw(seq, &aad, &mut buf)?;
+        }
+        if recovered {
+            self.fec_dec.confirm(hdr.seq);
         }
         self.quality.on_recv();
         let plain = buf.as_ref();
@@ -1543,10 +1550,17 @@ impl ServerTransport {
                 peer.fec.on_data(hdr.seq, payload)
             }
         };
-        match rec {
+        let out = match rec {
             Some((seq, p)) => self.open_data(hdr.conn_id, seq, &p, from),
             None => self.open_data(hdr.conn_id, hdr.seq, payload, from),
+        };
+        if out.as_ref().is_ok_and(|v| v.is_some())
+            && let Ok(mut peers) = self.peers.write()
+            && let Some(peer) = peers.get_mut(&hdr.conn_id)
+        {
+            peer.fec.confirm(hdr.seq);
         }
+        out
     }
     fn open_data(&self, conn_id: u64, seq: u64, ct: &[u8], from: SocketAddr) -> Result<Option<(u64, SocketAddr, Vec<u8>)>, TransportError> {
         let aad = data_aad(UdpHeader { flags: 0, conn_id, seq });
