@@ -14,7 +14,7 @@ body:
     id: version
     attributes:
       label: Kestrel version
-      placeholder: v1.1.4
+      placeholder: v2.0.0
     validations:
       required: true
 

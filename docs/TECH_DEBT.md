@@ -1,22 +1,22 @@
 # Kestrel — Technical Debt & Roadmap
 
-> **v2.0.0 update:** audit items 24 (split LoC budget), 2 (rekey), 3 (transcript
-> binding + confirm), 4 (EK rotation), 5 (crypto hardening), 6/30 (Bloom replay
-> filter), 1/7 (audit package, SBOM, cosign), 35 (RNG errors, shellcheck) and
-> 33 (URI validation, deferred replay commit) are implemented. The v1.1.4
-> limitations below are historical and no longer apply where superseded.
+> **v2.0.0 update:** the Wire v2 line is current. Audit items 2, 3, 4, 5, 6, 24,
+> 30, 33 and 35 are closed (see Appendix). The v1.1.x limitations below are
+> historical; where superseded by v2 they are marked as such and are not part
+> of the current plan.
 
 > **Note:** This project has undergone 4 independent AI-assisted security audits and extensive
-> combat testing. All `CRITICAL` and `HIGH` findings have been resolved in `v1.1.4`. A formal
-> third-party human audit is recommended before enterprise deployment. The items below are
-> architectural trade-offs or deferred P2/P3 optimizations planned for `v1.2`.
+> combat testing. All `CRITICAL` and `HIGH` findings were resolved in `v1.1.4` and the
+> v2.0.0 Wave 1 closed the items listed in the Appendix. A formal third-party
+> human audit is still recommended before enterprise deployment. The items below
+> are the remaining architectural trade-offs and deferred P2/P3 optimizations.
 
 The wire format is specified in [SPEC.md](../SPEC.md). This file is the
 forward-looking plan only.
 
 ---
 
-## 1. v1.2 Roadmap (Planned)
+## 1. Post-v2 Roadmap (Planned)
 
 ### Dependencies and Toolchain
 
@@ -46,7 +46,7 @@ forward-looking plan only.
   callers.
 - **`B-001`:** keep the transport mutex out of the `select!` receive branch.
 
-### Stealth and Wire Format (v1.2 Candidates)
+### Stealth and Wire Format (post-v2 candidates)
 
 - **`A-010`:** emit a TLS-shaped ServerHello instead of the current custom struct.
 - **`STL-05`:** shape post-handshake records like TLS application data instead of
@@ -55,23 +55,24 @@ forward-looking plan only.
 - **`STL-02`:** correct ClientHello vector lengths, `status_request`, and
   `compress_certificate` encoding.
 - **`STL-01`:** use RFC 8701 GREASE values.
-- **`TRP-07`:** full cryptographic migration binding (requires a wire-format bump).
+- **`TRP-07`:** full cryptographic migration binding (still open after the v2 wire bump).
 
 ### Packaging and Release
 
-- **`A-013`:** require checksums on every installer path and pin the commit used by
-  the source fallback.
+- **`A-013`:** pin the exact commit used by the installer source fallback (SHA-256
+  and keyless cosign are already mandatory on the release path since v2).
 - **`A-012`:** restore sysctl values on every exit path, including uncatchable ones.
 
 ---
 
 ## 2. Known Limitations (By Design)
 
-- **Custom ServerHello:** it is a Kestrel structure, not a byte-for-byte Chrome /
-  RFC 8446 ServerHello — zero `random` and `session_id`, a 48-byte key share carrying
-  `server_x_pk || confirm`, and a `confirm` tag the client does not verify. This
-  is a deliberate simplicity trade-off; active probing is handled by the decoy
-  relay instead.
+- **Custom ServerHello:** it is still a Kestrel structure, not a byte-for-byte
+  Chrome / RFC 8446 ServerHello — zero `random` and `session_id`, a 48-byte key
+  share carrying `server_x_pk || confirm`. Since v2 the client **does** verify
+  `confirm` in constant time and binds the full record into the transcript;
+  the remaining shape difference is a deliberate simplicity trade-off, with
+  active probing handled by the decoy relay.
 - **Kestrel-specific post-handshake framing:** records use `0x18` / `0x1A` / `0x4D` magics
   rather than TLS application records, so DPI can distinguish traffic once the handshake ends.
 - **Structural Chrome clone:** "byte-for-byte Chrome" refers to structure (extension order,
@@ -81,11 +82,12 @@ forward-looking plan only.
 - **Bounded relay by design:** 64 concurrent fallback sessions, a per-IP rate
   limit, and a 300 s deadline covering the whole stealth `handle()`. This trades
   resistance to decoy-path exhaustion for resistance to probing.
-- **Intentional formatting compactness:** `cargo fmt` is intentionally not applied; full
-  rustfmt expands the deliberately compact sources past the 5,000-line hard cap (comments stay
-  normalized to English).
-- **Frozen v1 wire format:** wire format v1 is frozen for the `v1.1.x` line; `v1.1.4`
-  keeps the wire format unchanged.
+- **Intentional formatting compactness:** `cargo fmt` is intentionally not applied;
+  sources stay compact by style choice (comments remain normalized to English).
+  The 5,000-line budget now measures production code only, so rustfmt is a
+  documentation/CI-policy decision rather than a size constraint.
+- **Wire line separation:** wire v1.1.x is frozen and **not interoperable** with
+  v2.0.0; the v2 line is frozen for the `v2.0.x` series.
 - **No external third-party certification:** no formal external audit has been performed.
 
 ---
@@ -96,18 +98,10 @@ These are documented for transparency. They are not exploitable in the current
 threat model (they require a compromised peer, physical access, on-path position, or
 a misconfiguration) and do not represent an open security issue.
 
-- **Low-order X25519 public keys:** not rejected with `was_contributory`
-  (`CRY-08`); the ML-KEM shared secret is mixed into the same KDF, so a third
-  party cannot derive the session key from a low-order point alone.
 - **Authentication timing differences:** timing between the authentic and fallback paths (`B-022`)
   can in principle reveal whether a probe was authenticated; no secret is leaked.
-- **Key hygiene:** stack copies of directional keys are not zeroized and AEAD
-  keys are not zeroized on drop (`CRY-02`); `alloc()` does not use `checked_add`
-  (`CRY-04`); aarch64 AES detection does not check PMULL (`CRY-05`).
 - **`ReplayWindow::accept()` footgun:** commits without AEAD
   verification (`CRY-07` / `B-017`); production code enforces check → AEAD → commit.
-- **Replay cache eviction:** a bounded 16k ring with a 90 s TTL can evict entries under
-  sustained authentic load (`STL-10`), and a replay does not yield session keys.
 - **Per-IP relay dilution:** per-IP relay limits can be diluted by many source addresses (`STL-11`).
 - **Wall-clock hop slots:** hop slot follows the wall clock (`TRP-19`); it is obfuscation,
   not a secret, because the server redirects the whole configured range.
@@ -135,6 +129,28 @@ a misconfiguration) and do not represent an open security issue.
 ---
 
 ## Appendix: Resolved History
+
+### Closed in `v2.0.0` (Wave 1)
+
+From `AUDIT.md`, closed by commits `9e6d1b1` … `698dab3`:
+
+- **№24** — split LoC metric: production <= 5,000, tests <= 2,000 (`scripts/check_loc.sh`).
+- **№2** — session rekey: `Session::rekey()`, masked `0x52` epoch frames, `tx_seq`
+  reset, zeroizing `Cipher` (`ZeroizeOnDrop`).
+- **№3** — full-transcript binding `BLAKE3(full_CH || full_SH || kem_ct)` and
+  constant-time client verification of the ServerHello `confirm` tag.
+- **№4** — long-lived KEM key rotation: `KemKeySet` with `valid_from/valid_until`,
+  `0x4B45` key id in ClientHello, `kestrel rotate` CLI command.
+- **№5** — `was_contributory()` / all-zero shared-secret rejection, `checked_add`
+  in `alloc()`, aarch64 PMULL detection (`CRY-02`, `CRY-04`, `CRY-05`, `CRY-08`).
+- **№6 / №30** — two-generation 2×16k-bit Bloom replay filter replacing the
+  HashMap ring; no TTL aliasing, no eviction under authentic load (`STL-10`).
+- **№33** — `kestrel://` URI SNI/mbps validation and replay commitment only
+  after successful KEM decapsulation.
+- **№35** — `send_junk()` propagates RNG failures; `shellcheck` in CI;
+  `README.md` / `SPEC.md` updated to v2.0.0.
+- Also documented for the auditor: `THREAT_MODEL.md`, `create_audit_package.sh`,
+  cosign verification in `install.sh`, CycloneDX SBOM and provenance artifacts.
 
 ### Closed in `v1.1.4`
 

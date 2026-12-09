@@ -4,8 +4,8 @@
 [![Latest release](https://img.shields.io/github/v/release/BenjaminAnde/kestrel?label=release)](https://github.com/BenjaminAnde/kestrel/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust 1.100](https://img.shields.io/badge/rust-1.100.0-orange.svg)](rust-toolchain.toml)
-[![Production Rust LoC](https://img.shields.io/badge/production%20Rust%20LoC-3054%2F5000-success.svg)](scripts/check_loc.sh)
-[![Test Rust LoC](https://img.shields.io/badge/test%20Rust%20LoC-1383%2F2000-success.svg)](scripts/check_loc.sh)
+[![Production Rust LoC](https://img.shields.io/badge/production%20Rust%20LoC-3463%2F5000-success.svg)](scripts/check_loc.sh)
+[![Test Rust LoC](https://img.shields.io/badge/test%20Rust%20LoC-1599%2F2000-success.svg)](scripts/check_loc.sh)
 [![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-success.svg)](#safety-and-size-guarantee)
 
 **A stealth, post-quantum VPN in Rust — under 5,000 lines of production code.**
@@ -16,8 +16,9 @@ hybrid `X25519 + ML-KEM-768` key share; its data plane adds a masked header,
 BLAKE3 port hopping, XOR-FEC (8+1), and transparent fallback to a real decoy
 site for active probers.
 
-> **Status:** `v2.0.0` — wire v2: full-transcript binding, verified ServerHello confirm,
-> rekey epochs (`0x52`), time-bounded KEM key rotation. **Level 2 test suite passing**.
+> **Status:** `v2.0.0` — project has moved to **Wire v2**: full-transcript binding,
+> verified ServerHello confirm, rekey epochs (`0x52`) and time-bounded KEM key
+> rotation (`kestrel rotate`). **Level 2 test suite passing** (`FAIL_COUNT=0`).
 > Known follow-ups for the next wire-format bump are tracked in
 > [docs/TECH_DEBT.md](docs/TECH_DEBT.md).
 > Wire format: [SPEC.md](SPEC.md) · License: [MIT](LICENSE).
@@ -35,7 +36,7 @@ site for active probers.
 | Port hopping              | **BLAKE3, 45 s slots**                   | —              | —                    | —                     |
 | Loss recovery             | **XOR-FEC (8+1) + TCP failover**         | Retransmission | Retransmission       | Retransmission        |
 | Dual stack                | IPv4 + IPv6 assign frame                 | IPv6 supported | IPv6 supported       | IPv6 supported        |
-| Codebase size             | **3,054 production LoC** (+1,383 test)   | ~4,000 (C)     | Fork of WG           | Large (Go)            |
+| Codebase size             | **3,463 production LoC** (+1,599 test)   | ~4,000 (C)     | Fork of WG           | Large (Go)            |
 | Memory safety             | **`#![forbid(unsafe_code)]`**            | C              | C                    | Go GC                 |
 
 ## What's new in v2.0.0 (wire v2)
@@ -157,7 +158,7 @@ including the Level 2 certification set:
 - No `.unwrap()`, `.expect()`, `todo!()`, or `unimplemented!()` in the production code.
 - **The 5,000 LoC limit applies to production code only.** `#[cfg(test)]` modules,
   integration tests and fuzz targets are tracked by a separate **2,000 LoC** limit.
-  Current: **3,054 production LoC / 5,000** (1,946 free) and **1,383 test LoC / 2,000**.
+  Current: **3,463 production LoC / 5,000** (1,537 free) and **1,599 test LoC / 2,000**.
   `scripts/check_loc.sh` enforces both in CI — previously tests were counted against
   the production budget, which is why wire-v2 features were deferred.
 
