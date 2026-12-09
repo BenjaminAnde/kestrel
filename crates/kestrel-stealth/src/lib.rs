@@ -521,6 +521,13 @@ impl ReplayFilter {
         }
     }
 
+    /// Read-only replay check; does not consume the slot.
+    pub fn seen(&self, hash: [u8; 32]) -> bool {
+        let cur = self.current.load(Ordering::Acquire);
+        let pos = Self::positions(&hash);
+        self.seen_in(cur, &pos) || self.seen_in(1 - cur, &pos)
+    }
+
     /// true = first sighting; false = duplicate within the 90 s window.
     pub fn insert_if_new(&self, hash: [u8; 32]) -> bool {
         let mut started = match self.started.lock() {
@@ -750,12 +757,13 @@ pub struct StealthServer {
     cfg: StealthConfig,
     relay_permits: Arc<Semaphore>,
     clients: Mutex<HashMap<IpAddr, (Instant, u32)>>,
+    handshakes: Mutex<HashMap<IpAddr, (Instant, u32)>>,
 }
 
 impl StealthServer {
     pub fn new(keys: KemKeySet, cfg: StealthConfig) -> Self {
         let secret = stealth_key(&cfg.stealth_psk);
-        Self { keys, secret, cache: ReplayCache::default(), cfg, relay_permits: Arc::new(Semaphore::new(64)), clients: Mutex::new(HashMap::new()) }
+        Self { keys, secret, cache: ReplayCache::default(), cfg, relay_permits: Arc::new(Semaphore::new(64)), clients: Mutex::new(HashMap::new()), handshakes: Mutex::new(HashMap::new()) }
     }
 
     fn allow_peer(&self, ip: Option<IpAddr>) -> bool {
@@ -774,6 +782,26 @@ impl StealthServer {
             *e = (now, 0);
         }
         if e.1 >= 8 {
+            return false;
+        }
+        e.1 += 1;
+        true
+    }
+
+    /// Separate budget for the expensive authentic path (16 / 10 s per IP).
+    fn allow_handshake(&self, ip: Option<IpAddr>) -> bool {
+        let ip = match ip {
+            Some(v) => v,
+            None => return false,
+        };
+        let mut g = match self.handshakes.lock() {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let now = Instant::now();
+        g.retain(|_, (t, _)| now.duration_since(*t) < Duration::from_secs(10));
+        let e = g.entry(ip).or_insert((now, 0));
+        if e.1 >= 16 {
             return false;
         }
         e.1 += 1;
@@ -840,6 +868,12 @@ impl StealthServer {
         Self::phase_jitter().await;
         match inspect_first_bytes_for_server(&first, &self.secret, now_secs()) {
             Verdict::Authentic(info) => {
+                // Cheap checks before the expensive X25519 + ML-KEM decap:
+                // per-IP handshake budget and a read-only replay membership test.
+                let hash = session_id_hash(&info);
+                if !self.allow_handshake(stream.peer_addr().ok().map(|a| a.ip())) || self.cache.seen(hash) {
+                    return self.fallback(stream, first).await;
+                }
                 // The ServerHello must exist before the transcript hash, so the
                 // ephemeral share is generated first and reused for accept().
                 let srv = server_offer();
