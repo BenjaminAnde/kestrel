@@ -208,7 +208,7 @@ uniform-looking 17-byte prefix instead of a stable connection identifier.
 Before the first real datagram, the client emits three high-entropy junk UDP
 packets (64–512 bytes) to the server port.
 
-Every UDP datagram is prefixed with a 4-byte cleartext `key_hint = BLAKE3(hdr_key)[0..4]`,
+Every UDP datagram is prefixed with an 8-byte cleartext `key_hint = BLAKE3(hdr_key)[0..8]`,
 allowing O(1) peer lookup instead of an O(N) scan over all sessions.
 
 **Flags:** `0x00` data, `0x40` FEC, `0x20` probe, `0x21` probe reply, `0x08` rekey.

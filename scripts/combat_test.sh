@@ -404,7 +404,7 @@ ip netns exec "$SNS" ip addr del 169.254.169.254/32 dev lo 2>/dev/null || true
 # ---------------------------------------------------------------------------
 # Test 7: keepalive / liveness (CON-02)
 # Capture client->server UDP during an idle window. The keepalive datagram is
-# Wire v3: 4 B key_hint + 17 B masked header + 16 B tag = 37 B UDP payload = 65 B IPv4.
+# Wire v3: 8 B key_hint + 17 B masked header + 16 B tag = 41 B UDP payload = 69 B IPv4.
 # ---------------------------------------------------------------------------
 log "=== TEST 7: keepalive / liveness (CON-02), idle ${KEEPALIVE_IDLE}s ==="
 for _ in $(seq 1 20); do
@@ -425,7 +425,7 @@ if command -v tcpdump >/dev/null 2>&1; then
   sleep "$KEEPALIVE_IDLE"
   kill -TERM "$KEEP_PID" 2>/dev/null || true
   wait "$KEEP_PID" 2>/dev/null || true
-  KEEP_HITS=$(tcpdump -nn -r "$KEEP_PCAP" 'udp and ip[2:2] = 65' 2>/dev/null | wc -l) || KEEP_HITS=0
+  KEEP_HITS=$(tcpdump -nn -r "$KEEP_PCAP" 'udp and ip[2:2] = 69' 2>/dev/null | wc -l) || KEEP_HITS=0
   ANY_HITS=$(tcpdump -nn -r "$KEEP_PCAP" 'udp' 2>/dev/null | wc -l) || ANY_HITS=0
   log "idle capture: $KEEP_HITS keepalive-sized datagrams, $ANY_HITS UDP datagrams total"
   if [ "$KEEP_HITS" -ge 1 ]; then mark "KEEPALIVE" 1; else mark "KEEPALIVE" 0; fi

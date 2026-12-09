@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 
 pub const HEADER_LEN: usize = 17;
 /// Wire v3: 4-byte cleartext key hint prepended to every UDP datagram.
-pub const KEY_HINT_LEN: usize = 4;
+pub const KEY_HINT_LEN: usize = 8;
 pub const FEC_GROUP: usize = 8;
 const FLAG_FEC: u8 = 0x40;
 pub const FLAG_PROBE: u8 = 0x20;
@@ -1829,7 +1829,17 @@ impl ServerTransport {
         if !p.get(&conn_id).is_some_and(|v| v.last_seen.elapsed() > ttl) {
             return false;
         }
+        let hint = p.get(&conn_id).map(|v| key_hint(&v.hdr_key));
         p.remove(&conn_id);
+        drop(p);
+        if let (Some(hint), Ok(mut idx)) = (hint, self.key_index.write())
+            && let Some(ids) = idx.get_mut(&hint)
+        {
+            ids.retain(|id| *id != conn_id);
+            if ids.is_empty() {
+                idx.remove(&hint);
+            }
+        }
         true
     }
     pub fn inactive_since(&self, ttl: Duration) -> Vec<u64> {
