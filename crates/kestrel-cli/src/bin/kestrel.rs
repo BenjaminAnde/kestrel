@@ -354,7 +354,7 @@ async fn main() {
             _ = tick.tick() => {
                 let mut t = transport.lock().await;
                 t.maybe_hop(Duration::from_millis(50));
-                if (t.loss_ratio() > 0.20 || t.udp_blocked()) && !t.on_tcp() && !t.in_epurm_quiet() {
+                if (t.loss_ratio() > 0.20 || t.udp_blocked()) && !t.on_tcp() {
                     match tokio::time::timeout(Duration::from_secs(8), t.maybe_failover(&ek, &scfg)).await {
                         Ok(Ok(_)) => {}
                         Ok(Err(e)) => eprintln!("failover: {e:?}"),

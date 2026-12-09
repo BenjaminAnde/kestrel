@@ -859,12 +859,6 @@ impl ClientTransport {
     pub fn udp_blocked(&self) -> bool {
         self.udp_blocked
     }
-
-    /// True while UDP is deliberately quiet after an EPERM storm. The
-    /// failover watchdog must not fire during this window.
-    pub fn in_epurm_quiet(&self) -> bool {
-        Instant::now() < self.udp_quiet_until
-    }
     pub fn set_verbose(&mut self, verbose: bool) {
         self.verbose = verbose;
     }
@@ -929,6 +923,7 @@ impl ClientTransport {
         // a half-built FEC group across the failover boundary.
         self.fec_enc = FecEncoder::default();
         self.fec_dec = FecDecoder::default();
+        self.udp_quiet_until = Instant::now() + Duration::from_secs(3);
         self.last_data_sent = Instant::now();
         self.quality.reset();
     }
@@ -1023,17 +1018,19 @@ impl ClientTransport {
     /// a later unblock does not clear it. Rebind to a fresh local port and retry
     /// once instead of bouncing between transports forever.
     async fn send_udp_rebind(&mut self, wire: &[u8], dest: SocketAddr) -> Result<(), TransportError> {
-        // The caller wraps send() in a 2 s timeout, so never sleep here: a
-        // blocking backoff can never complete and only produces `send: timed
-        // out` forever. Instead fail fast and gate the next attempt on a quiet
-        // deadline; the main loop naturally retries with the next packet.
-        if Instant::now() < self.udp_quiet_until {
-            return Err(TransportError::Timeout);
+        // After a transport switch give the kernel time to drop the cached
+        // ICMP/EPERM route entry before touching UDP again.
+        let quiet = self.udp_quiet_until.saturating_duration_since(Instant::now());
+        if !quiet.is_zero() {
+            tokio::time::sleep(quiet).await;
         }
-        for attempt in 0..2 {
+        let mut delay = Duration::from_millis(200);
+        for attempt in 0..5 {
             if attempt > 0 {
+                tokio::time::sleep(delay).await;
+                delay = delay.saturating_mul(2).min(Duration::from_secs(2));
                 if self.verbose {
-                    eprintln!("[CLI] UDP EPERM: rebind retry {attempt}/2");
+                    eprintln!("[CLI] UDP EPERM backoff {attempt}/5: rebinding primary socket");
                 }
                 self.rebind_primary_socket();
             }
@@ -1044,10 +1041,12 @@ impl ClientTransport {
             match res {
                 Ok(_) => {
                     self.last_eperm = None;
+                    self.udp_quiet_until = Instant::now() + Duration::from_secs(3);
                     return Ok(());
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                     self.last_eperm = Some(Instant::now());
+                    continue;
                 }
                 Err(e) => {
                     self.udp_blocked = true;
@@ -1055,12 +1054,10 @@ impl ClientTransport {
                 }
             }
         }
-        // Kernel still caches the ICMP error: go silent for 10 s and retry on
-        // a later packet instead of oscillating into TCP_FALLBACK. Reset the
-        // stale loss counters so the failover watchdog cannot fire meanwhile.
-        self.quality.reset();
+        // Do not oscillate into TCP_FALLBACK while the kernel still caches the
+        // route error. Go silent for 10 s, then let the next send rebind again.
         self.udp_quiet_until = Instant::now() + Duration::from_secs(10);
-        Err(TransportError::Io(std::io::Error::other("UDP EPERM, quiet 10s")))
+        Err(TransportError::Io(std::io::Error::other("UDP EPERM after backoff")))
     }
 
     pub async fn send(&mut self, plain: &[u8]) -> Result<(), TransportError> {
