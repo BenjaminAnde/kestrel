@@ -98,7 +98,9 @@ ping_check() {
     log "server TUN/interface stats:"
     ip netns exec "$SNS" ip -s link show 2>/dev/null || true
   fi
-  if ip netns exec "$CNS" ping -6 -c 3 -W 1 fd00:6b65:7374::1; then
+  # IPv6 over the tunnel has higher jitter under netem; give it a realistic
+  # per-packet timeout instead of failing on a single delayed echo reply.
+  if ip netns exec "$CNS" ping -6 -c 4 -W 3 fd00:6b65:7374::1; then
     log "L3_PING6 $label PASS"
   else
     log "L3_PING6 $label FAIL"
