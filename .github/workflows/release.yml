@@ -35,14 +35,13 @@ jobs:
           tool: shellcheck
       - name: shellcheck scripts
         run: shellcheck scripts/*.sh
-      - uses: taiki-e/install-action@71d339ebf191fcbc3d49cd04b9484a4261f29975 # v2.62.9
-        with:
-          tool: cargo-llvm-cov
-      - name: Install cargo-fuzz from source
+      - name: Install cargo-fuzz and cargo-llvm-cov from source
         # Prebuilt cargo-fuzz binaries are musl-linked: their compile-time
-        # default target is musl, which is incompatible with ASan. Building
-        # from source makes it default to the runner's GNU host target.
-        run: cargo install cargo-fuzz --version 0.13.2 --locked
+        # default target is musl, which is incompatible with ASan. Pin both
+        # tools to versions verified locally on the GNU host target.
+        run: |
+          cargo install cargo-fuzz --version 0.13.2 --locked
+          cargo install cargo-llvm-cov --version 0.9.4 --locked
       - name: fuzz targets (60 s each)
         env:
           # install-action can leave CARGO_BUILD_TARGET=musl in the environment;
