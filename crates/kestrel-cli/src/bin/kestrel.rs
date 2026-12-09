@@ -7,8 +7,8 @@ use std::time::Duration;
 use bytes::BytesMut;
 use clap::Parser;
 use kestrel_cli::{
-    ConnectionUri, RouteGuard, cid_tag, decode_ek, decode_psk, genkey, load_client, load_server, read_assign_frame, read_tls_record, rotate_key, run_panic_undo, stealth_config, terminated,
-    validate_client,
+    ClientConfig, ConnectionUri, RouteGuard, cid_tag, decode_ek, decode_psk, genkey, load_client, load_server, read_assign_frame, read_tls_record, rotate_key, run_panic_undo, stealth_config,
+    terminated, validate_client,
 };
 use kestrel_crypto::client_finish;
 use kestrel_stealth::{build_client_hello, parse_client_hello, parse_server_hello, stealth_key, verify_confirm};
@@ -47,6 +47,65 @@ fn die<E: std::fmt::Debug>(e: E) -> ! {
     eprintln!("kestrel: {e:?}");
     run_panic_undo(); // process::exit skips Drop: roll back routes/nft explicitly
     std::process::exit(1)
+}
+
+async fn establish(
+    server: std::net::SocketAddr,
+    ek: &[u8],
+    scfg: &kestrel_stealth::StealthConfig,
+    cfg: &ClientConfig,
+    verbose: bool,
+) -> Result<(ClientTransport, Ipv4Addr, std::net::Ipv6Addr), String> {
+    let mut stream = TcpStream::connect(server).await.map_err(|e| e.to_string())?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let (ch, offer) = build_client_hello(ek, scfg, now).map_err(|e| format!("{e:?}"))?;
+    stream.write_all(&ch).await.map_err(|e| e.to_string())?;
+    let sh = read_tls_record(&mut stream).await?;
+    let shi = parse_server_hello(&sh).ok_or("bad ServerHello")?;
+    let ch_info = parse_client_hello(&ch).ok_or("bad ClientHello")?;
+    if !verify_confirm(&stealth_key(&scfg.stealth_psk), &ch_info.session_id, &shi.x_pk, &shi.confirm) || shi.kem_ct != offer.kem_ct {
+        return Err("ServerHello mismatch".into());
+    }
+    let mut session = client_finish(offer, &shi.x_pk, &ch, &sh).map_err(|e| format!("{e:?}"))?;
+    let (cid, ip4, ip6) = read_assign_frame(&mut stream, &mut session).await?;
+    let tunnel_ip = if cfg.assign_ip_from_server { ip4 } else { cfg.tun_ip.parse::<Ipv4Addr>().map_err(|e| e.to_string())? };
+    let tunnel_ip6 = if cfg.assign_ip_from_server { ip6 } else { cfg.tun_ip6.parse::<std::net::Ipv6Addr>().map_err(|e| e.to_string())? };
+    drop(stream);
+    let hop_secret = blake3::derive_key("Kestrel-v1.1/hop", session.master_secret());
+    let mut transport = ClientTransport::new("0.0.0.0:0".parse().unwrap_or_else(|_| unreachable!()), server, server, cid, session, cfg.brutal_mbps).map_err(|e| format!("{e:?}"))?;
+    if let Some(range) = cfg.udp_port_range {
+        transport.set_hop_schedule(range, hop_secret);
+    }
+    transport.set_verbose(verbose);
+    Ok((transport, tunnel_ip, tunnel_ip6))
+}
+
+async fn reconnect(
+    transport: &Arc<tokio::sync::Mutex<ClientTransport>>,
+    server: std::net::SocketAddr,
+    ek: &[u8],
+    scfg: &kestrel_stealth::StealthConfig,
+    cfg: &ClientConfig,
+    device: &OsTun,
+    verbose: bool,
+) {
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        tokio::time::sleep(backoff).await;
+        match establish(server, ek, scfg, cfg, verbose).await {
+            Ok((t, ip4, ip6)) => {
+                *transport.lock().await = t;
+                let _ = device.reconfigure_v4(ip4);
+                let _ = device.reconfigure_v6(ip6);
+                eprintln!("kestrel reconnected");
+                return;
+            }
+            Err(e) => {
+                eprintln!("reconnect: {e}");
+                backoff = (backoff * 2).min(Duration::from_secs(60));
+            }
+        }
+    }
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
@@ -128,71 +187,10 @@ async fn main() {
         None => die("bad stealth_psk"),
     };
 
-    let mut stream = match TcpStream::connect(server).await {
+    let (transport, tunnel_ip, tunnel_ip6) = match establish(server, &ek, &scfg, &cfg, args.verbose).await {
         Ok(v) => v,
         Err(e) => die(e),
     };
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-    let (ch, offer) = match build_client_hello(&ek, &scfg, now) {
-        Ok(v) => v,
-        Err(e) => die(e),
-    };
-    if let Err(e) = stream.write_all(&ch).await {
-        die(e);
-    }
-    let sh = match read_tls_record(&mut stream).await {
-        Ok(v) => v,
-        Err(e) => die(e),
-    };
-    let shi = match parse_server_hello(&sh) {
-        Some(v) => v,
-        None => die("bad ServerHello"),
-    };
-    let ch_info = match parse_client_hello(&ch) {
-        Some(v) => v,
-        None => die("bad ClientHello"),
-    };
-    if !verify_confirm(&stealth_key(&scfg.stealth_psk), &ch_info.session_id, &shi.x_pk, &shi.confirm) || shi.kem_ct != offer.kem_ct {
-        die("ServerHello confirm/key_share mismatch");
-    }
-    let mut session = match client_finish(offer, &shi.x_pk, &ch, &sh) {
-        Ok(v) => v,
-        Err(e) => die(e),
-    };
-
-    // The 0x1A frame is read from the same TCP stream with exact reads: even if
-    // the server coalesced ServerHello and assign into one write, no tail is lost.
-    let (cid, assigned_ip, assigned_ip6) = match read_assign_frame(&mut stream, &mut session).await {
-        Ok(v) => v,
-        Err(e) => die(e),
-    };
-    let tunnel_ip = if cfg.assign_ip_from_server {
-        assigned_ip
-    } else {
-        match cfg.tun_ip.parse::<Ipv4Addr>() {
-            Ok(v) => v,
-            Err(e) => die(e),
-        }
-    };
-    let tunnel_ip6 = if cfg.assign_ip_from_server {
-        assigned_ip6
-    } else {
-        match cfg.tun_ip6.parse::<std::net::Ipv6Addr>() {
-            Ok(v) => v,
-            Err(e) => die(e),
-        }
-    };
-    drop(stream);
-
-    let hop_secret = blake3::derive_key("Kestrel-v1.1/hop", session.master_secret());
-    let mut transport = match ClientTransport::new("0.0.0.0:0".parse().unwrap_or_else(|_| unreachable!()), server, server, cid, session, cfg.brutal_mbps) {
-        Ok(v) => v,
-        Err(e) => die(e),
-    };
-    if let Some(range) = cfg.udp_port_range {
-        transport.set_hop_schedule(range, hop_secret);
-    }
-    transport.set_verbose(args.verbose);
     let transport = Arc::new(tokio::sync::Mutex::new(transport));
     let device = match OsTun::create_with_addr(&cfg.tun_name, &tunnel_ip.to_string()) {
         Ok(v) => v,
@@ -314,11 +312,13 @@ async fn main() {
             }
         }
     });
+    let cid = transport.lock().await.conn_id;
     eprintln!("kestrel connected to {server} (peer {})", cid_tag(cid));
     if args.verbose {
         eprintln!("assigned tunnel ip {tunnel_ip}");
     }
     let mut term = signal(SignalKind::terminate()).ok();
+    let mut crypto_errs = 0u32;
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
@@ -353,10 +353,17 @@ async fn main() {
                         if verbose { eprintln!("[CLI] main loop: Pong applied, failback_done={}", t.failback_done()); }
                     }
                     Ok(RecvEvent::TcpDisconnected) => {
-                        eprintln!("kestrel: TCP_FALLBACK ended (EOF/deadline), back to UDP_ACTIVE");
+                        eprintln!("kestrel: TCP_FALLBACK ended, reconnecting");
+                        reconnect(&transport, server, &ek, &scfg, &cfg, &tun, verbose).await;
                     }
                     Ok(RecvEvent::Data(p)) => { if let Err(e) = tun.send_packet(&p).await { eprintln!("tun write: {e:?}"); } }
-                    Err(e) => eprintln!("recv: {e:?}"),
+                    Err(e) => {
+                        eprintln!("recv: {e:?}");
+                        if matches!(e, kestrel_transport::TransportError::Crypto(kestrel_crypto::CryptoError::Aead | kestrel_crypto::CryptoError::Replay)) {
+                            crypto_errs += 1;
+                            if crypto_errs >= 3 { reconnect(&transport, server, &ek, &scfg, &cfg, &tun, verbose).await; crypto_errs = 0; }
+                        } else { crypto_errs = 0; }
+                    }
                 }
             }
             _ = tick.tick() => {
