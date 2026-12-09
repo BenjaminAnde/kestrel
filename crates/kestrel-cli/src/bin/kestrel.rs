@@ -354,7 +354,9 @@ async fn main() {
             _ = tick.tick() => {
                 let mut t = transport.lock().await;
                 t.maybe_hop(Duration::from_millis(50));
-                if (t.loss_ratio() > 0.20 || t.udp_blocked()) && !t.on_tcp() {
+                // Transient loss after netem/FEC tests must not trigger a
+                // transport switch; a hard UDP block still sets `udp_blocked`.
+                if (t.loss_ratio() > 0.35 || t.udp_blocked()) && !t.on_tcp() {
                     match tokio::time::timeout(Duration::from_secs(8), t.maybe_failover(&ek, &scfg)).await {
                         Ok(Ok(_)) => {}
                         Ok(Err(e)) => eprintln!("failover: {e:?}"),
