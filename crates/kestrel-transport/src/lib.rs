@@ -1054,7 +1054,9 @@ impl ClientTransport {
                 }
             }
         }
-        self.udp_blocked = true;
+        // Do not oscillate into TCP_FALLBACK while the kernel still caches the
+        // route error. Go silent for 10 s, then let the next send rebind again.
+        self.udp_quiet_until = Instant::now() + Duration::from_secs(10);
         Err(TransportError::Io(std::io::Error::other("UDP EPERM after backoff")))
     }
 

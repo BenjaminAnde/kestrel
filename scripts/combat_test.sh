@@ -312,6 +312,12 @@ elif ip netns exec "$CNS" sh -c 'echo 1 > /proc/sys/net/netfilter/nf_conntrack_f
 else
   log "conntrack tool not found, skipping"
 fi
+# An ICMP port-unreachable leaves EPERM cached in the netns route cache even
+# after the nft rule is gone. Flush it explicitly so the rebound socket can
+# actually send again.
+ip netns exec "$CNS" ip route flush cache || true
+ip netns exec "$CNS" sysctl -w net.ipv4.route.flush=1 2>/dev/null || true
+ip netns exec "$CNS" sysctl -w net.ipv6.route.flush=1 2>/dev/null || true
 if ip netns exec "$SNS" nft list table inet kestrel_hop >/dev/null 2>&1; then
   log "PORT_HOP_REDIRECT OK (inet kestrel_hop intact in server netns)"
 else
@@ -320,8 +326,8 @@ else
 fi
 # Give the kernel a fixed grace period to flush the cached ICMP/EPERM route
 # state before any liveness probe touches UDP again.
-log "Waiting 5s for kernel EPERM/route cache to settle after unblock"
-sleep 5
+log "Waiting 10s for kernel EPERM/route cache to settle after unblock"
+sleep 10
 ip netns exec "$CNS" nft list ruleset > /tmp/cli_nft.txt 2>&1 || true
 ip netns exec "$SNS" nft list ruleset > /tmp/srv_nft.txt 2>&1 || true
 ip netns exec "$CNS" ip route > /tmp/cli_route.txt 2>&1 || true
@@ -339,18 +345,23 @@ ip netns exec "$CNS" tc qdisc del dev "$VETH_CLI" root 2>/dev/null || true
 # socket. The client rebinds, but the first probes can still fail while the
 # route/neighbour state settles. Give the tunnel a bounded grace period before
 # Level 2, otherwise ACL/FEC/multi-client inherit a half-dead client.
-echo "Waiting for tunnel to stabilize after EPERM cache..."
-STABILIZED=0
-for i in {1..15}; do
+echo "Waiting for tunnel to stabilize (5 pings)..."
+SUCCESS=0
+for i in {1..30}; do
   if ip netns exec "$CNS" ping -c 1 -W 1 10.0.0.1 >/dev/null 2>&1; then
-    STABILIZED=1
-    log "Tunnel stabilized after ${i}s."
-    break
+    SUCCESS=$((SUCCESS+1))
+    if [ "$SUCCESS" -ge 5 ]; then
+      echo "Tunnel stabilized after ${i}s."
+      break
+    fi
+  else
+    SUCCESS=0
   fi
   sleep 1
 done
-if [ "$STABILIZED" -ne 1 ]; then
-  log "WARN: tunnel did not stabilize in 15s; Level 2 results may be unreliable"
+if [ "$SUCCESS" -lt 5 ]; then
+  echo "FATAL: Tunnel failed to stabilize in 30s."
+  exit 1
 fi
 
 # ---------------------------------------------------------------------------
