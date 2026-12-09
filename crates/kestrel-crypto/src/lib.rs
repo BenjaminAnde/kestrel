@@ -66,14 +66,14 @@ fn hw_aes() -> bool {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum CipherAlg {
     Aes(Box<Aes256Gcm>),
     ChaCha(XChaCha20Poly1305),
 }
 
 /// AEAD key material is owned by a `Zeroizing` field, so it is wiped on drop.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Cipher {
     key: Zeroizing<[u8; 32]>,
     alg: CipherAlg,

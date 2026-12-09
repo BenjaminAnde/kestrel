@@ -1659,6 +1659,24 @@ impl ServerTransport {
         }
         // Each peer owns its FEC groups: identical base seq from two clients must
         // never overwrite one another. Drop the lock before open_data() re-locks peers.
+        let keys = {
+            let peers = match self.peers.read() {
+                Ok(v) => v,
+                Err(_) => return Err(TransportError::Lock),
+            };
+            match peers.get(&hdr.conn_id) {
+                Some(p) => (p.fec_cipher_rx.clone(), p.fec_salt_rx),
+                None => return Ok(None),
+            }
+        };
+        let xor = if hdr.flags & FLAG_FEC != 0 {
+            match open_fec(&keys.0, &keys.1, hdr, payload) {
+                Ok(v) => v,
+                Err(_) => return Ok(None),
+            }
+        } else {
+            Vec::new()
+        };
         let rec = {
             let mut peers = match self.peers.write() {
                 Ok(v) => v,
@@ -1672,10 +1690,6 @@ impl ServerTransport {
                 peer.fec.prune(hdr.seq.saturating_sub((MAX_FEC_GROUPS as u64) * (FEC_GROUP as u64)));
             }
             if hdr.flags & FLAG_FEC != 0 {
-                let xor = match open_fec(&peer.fec_cipher_rx, &peer.fec_salt_rx, hdr, payload) {
-                    Ok(v) => v,
-                    Err(_) => return Ok(None),
-                };
                 let mut lens = [0u16; FEC_GROUP];
                 for (i, l) in lens.iter_mut().enumerate() {
                     *l = match u16_at(payload, i * 2) {
