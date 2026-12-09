@@ -149,7 +149,7 @@ jobs:
               return "sha256:" + hashlib.sha256(open(p, "rb").read()).hexdigest()
           prov = {
               "buildDefinition": {
-                  "buildType": "https://github.com/BenjaminAnde/kestrel/.github/workflows/release.yml@refs/tags/v2.0.0",
+                  "buildType": "https://github.com/BenjaminAnde/kestrel/.github/workflows/release.yml@" + os.environ.get("GITHUB_REF", "refs/heads/main"),
                   "externalParameters": {
                       "workflow": os.environ.get("GITHUB_WORKFLOW"),
                       "ref": os.environ.get("GITHUB_REF"),

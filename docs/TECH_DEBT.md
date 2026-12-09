@@ -5,11 +5,18 @@
 > historical; where superseded by v3 they are marked as such and are not part
 > of the current plan.
 
-> **Note:** This project has undergone 4 independent AI-assisted security audits and extensive
-> combat testing. All `CRITICAL` and `HIGH` findings were resolved in `v1.1.4` and the
-> v2.0.0 Wave 1, and v3.0.0 Waves 2–5, closed the items listed in the Appendix. A formal third-party
+> **Note:** This project has undergone 5 independent AI-assisted security audits and extensive
+> combat testing. `AUDIT2026` found 1 `CRITICAL` and 9 `HIGH` findings in v3.0.0;
+> all were addressed in v3.0.1, with the residual mitigations noted below
+> (see `git log v3.0.0..v3.0.1`). Earlier findings
+> were resolved in `v1.1.4`, v2.0.0 Wave 1 and v3.0.0 Waves 2–5. A formal third-party
 > human audit is still recommended before enterprise deployment. The items below
 > are the remaining architectural trade-offs and deferred P2/P3 optimizations.
+>
+> **v3.0.1 residual:** HIGH-07 now retransmits the rekey datagram 3×
+> (100/200/400 ms) but does not retain a full grace epoch for in-flight packets;
+> HIGH-08 was mitigated by shortening the hot lock scopes, not by a full
+> Tx/Rx actor split. Both remain open architectural work.
 
 The wire format is specified in [SPEC.md](../SPEC.md). This file is the
 forward-looking plan only.

@@ -4,8 +4,9 @@
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 1.1.x   | :white_check_mark: |
-| < 1.1   | :x:                |
+| 3.0.x   | :white_check_mark: |
+| 2.0.x   | :white_check_mark: (security fixes only) |
+| < 2.0   | :x:                |
 
 ## Reporting a Vulnerability
 
@@ -26,9 +27,11 @@ decision within 7 days. Fix timelines depend on severity.
 
 ## Audit Status
 
-The core protocol has undergone four extensive AI-assisted security audits.
-It has **not** yet received a formal third-party human audit. Treat the
-current release accordingly when deploying in high-risk environments.
+The core protocol has undergone five extensive AI-assisted security audits.
+The v3.0.0 audit (`AUDIT2026.md`) found one critical and nine high findings;
+all were addressed in v3.0.1. It has **not** yet received a formal
+third-party human audit. Treat the current release accordingly when deploying
+in high-risk environments.
 
 ## Scope
 
