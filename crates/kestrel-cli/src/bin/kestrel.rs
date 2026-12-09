@@ -319,7 +319,9 @@ async fn main() {
             _ = terminated(&mut term) => break,
             Some(p) = rx.recv() => {
                 let mut t = transport.lock().await;
-                match tokio::time::timeout(Duration::from_secs(2), t.send(&p)).await {
+                // EPERM backoff may sleep up to ~6 s; a 2 s timeout cut it off
+                // and produced endless `send: timed out` without recovery.
+                match tokio::time::timeout(Duration::from_secs(15), t.send(&p)).await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
                         eprintln!("send: {e:?}");
