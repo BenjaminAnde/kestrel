@@ -779,8 +779,9 @@ async fn write_tcp_hdr<W: AsyncWriteExt + Unpin>(w: &mut W, magic: u8, conn_id: 
     if let Some(v) = head.get_mut(1..9) {
         v.copy_from_slice(&conn_id.to_be_bytes());
     }
+    let len = u16::try_from(ct.len()).map_err(|_| TransportError::Length)?;
     if let Some(v) = head.get_mut(9..11) {
-        v.copy_from_slice(&(ct.len() as u16).to_be_bytes());
+        v.copy_from_slice(&len.to_be_bytes());
     }
     if let Some(v) = head.get_mut(11..19) {
         v.copy_from_slice(&seq.to_be_bytes());

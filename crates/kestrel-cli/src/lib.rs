@@ -420,10 +420,11 @@ pub fn make_assign_frame(session: &mut kestrel_crypto::Session, conn_id: u64, ip
     }
     let _ = session.seal(&conn_id.to_be_bytes(), &mut b)?;
     let ct = b.get(kestrel_crypto::HEADROOM..).ok_or(ConfigError::Length)?;
+    let len = u16::try_from(ct.len()).map_err(|_| ConfigError::Length)?;
     let mut out = Vec::with_capacity(11 + ct.len());
     out.push(ASSIGN_MAGIC);
     out.extend_from_slice(&conn_id.to_be_bytes());
-    out.extend_from_slice(&(ct.len() as u16).to_be_bytes());
+    out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(ct);
     Ok(wrap_app_data(&out))
 }

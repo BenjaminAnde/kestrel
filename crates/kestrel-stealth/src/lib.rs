@@ -143,7 +143,7 @@ fn record(typ: u8, ver: u16, hs_type: u8, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(5 + hs.len());
     out.push(typ);
     out.extend_from_slice(&ver.to_be_bytes());
-    out.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+    out.extend_from_slice(&u16::try_from(hs.len()).unwrap_or(u16::MAX).to_be_bytes());
     out.extend_from_slice(&hs);
     out
 }
@@ -663,13 +663,13 @@ pub fn wrap_app_data(frame: &[u8]) -> Vec<u8> {
     let mut target = 900usize + (frame.len() % 481);
     target = target.max(frame.len() + 2);
     let mut body = Vec::with_capacity(target);
-    body.extend_from_slice(&(frame.len() as u16).to_be_bytes());
+    body.extend_from_slice(&u16::try_from(frame.len()).unwrap_or(u16::MAX).to_be_bytes());
     body.extend_from_slice(frame);
     body.resize(target, 0);
     let mut out = Vec::with_capacity(5 + body.len());
     out.push(APP_DATA_TYPE);
     out.extend_from_slice(&0x0303u16.to_be_bytes());
-    out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    out.extend_from_slice(&u16::try_from(body.len()).unwrap_or(u16::MAX).to_be_bytes());
     out.extend_from_slice(&body);
     out
 }

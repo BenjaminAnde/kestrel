@@ -406,10 +406,11 @@ pub fn make_rekey_frame(session: &mut Session, conn_id: u64) -> Result<(Vec<u8>,
         session.seal(&aad, &mut b)?
     };
     let ct = b.get(HEADROOM..).ok_or(CryptoError::Length)?.to_vec();
+    let len = u16::try_from(ct.len()).map_err(|_| CryptoError::Length)?;
     let mut out = Vec::with_capacity(19 + ct.len());
     out.push(REKEY_MAGIC);
     out.extend_from_slice(&conn_id.to_be_bytes());
-    out.extend_from_slice(&(ct.len() as u16).to_be_bytes());
+    out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(&seq.to_be_bytes());
     out.extend_from_slice(&ct);
     Ok((out, input))
