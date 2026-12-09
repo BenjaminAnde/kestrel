@@ -503,6 +503,7 @@ pub struct RouteGuard {
     undo: Vec<Vec<String>>,
     sysctl: Vec<(String, String)>,
     nft: bool,
+    nft_kill: bool,
 }
 
 fn undo_args(args: &[&str]) -> Vec<String> {
@@ -515,7 +516,7 @@ fn undo_args(args: &[&str]) -> Vec<String> {
 
 impl RouteGuard {
     pub fn empty() -> Self {
-        Self { undo: Vec::new(), sysctl: Vec::new(), nft: false }
+        Self { undo: Vec::new(), sysctl: Vec::new(), nft: false, nft_kill: false }
     }
 
     fn run(args: &[&str]) -> Result<String, String> {
@@ -548,8 +549,28 @@ impl RouteGuard {
         self.add(&["ip", "route", "replace", &format!("{server_ip}/32"), "via", gw, "dev", dev])?;
         self.add(&["ip", "route", "replace", "0.0.0.0/1", "dev", tun])?;
         self.add(&["ip", "route", "replace", "128.0.0.0/1", "dev", tun])?;
-        let _ = self.add(&["ip", "-6", "route", "replace", "::/1", "dev", tun]);
-        let _ = self.add(&["ip", "-6", "route", "replace", "8000::/1", "dev", tun]);
+        self.add(&["ip", "-6", "route", "replace", "::/1", "dev", tun])?;
+        self.add(&["ip", "-6", "route", "replace", "8000::/1", "dev", tun])?;
+        // Freeze IPv6 autoconfiguration so a more-specific RA route cannot
+        // bypass the tunnel. Restored by Drop / panic undo.
+        let key = format!("net.ipv6.conf.{dev}.accept_ra");
+        let old = Self::run(&["sysctl", "-q", &key]).unwrap_or_else(|_| "1".into());
+        Self::run(&["sysctl", "-qw", &format!("{key}=0")])?;
+        register_panic_undo(&["sysctl".into(), "-qw".into(), format!("{key}={old}")]);
+        self.sysctl.push((key, old));
+        // Kill-switch: only loopback, the tunnel and the server may leave.
+        let cfg = format!(
+            "table inet kestrel_kill {{\n  chain output {{\n    type filter hook output priority -10 ; policy drop ;\n    oifname \"lo\" accept\n    oifname \"{tun}\" accept\n    ip daddr {server_ip} accept\n  }}\n}}\n"
+        );
+        let mut child = Command::new("nft").args(["-f", "-"]).stdin(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(cfg.as_bytes());
+        }
+        if !child.wait().map_err(|e| e.to_string())?.success() {
+            return Err("nft kestrel_kill failed".into());
+        }
+        register_panic_undo(&["nft".into(), "delete".into(), "table".into(), "inet".into(), "kestrel_kill".into()]);
+        self.nft_kill = true;
         Ok(())
     }
 
@@ -588,6 +609,9 @@ impl Drop for RouteGuard {
         }
         if self.nft {
             let _ = Command::new("nft").args(["delete", "table", "inet", "kestrel_nat"]).status();
+        }
+        if self.nft_kill {
+            let _ = Command::new("nft").args(["delete", "table", "inet", "kestrel_kill"]).status();
         }
     }
 }
