@@ -98,9 +98,7 @@ ping_check() {
     log "server TUN/interface stats:"
     ip netns exec "$SNS" ip -s link show 2>/dev/null || true
   fi
-  # IPv6 over the tunnel has higher jitter under netem; give it a realistic
-  # per-packet timeout instead of failing on a single delayed echo reply.
-  if ip netns exec "$CNS" ping -6 -c 4 -W 3 fd00:6b65:7374::1; then
+  if ip netns exec "$CNS" ping -6 -c 3 -W 1 fd00:6b65:7374::1; then
     log "L3_PING6 $label PASS"
   else
     log "L3_PING6 $label FAIL"
@@ -188,8 +186,7 @@ tun_ip = "10.0.0.1"
 tun_ip6 = "fd00:6b65:7374::1"
 allowed_ips = ["10.0.0.0/24", "fd00:6b65:7374::/64"]
 brutal_mbps = 50
-# port hopping disabled: ICMP port-unreachable from the hop range poisons
-# the kernel EPERM cache and destabilises the failover scenarios.
+udp_port_range = [30000, 30100]
 auto_route = false
 EOF
 cat >"$WORK/client.toml" <<EOF
@@ -203,8 +200,7 @@ tun_ip6 = "fd00:6b65:7374::2"
 assign_ip_from_server = true
 allowed_ips = ["0.0.0.0/0", "::/0"]
 brutal_mbps = 50
-# port hopping disabled: ICMP port-unreachable from the hop range poisons
-# the kernel EPERM cache and destabilises the failover scenarios.
+udp_port_range = [30000, 30100]
 auto_route = false
 fallback_addr = "$SRV_IP:$DECOY_PORT"
 EOF
@@ -258,7 +254,7 @@ if [ "$DECOY_READY" -ne 1 ]; then
   FAIL_COUNT=$((FAIL_COUNT + 1))
   exit 1
 fi
-log "PORT HOPPING disabled in combat config (fixed UDP port)"
+log "PORT RANGE 30000-30100 enabled via udp_port_range + nft redirect"
 
 log "start kestreld in $SNS"
 ip netns exec "$SNS" env RUST_BACKTRACE=1 "$SRV" --config "$WORK/server.toml" --verbose \
@@ -322,7 +318,12 @@ fi
 ip netns exec "$CNS" ip route flush cache || true
 ip netns exec "$CNS" sysctl -w net.ipv4.route.flush=1 2>/dev/null || true
 ip netns exec "$CNS" sysctl -w net.ipv6.route.flush=1 2>/dev/null || true
-log "PORT_HOP_REDIRECT SKIP (hopping disabled in combat config)"
+if ip netns exec "$SNS" nft list table inet kestrel_hop >/dev/null 2>&1; then
+  log "PORT_HOP_REDIRECT OK (inet kestrel_hop intact in server netns)"
+else
+  log "PORT_HOP_REDIRECT FAIL: server-side redirect was lost"
+  FAIL_COUNT=$((FAIL_COUNT + 1))
+fi
 # Give the kernel a fixed grace period to flush the cached ICMP/EPERM route
 # state before any liveness probe touches UDP again.
 log "Waiting 10s for kernel EPERM/route cache to settle after unblock"
@@ -535,7 +536,7 @@ wire_sh_ok() {
   local p
   for p in "$CLI_PCAP" "$SRV_PCAP"; do
     [ -s "$p" ] || continue
-    if grep -q '1603' < <(tcpdump -nn -X -r "$p" 2>/dev/null); then return 0; fi
+    if grep -q '16 03 03' < <(tcpdump -nn -X -r "$p" 2>/dev/null); then return 0; fi
   done
   return 1
 }
