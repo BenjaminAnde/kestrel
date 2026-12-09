@@ -174,9 +174,18 @@ pub fn apply_mask(hdr: &mut [u8], mask: &[u8; HEADER_LEN]) {
 
 /// Wire v3: FEC packets carry an AEAD tag over `header || lens || xor`, so an
 /// unauthenticated on-path packet can no longer poison a recovery group.
-fn fec_cipher(master: &[u8; 32]) -> Cipher {
-    let key = blake3::derive_key("Kestrel-v3/fec", master);
+fn fec_cipher(master: &[u8; 32], initiator: bool) -> Cipher {
+    let ctx = if initiator { "Kestrel-v3/fec-c2s" } else { "Kestrel-v3/fec-s2c" };
+    let key = blake3::derive_key(ctx, master);
     Cipher::new(&key).unwrap_or_else(|_| Cipher::new(&[0u8; 32]).unwrap_or_else(|_| unreachable!()))
+}
+
+fn fec_salt(master: &[u8; 32], initiator: bool) -> [u8; 16] {
+    let ctx = if initiator { "Kestrel-v3/fec-salt-c2s" } else { "Kestrel-v3/fec-salt-s2c" };
+    let s = blake3::derive_key(ctx, master);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&s[..16]);
+    out
 }
 
 fn fec_aad(hdr: UdpHeader, lens: &[u16; FEC_GROUP]) -> [u8; HEADER_LEN + 16] {
@@ -192,13 +201,13 @@ fn fec_aad(hdr: UdpHeader, lens: &[u16; FEC_GROUP]) -> [u8; HEADER_LEN + 16] {
     aad
 }
 
-fn seal_fec(cipher: &Cipher, hdr: UdpHeader, lens: &[u16; FEC_GROUP], xor: &[u8]) -> Result<Vec<u8>, TransportError> {
+fn seal_fec(cipher: &Cipher, salt: &[u8; 16], hdr: UdpHeader, lens: &[u16; FEC_GROUP], xor: &[u8]) -> Result<Vec<u8>, TransportError> {
     let mut b = alloc(xor.len());
     if let Some(p) = b.get_mut(HEADROOM..HEADROOM + xor.len()) {
         p.copy_from_slice(xor);
     }
     let aad = fec_aad(hdr, lens);
-    seal(cipher, &[0u8; 16], hdr.seq, &aad, &mut b)?;
+    seal(cipher, salt, hdr.seq, &aad, &mut b)?;
     let ct = b.get(HEADROOM..).ok_or(TransportError::Length)?;
     let mut out = Vec::with_capacity(HEADER_LEN + 16 + ct.len());
     let mut h = [0u8; HEADER_LEN];
@@ -211,7 +220,7 @@ fn seal_fec(cipher: &Cipher, hdr: UdpHeader, lens: &[u16; FEC_GROUP], xor: &[u8]
     Ok(out)
 }
 
-fn open_fec(cipher: &Cipher, hdr: UdpHeader, payload: &[u8]) -> Result<Vec<u8>, TransportError> {
+fn open_fec(cipher: &Cipher, salt: &[u8; 16], hdr: UdpHeader, payload: &[u8]) -> Result<Vec<u8>, TransportError> {
     if payload.len() < 16 + 16 {
         return Err(TransportError::Length);
     }
@@ -222,7 +231,7 @@ fn open_fec(cipher: &Cipher, hdr: UdpHeader, payload: &[u8]) -> Result<Vec<u8>, 
     }
     let mut b = BytesMut::from(payload.get(16..).ok_or(TransportError::Length)?);
     let aad = fec_aad(hdr, &lens);
-    open0(cipher, &[0u8; 16], hdr.seq, &aad, &mut b)?;
+    open0(cipher, salt, hdr.seq, &aad, &mut b)?;
     Ok(b.to_vec())
 }
 
@@ -798,7 +807,10 @@ pub struct ClientTransport {
     udp_session: Option<Arc<Mutex<Session>>>,
     fec_enc: FecEncoder,
     fec_dec: FecDecoder,
-    fec_cipher: Cipher,
+    fec_cipher_tx: Cipher,
+    fec_cipher_rx: Cipher,
+    fec_salt_tx: [u8; 16],
+    fec_salt_rx: [u8; 16],
     pacer: Pacer,
     quality: QualityMonitor,
     tcp_write: Option<tokio::net::tcp::OwnedWriteHalf>,
@@ -824,7 +836,11 @@ impl ClientTransport {
         let mut buffer = BytesMut::with_capacity(BUF_SIZE);
         buffer.resize(BUF_SIZE, 0);
         let hdr_key = header_key(session.master_secret());
-        let fec_cipher = fec_cipher(session.master_secret());
+        let master = session.master_secret();
+        let fec_cipher_tx = fec_cipher(master, session.is_initiator());
+        let fec_cipher_rx = fec_cipher(master, !session.is_initiator());
+        let fec_salt_tx = fec_salt(master, session.is_initiator());
+        let fec_salt_rx = fec_salt(master, !session.is_initiator());
         Ok(Self {
             conn_id,
             server_udp,
@@ -834,7 +850,10 @@ impl ClientTransport {
             udp_session: None,
             fec_enc: FecEncoder::default(),
             fec_dec: FecDecoder::default(),
-            fec_cipher,
+            fec_cipher_tx,
+            fec_cipher_rx,
+            fec_salt_tx,
+            fec_salt_rx,
             pacer: Pacer::new(mbps),
             quality: QualityMonitor::default(),
             tcp_write: None,
@@ -990,7 +1009,10 @@ impl ClientTransport {
             let mut s = self.session.lock().map_err(|_| TransportError::Lock)?;
             let r = rekey_datagram(&mut s, self.conn_id, &self.hdr_key)?;
             self.hdr_key = header_key(s.master_secret());
-            self.fec_cipher = fec_cipher(s.master_secret());
+            self.fec_cipher_tx = fec_cipher(s.master_secret(), true);
+            self.fec_cipher_rx = fec_cipher(s.master_secret(), false);
+            self.fec_salt_tx = fec_salt(s.master_secret(), true);
+            self.fec_salt_rx = fec_salt(s.master_secret(), false);
             r
         };
         if on_tcp {
@@ -1006,7 +1028,10 @@ impl ClientTransport {
             let mut s = self.session.lock().map_err(|_| TransportError::Lock)?;
             s.rekey(&input)?;
             self.hdr_key = header_key(s.master_secret());
-            self.fec_cipher = fec_cipher(s.master_secret());
+            self.fec_cipher_tx = fec_cipher(s.master_secret(), true);
+            self.fec_cipher_rx = fec_cipher(s.master_secret(), false);
+            self.fec_salt_tx = fec_salt(s.master_secret(), true);
+            self.fec_salt_rx = fec_salt(s.master_secret(), false);
         }
         if self.verbose {
             eprintln!("[CLI] rekey: new epoch (0x52)");
@@ -1131,7 +1156,7 @@ impl ClientTransport {
             }
             let xor = fec.get(HEADER_LEN + 16..).ok_or(TransportError::Length)?;
             let hdr = UdpHeader { flags: FLAG_FEC, conn_id: self.conn_id, seq: base };
-            let mut sealed = seal_fec(&self.fec_cipher, hdr, &lens, xor)?;
+            let mut sealed = seal_fec(&self.fec_cipher_tx, &self.fec_salt_tx, hdr, &lens, xor)?;
             let m = header_mask(&self.hdr_key, sealed.get(HEADER_LEN..).unwrap_or_default());
             if let Some(h) = sealed.get_mut(..HEADER_LEN) {
                 apply_mask(h, &m);
@@ -1199,7 +1224,10 @@ impl ClientTransport {
                 };
                 s.rekey(&input)?;
                 self.hdr_key = header_key(s.master_secret());
-                self.fec_cipher = fec_cipher(s.master_secret());
+                self.fec_cipher_tx = fec_cipher(s.master_secret(), true);
+                self.fec_cipher_rx = fec_cipher(s.master_secret(), false);
+                self.fec_salt_tx = fec_salt(s.master_secret(), true);
+                self.fec_salt_rx = fec_salt(s.master_secret(), false);
             }
             self.quality.reset();
             if self.verbose {
@@ -1209,7 +1237,7 @@ impl ClientTransport {
         }
         let recovered = hdr.flags & FLAG_FEC != 0;
         let (seq, ct) = if recovered {
-            let xor = match open_fec(&self.fec_cipher, hdr, payload) {
+            let xor = match open_fec(&self.fec_cipher_rx, &self.fec_salt_rx, hdr, payload) {
                 Ok(v) => v,
                 Err(_) => return Ok(None),
             };
@@ -1502,7 +1530,10 @@ pub struct PeerState {
     pub hdr_key: [u8; 32],
     pub fec: FecDecoder,
     pub fec_enc: FecEncoder,
-    pub fec_cipher: Cipher,
+    pub fec_cipher_tx: Cipher,
+    pub fec_cipher_rx: Cipher,
+    pub fec_salt_tx: [u8; 16],
+    pub fec_salt_rx: [u8; 16],
     pub last_seen: Instant,
 }
 
@@ -1525,12 +1556,30 @@ impl ServerTransport {
     }
     pub fn register(&self, conn_id: u64, addr: SocketAddr, session: Session) {
         let hdr_key = header_key(session.master_secret());
-        let fec_cipher = fec_cipher(session.master_secret());
+        let master = session.master_secret();
+        let fec_cipher_tx = fec_cipher(master, false);
+        let fec_cipher_rx = fec_cipher(master, true);
+        let fec_salt_tx = fec_salt(master, false);
+        let fec_salt_rx = fec_salt(master, true);
         if let Ok(mut idx) = self.key_index.write() {
             idx.entry(key_hint(&hdr_key)).or_default().push(conn_id);
         }
         if let Ok(mut p) = self.peers.write() {
-            p.insert(conn_id, PeerState { addr, session: Arc::new(Mutex::new(session)), hdr_key, fec: FecDecoder::default(), fec_enc: FecEncoder::default(), fec_cipher, last_seen: Instant::now() });
+            p.insert(
+                conn_id,
+                PeerState {
+                    addr,
+                    session: Arc::new(Mutex::new(session)),
+                    hdr_key,
+                    fec: FecDecoder::default(),
+                    fec_enc: FecEncoder::default(),
+                    fec_cipher_tx,
+                    fec_cipher_rx,
+                    fec_salt_tx,
+                    fec_salt_rx,
+                    last_seen: Instant::now(),
+                },
+            );
         }
     }
 
@@ -1565,21 +1614,25 @@ impl ServerTransport {
         };
         if hdr.flags & FLAG_REKEY != 0 {
             let shared = self.session(hdr.conn_id).ok_or(TransportError::Length)?;
-            let (input, new_key, new_fec) = {
+            let (input, new_key, new_fec_tx, new_fec_rx, new_salt_tx, new_salt_rx) = {
                 let mut s = match shared.lock() {
                     Ok(v) => v,
                     Err(_) => return Err(TransportError::Lock),
                 };
                 let input = parse_rekey_frame(hdr.conn_id, hdr.seq, payload, &mut s)?;
                 s.rekey(&input)?;
-                (input, header_key(s.master_secret()), fec_cipher(s.master_secret()))
+                let m = s.master_secret();
+                (input, header_key(m), fec_cipher(m, false), fec_cipher(m, true), fec_salt(m, false), fec_salt(m, true))
             };
             let _ = input;
             if let Ok(mut peers) = self.peers.write()
                 && let Some(p) = peers.get_mut(&hdr.conn_id)
             {
                 p.hdr_key = new_key;
-                p.fec_cipher = new_fec;
+                p.fec_cipher_tx = new_fec_tx;
+                p.fec_cipher_rx = new_fec_rx;
+                p.fec_salt_tx = new_salt_tx;
+                p.fec_salt_rx = new_salt_rx;
                 p.last_seen = Instant::now();
             }
             if let Ok(mut idx) = self.key_index.write() {
@@ -1602,7 +1655,7 @@ impl ServerTransport {
                 peer.fec.prune(hdr.seq.saturating_sub(512 * FEC_GROUP as u64));
             }
             if hdr.flags & FLAG_FEC != 0 {
-                let xor = match open_fec(&peer.fec_cipher, hdr, payload) {
+                let xor = match open_fec(&peer.fec_cipher_rx, &peer.fec_salt_rx, hdr, payload) {
                     Ok(v) => v,
                     Err(_) => return Ok(None),
                 };
@@ -1801,21 +1854,25 @@ impl ServerTransport {
         if !needs {
             return Ok(None);
         }
-        let (mut datagram, input, new_key, new_fec) = {
+        let (mut datagram, input, new_key, new_fec_tx, new_fec_rx, new_salt_tx, new_salt_rx) = {
             let mut s = match shared.lock() {
                 Ok(v) => v,
                 Err(_) => return Err(TransportError::Lock),
             };
             let (dg, input) = rekey_datagram(&mut s, conn_id, &hdr_key)?;
             s.rekey(&input)?;
-            (dg, input, header_key(s.master_secret()), fec_cipher(s.master_secret()))
+            let m = s.master_secret();
+            (dg, input, header_key(m), fec_cipher(m, false), fec_cipher(m, true), fec_salt(m, false), fec_salt(m, true))
         };
         let _ = input;
         if let Ok(mut peers) = self.peers.write()
             && let Some(p) = peers.get_mut(&conn_id)
         {
             p.hdr_key = new_key;
-            p.fec_cipher = new_fec;
+            p.fec_cipher_tx = new_fec_tx;
+            p.fec_cipher_rx = new_fec_rx;
+            p.fec_salt_tx = new_salt_tx;
+            p.fec_salt_rx = new_salt_rx;
         }
         if let Ok(mut idx) = self.key_index.write() {
             idx.entry(key_hint(&new_key)).or_default().push(conn_id);
@@ -1887,7 +1944,7 @@ impl ServerTransport {
         }
         let xor = raw.get(HEADER_LEN + 16..).ok_or(TransportError::Length)?;
         let hdr = UdpHeader { flags: FLAG_FEC, conn_id, seq: base };
-        let mut sealed = seal_fec(&peer.fec_cipher, hdr, &lens, xor)?;
+        let mut sealed = seal_fec(&peer.fec_cipher_tx, &peer.fec_salt_tx, hdr, &lens, xor)?;
         let m = header_mask(&hdr_key, sealed.get(HEADER_LEN..).unwrap_or_default());
         if let Some(h) = sealed.get_mut(..HEADER_LEN) {
             apply_mask(h, &m);
@@ -2747,13 +2804,15 @@ mod tests {
     }
 
     #[test]
-    fn fec_aead_roundtrip() {
-        let c = fec_cipher(&[7u8; 32]);
+    fn fec_cross_direction_must_fail() {
+        let m = [7u8; 32];
         let lens = [8u16; FEC_GROUP];
         let hdr = UdpHeader { flags: FLAG_FEC, conn_id: 1, seq: 0 };
-        let sealed = seal_fec(&c, hdr, &lens, &[0xAAu8; 16]).unwrap_or_else(|_| panic!("seal"));
-        let payload = sealed.get(HEADER_LEN..).unwrap_or_default();
-        assert_eq!(open_fec(&c, hdr, payload).unwrap_or_else(|_| panic!("open")), vec![0xAAu8; 16]);
+        let (tx, rx) = (fec_cipher(&m, true), fec_cipher(&m, false));
+        let (st, sr) = (fec_salt(&m, true), fec_salt(&m, false));
+        let sealed = seal_fec(&tx, &st, hdr, &lens, &[0xAAu8; 16]).unwrap_or_else(|_| panic!("seal"));
+        assert_eq!(open_fec(&tx, &st, hdr, sealed.get(HEADER_LEN..).unwrap_or_default()).unwrap_or_else(|_| panic!("open")), vec![0xAAu8; 16]);
+        assert!(open_fec(&tx, &st, hdr, seal_fec(&rx, &sr, hdr, &lens, &[0xAAu8; 16]).unwrap_or_else(|_| panic!("seal")).get(HEADER_LEN..).unwrap_or_default()).is_err());
     }
 
     #[test]

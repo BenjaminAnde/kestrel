@@ -48,6 +48,10 @@ Every crate starts with `#![forbid(unsafe_code)]`.
 The master secret is derived with context `Kestrel-v2` from
 `X25519_ss || MLKEM_ss || transcript`. Directional keys and nonce salts use contexts
 `Kestrel-v2/c2s`, `Kestrel-v2/s2c`, `Kestrel-v2/salt-c2s`, and `Kestrel-v2/salt-s2c`.
+FEC uses separate directional keys and salts derived with contexts
+`Kestrel-v3/fec-c2s`, `Kestrel-v3/fec-s2c`, `Kestrel-v3/fec-salt-c2s`, and
+`Kestrel-v3/fec-salt-s2c`. A peer always seals with its TX context and opens with
+its RX context, so a key/nonce pair can never be shared across directions.
 Nonces are counter-based; a `KEY + nonce` pair **MUST NOT** repeat. After
 `REKEY_THRESHOLD = 2^20` packets the sender emits an authenticated `0x52` epoch
 change carrying a 32-byte seed; both peers derive the next master as
@@ -253,6 +257,8 @@ late FEC cannot overwrite its lengths or payload. Since Wire v3 every FEC packet
 carries an AEAD tag over `header || lens || xor`; the decoder verifies it before
 ingesting the recovery payload, so unauthenticated packets cannot poison a group.
 FEC is bidirectional: both client and server emit one recovery packet per group.
+The AEAD tag uses the sender's TX key/salt; the receiver verifies with the mirrored
+RX key/salt, so cross-direction forgery fails.
 
 ## 10. UDP ↔ TCP State Machine
 

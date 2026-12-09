@@ -304,6 +304,11 @@ pub struct Session {
 }
 
 impl Session {
+    /// Direction role used for FEC key separation (client = initiator).
+    pub fn is_initiator(&self) -> bool {
+        self.initiator
+    }
+
     pub fn seal(&mut self, aad: &[u8], buf: &mut BytesMut) -> Result<u64, CryptoError> {
         if self.tx_seq == u64::MAX {
             return Err(CryptoError::Nonce);
