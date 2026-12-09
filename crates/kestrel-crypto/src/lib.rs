@@ -215,7 +215,7 @@ pub fn open(cipher: &Cipher, salt: &[u8; 16], seq: u64, aad: &[u8], buf: &mut By
 /// Sliding anti-replay bitmap, 8192 packets with lazy word shifting.
 pub const REPLAY_WINDOW: usize = 8192;
 const REPLAY_WORDS: usize = REPLAY_WINDOW / 64;
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ReplayWindow {
     last: u64,
     bits: [u64; REPLAY_WORDS],
@@ -290,7 +290,7 @@ impl ReplayWindow {
 }
 
 /// Established session with directional keys/salts, replay protection and epochs.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Session {
     master: Zeroizing<[u8; 32]>,
     tx: Cipher,
