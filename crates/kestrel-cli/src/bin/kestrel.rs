@@ -39,6 +39,9 @@ struct Args {
     sni: String,
     #[arg(long)]
     auto_route: bool,
+    /// External watchdog hook: roll back routes left by SIGKILL/OOM.
+    #[arg(long)]
+    cleanup_tun: Option<String>,
     #[arg(long)]
     verbose: bool,
 }
@@ -115,6 +118,10 @@ async fn main() {
         run_panic_undo();
     }));
     let args = Args::parse();
+    if let Some(tun) = args.cleanup_tun.as_deref() {
+        kestrel_cli::cleanup_kill_switch(tun);
+        return;
+    }
     if args.rotate {
         let path = match args.config.as_ref() {
             Some(p) => p,

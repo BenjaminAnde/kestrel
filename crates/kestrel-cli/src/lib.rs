@@ -522,6 +522,7 @@ pub struct RouteGuard {
     sysctl: Vec<(String, String)>,
     nft: bool,
     nft_kill: bool,
+    stamp: Option<String>,
 }
 
 fn undo_args(args: &[&str]) -> Vec<String> {
@@ -534,7 +535,7 @@ fn undo_args(args: &[&str]) -> Vec<String> {
 
 impl RouteGuard {
     pub fn empty() -> Self {
-        Self { undo: Vec::new(), sysctl: Vec::new(), nft: false, nft_kill: false }
+        Self { undo: Vec::new(), sysctl: Vec::new(), nft: false, nft_kill: false, stamp: None }
     }
 
     fn run(args: &[&str]) -> Result<String, String> {
@@ -579,6 +580,12 @@ impl RouteGuard {
         let old = Self::run(&["sysctl", "-q", &key]).unwrap_or_else(|_| "1".into());
         Self::run(&["sysctl", "-qw", &format!("{key}=0")])?;
         register_panic_undo(&["sysctl".into(), "-qw".into(), format!("{key}={old}")]);
+        // SIGKILL/OOM cannot run Drop or a panic hook: an external watchdog
+        // reads this snapshot back with `kestrel --cleanup-tun`.
+        let _ = std::fs::create_dir_all("/run/kestrel");
+        let stamp = format!("/run/kestrel/{tun}.accept_ra");
+        let _ = std::fs::write(&stamp, format!("{key}={old}\n"));
+        self.stamp = Some(stamp);
         self.sysctl.push((key, old));
         // Kill-switch: only loopback, the tunnel and the server may leave.
         let cfg = format!(
@@ -628,6 +635,26 @@ impl RouteGuard {
     }
 }
 
+/// Idempotent kill-switch rollback for paths where Rust destructors cannot
+/// run (`SIGKILL`, OOM-killer). Called by an external watchdog / `ExecStopPost`.
+pub fn cleanup_kill_switch(tun: &str) {
+    let routes = vec![
+        vec!["ip", "route", "del", "0.0.0.0/1", "dev", tun],
+        vec!["ip", "route", "del", "128.0.0.0/1", "dev", tun],
+        vec!["ip", "-6", "route", "del", "::/1", "dev", tun],
+        vec!["ip", "-6", "route", "del", "8000::/1", "dev", tun],
+    ];
+    for args in routes {
+        let _ = Command::new(args[0]).args(&args[1..]).status();
+    }
+    let _ = Command::new("nft").args(["delete", "table", "inet", "kestrel_kill"]).status();
+    let stamp = format!("/run/kestrel/{tun}.accept_ra");
+    if let Ok(kv) = std::fs::read_to_string(&stamp) {
+        let _ = Command::new("sysctl").args(["-qw", kv.trim()]).status();
+        let _ = std::fs::remove_file(&stamp);
+    }
+}
+
 impl Drop for RouteGuard {
     fn drop(&mut self) {
         for cmd in self.undo.iter().rev() {
@@ -635,6 +662,9 @@ impl Drop for RouteGuard {
         }
         for (key, old) in &self.sysctl {
             let _ = Command::new("sysctl").args(["-qw", &format!("{key}={old}")]).status();
+        }
+        if let Some(stamp) = self.stamp.take() {
+            let _ = std::fs::remove_file(stamp);
         }
         if self.nft {
             let _ = Command::new("nft").args(["delete", "table", "inet", "kestrel_nat"]).status();

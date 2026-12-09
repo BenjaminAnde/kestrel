@@ -160,9 +160,37 @@ LimitNOFILE=1048576
 [Install]
 WantedBy=multi-user.target
 EOF
+# Client template: ExecStopPost is the SIGKILL/OOM rollback path that Rust
+# destructors cannot cover (HIGH-01).
+cat >/etc/systemd/system/kestrel@.service <<EOF
+[Unit]
+Description=Kestrel stealth VPN client (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+KillSignal=SIGINT
+ExecStart=${PREFIX}/bin/kestrel --config ${CONF_DIR}/client.toml --auto-route
+ExecStopPost=${PREFIX}/bin/kestrel --cleanup-tun kestrel0
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=${CONF_DIR} /run/kestrel
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
 systemctl daemon-reload
 systemctl enable --now kestreld.service
 log "kestreld.service is active (port ${PORT}/tcp+udp)"
+log "kestrel@.service template installed (ExecStopPost kill-switch cleanup)"
 
 # 6. Ready-to-use client URI.
 printf '\n'
