@@ -84,7 +84,8 @@ jobs:
           key: ${{ matrix.target }}
       - uses: taiki-e/install-action@71d339ebf191fcbc3d49cd04b9484a4261f29975 # v2.62.9
         with:
-          tool: cross,cosign
+          tool: cross
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Install cargo-sbom
         run: cargo install cargo-sbom --locked
       - name: Build release binaries
