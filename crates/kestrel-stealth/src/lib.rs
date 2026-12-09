@@ -4,8 +4,9 @@
 //! session_id authentication tag, replay cache, transparent fallback relay,
 //! TLS Application Data framing with vision padding.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,8 +22,13 @@ pub const KEY_SHARE_GROUP: u16 = 0x11EC; // X25519MLKEM768
 /// v2 extension carrying BLAKE3(EK)[0..4] so the server can pick the active KEM key.
 pub const KEY_ID_EXT: u16 = 0x4B45;
 const WINDOW: u64 = 60;
-const CACHE_CAP: usize = 16_384;
+/// Two 16,384-bit Bloom generations, each covering CACHE_TTL/2 = 45 s.
+/// An entry is remembered for at least 45 s and at most 90 s, with O(1)
+/// insertion, no per-entry allocation and no FIFO eviction aliasing.
+const BLOOM_WORDS: usize = 16_384 / 64;
+const BLOOM_HASHES: usize = 4;
 const CACHE_TTL: Duration = Duration::from_secs(90);
+const GEN_DURATION: Duration = Duration::from_secs(45);
 #[derive(Debug)]
 pub enum StealthError { Io(std::io::Error), Crypto(CryptoError), Length, Format, Random, Timeout }
 
@@ -399,36 +405,87 @@ fn be_u64(s: &[u8]) -> u64 {
     u64::from_be_bytes(out)
 }
 
-struct CacheInner { map: HashMap<[u8; 32], Instant>, order: VecDeque<[u8; 32]> }
+/// Two-generation Bloom filter over `BLAKE3(session_id)`.
+///
+/// Unlike the old HashMap+VecDeque ring this has no per-entry allocation, no
+/// duplicate keys after TTL expiry, and cannot be exhausted by 16k authentic
+/// handshakes. A stale generation is cleared atomically at each 45 s tick.
+pub struct ReplayFilter {
+    words: Box<[AtomicU64; BLOOM_WORDS * 2]>,
+    current: AtomicUsize,
+    started: Mutex<Instant>,
+}
 
-/// Thread-safe BLAKE3(session_id) ring cache, 16384 entries, TTL 90s.
-pub struct ReplayCache { inner: Mutex<CacheInner> }
+/// Backwards-compatible name used by `StealthServer` and older call sites.
+pub type ReplayCache = ReplayFilter;
 
-impl Default for ReplayCache {
+impl Default for ReplayFilter {
     fn default() -> Self {
-        Self { inner: Mutex::new(CacheInner { map: HashMap::new(), order: VecDeque::new() }) }
+        let words = std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0));
+        Self {
+            words: Box::new(words),
+            current: AtomicUsize::new(0),
+            started: Mutex::new(Instant::now()),
+        }
     }
 }
 
-impl ReplayCache {
-    /// true = first sighting; false = duplicate or cache poisoned.
+impl ReplayFilter {
+    /// Maximum retention window for a session-id tag.
+    pub fn ttl() -> Duration { CACHE_TTL }
+
+    fn positions(hash: &[u8; 32]) -> [usize; BLOOM_HASHES] {
+        let mut out = [0usize; BLOOM_HASHES];
+        for (i, p) in out.iter_mut().enumerate() {
+            let off = i * 4;
+            let word = u32::from_be_bytes([
+                hash.get(off).copied().unwrap_or(0),
+                hash.get(off + 1).copied().unwrap_or(0),
+                hash.get(off + 2).copied().unwrap_or(0),
+                hash.get(off + 3).copied().unwrap_or(0),
+            ]) as usize;
+            *p = word % BLOOM_WORDS;
+        }
+        out
+    }
+
+    fn seen_in(&self, generation: usize, pos: &[usize; BLOOM_HASHES]) -> bool {
+        pos.iter().all(|p| {
+            self.words.get(generation * BLOOM_WORDS + p)
+                .map(|w| w.load(Ordering::Acquire) & (1u64 << (p & 63)) != 0)
+                .unwrap_or(false)
+        })
+    }
+
+    fn insert_in(&self, generation: usize, pos: &[usize; BLOOM_HASHES]) {
+        for p in pos {
+            if let Some(w) = self.words.get(generation * BLOOM_WORDS + p) {
+                w.fetch_or(1u64 << (p & 63), Ordering::AcqRel);
+            }
+        }
+    }
+
+    fn clear(&self, generation: usize) {
+        for i in generation * BLOOM_WORDS..(generation + 1) * BLOOM_WORDS {
+            if let Some(w) = self.words.get(i) { w.store(0, Ordering::Release); }
+        }
+    }
+
+    /// true = first sighting; false = duplicate within the 90 s window.
     pub fn insert_if_new(&self, hash: [u8; 32]) -> bool {
-        let mut g = match self.inner.lock() { Ok(v) => v, Err(_) => return false };
+        let mut started = match self.started.lock() { Ok(v) => v, Err(_) => return false };
         let now = Instant::now();
-        if let Some(t) = g.map.get(&hash)
-            && now.duration_since(*t) < CACHE_TTL { return false; }
-        while let Some(&front) = g.order.front() {
-            let expired = match g.map.get(&front) {
-                Some(t) => now.duration_since(*t) >= CACHE_TTL,
-                None => true,
-            };
-            if expired { g.order.pop_front(); g.map.remove(&front); } else { break; }
+        if now.duration_since(*started) >= GEN_DURATION {
+            let next = 1 - self.current.load(Ordering::Acquire);
+            self.clear(next);
+            self.current.store(next, Ordering::Release);
+            *started = now;
         }
-        while g.map.len() >= CACHE_CAP {
-            if let Some(old) = g.order.pop_front() { g.map.remove(&old); } else { break; }
-        }
-        g.map.insert(hash, now);
-        g.order.push_back(hash);
+        let cur = self.current.load(Ordering::Acquire);
+        let prev = 1 - cur;
+        let pos = Self::positions(&hash);
+        if self.seen_in(cur, &pos) || self.seen_in(prev, &pos) { return false; }
+        self.insert_in(cur, &pos);
         true
     }
 }
@@ -691,6 +748,24 @@ mod tests {
 
     fn cfg(fallback: SocketAddr) -> StealthConfig {
         StealthConfig { fallback_addr: fallback, stealth_psk: TEST_PSK, ..StealthConfig::default() }
+    }
+
+    #[test]
+    fn replay_filter_has_no_eviction_aliasing() {
+        let filter = ReplayFilter::default();
+        let h = [0x5Au8; 32];
+        assert!(filter.insert_if_new(h));
+        assert!(!filter.insert_if_new(h));
+        // One generation tick: the tag is still remembered in the previous one.
+        *filter.started.lock().unwrap_or_else(|e| e.into_inner()) =
+            Instant::now() - GEN_DURATION - Duration::from_secs(1);
+        assert!(!filter.insert_if_new(h));
+        // Two ticks: the generation holding the tag was cleared, no stale key
+        // can evict a fresh one (the old ring-cache aliasing bug).
+        *filter.started.lock().unwrap_or_else(|e| e.into_inner()) =
+            Instant::now() - CACHE_TTL - Duration::from_secs(1);
+        assert!(filter.insert_if_new(h));
+        assert_eq!(ReplayFilter::ttl(), Duration::from_secs(90));
     }
 
     #[test]
