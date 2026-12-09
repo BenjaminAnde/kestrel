@@ -49,7 +49,7 @@ async fn forged_replay_seq_does_not_poison_the_session() {
     let srv_addr = ok(srv.socket().local_addr());
     let cid = 0xC0FFEEu64;
     let hkey = header_key(client_s.master_secret());
-    srv.register(cid, srv_addr, server_s);
+    let _ = srv.register(cid, srv_addr, server_s);
     let mut client = ok(ClientTransport::new(addr("127.0.0.1:0"), srv_addr, srv_addr, cid, client_s, None));
 
     ok(client.send(b"legit").await);
@@ -82,7 +82,7 @@ async fn pong_in_tcp_fallback_restores_udp_without_blocking() {
     let srv = ok(ServerTransport::new(addr("127.0.0.1:0")));
     let srv_addr = ok(srv.socket().local_addr());
     let cid = 0x5152u64;
-    srv.register(cid, srv_addr, server_s);
+    let _ = srv.register(cid, srv_addr, server_s);
     let mut c = ok(ClientTransport::new(addr("127.0.0.1:0"), srv_addr, srv_addr, cid, client_s, None));
     c.set_verbose(true);
     let listener = ok(TcpListener::bind(addr("127.0.0.1:0")).await);
@@ -134,7 +134,7 @@ async fn forged_probe_is_never_answered() {
         let srv_addr = ok(srv.socket().local_addr());
         let cid = 0x5150u64;
         let hkey = header_key(server_s.master_secret());
-        srv.register(cid, srv_addr, server_s);
+        let _ = srv.register(cid, srv_addr, server_s);
 
         let attacker = ok(UdpSocket::bind(addr("127.0.0.1:0")).await);
         let from = ok(attacker.local_addr());

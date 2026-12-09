@@ -420,7 +420,10 @@ async fn main() {
             // Register before writing so an interrupted handshake is already
             // owned by the idle reaper and its address/IP cannot leak.
             if let Ok(addr) = stream.peer_addr() {
-                t.lock().await.register(cid, addr, sess);
+                if let Err(e) = t.lock().await.register(cid, addr, sess) {
+                    eprintln!("peer register: {e:?}");
+                    return;
+                }
                 res.committed = true;
             }
             a.add_host(IpAddr::V4(ip), cid);

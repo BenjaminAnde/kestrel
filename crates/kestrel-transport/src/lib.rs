@@ -176,10 +176,10 @@ pub fn apply_mask(hdr: &mut [u8], mask: &[u8; HEADER_LEN]) {
 
 /// Wire v3: FEC packets carry an AEAD tag over `header || lens || xor`, so an
 /// unauthenticated on-path packet can no longer poison a recovery group.
-fn fec_cipher(master: &[u8; 32], initiator: bool) -> Cipher {
+fn fec_cipher(master: &[u8; 32], initiator: bool) -> Result<Cipher, TransportError> {
     let ctx = if initiator { "Kestrel-v3/fec-c2s" } else { "Kestrel-v3/fec-s2c" };
     let key = blake3::derive_key(ctx, master);
-    Cipher::new(&key).unwrap_or_else(|_| Cipher::new(&[0u8; 32]).unwrap_or_else(|_| unreachable!()))
+    Ok(Cipher::new(&key)?)
 }
 
 fn fec_salt(master: &[u8; 32], initiator: bool) -> [u8; 16] {
@@ -840,8 +840,8 @@ impl ClientTransport {
         buffer.resize(BUF_SIZE, 0);
         let hdr_key = header_key(session.master_secret());
         let master = session.master_secret();
-        let fec_cipher_tx = fec_cipher(master, session.is_initiator());
-        let fec_cipher_rx = fec_cipher(master, !session.is_initiator());
+        let fec_cipher_tx = fec_cipher(master, session.is_initiator())?;
+        let fec_cipher_rx = fec_cipher(master, !session.is_initiator())?;
         let fec_salt_tx = fec_salt(master, session.is_initiator());
         let fec_salt_rx = fec_salt(master, !session.is_initiator());
         Ok(Self {
@@ -1032,8 +1032,8 @@ impl ClientTransport {
             let mut s = self.session.lock().map_err(|_| TransportError::Lock)?;
             s.rekey(&input)?;
             self.hdr_key = header_key(s.master_secret());
-            self.fec_cipher_tx = fec_cipher(s.master_secret(), true);
-            self.fec_cipher_rx = fec_cipher(s.master_secret(), false);
+            self.fec_cipher_tx = fec_cipher(s.master_secret(), true)?;
+            self.fec_cipher_rx = fec_cipher(s.master_secret(), false)?;
             self.fec_salt_tx = fec_salt(s.master_secret(), true);
             self.fec_salt_rx = fec_salt(s.master_secret(), false);
         }
@@ -1228,8 +1228,8 @@ impl ClientTransport {
                 };
                 s.rekey(&input)?;
                 self.hdr_key = header_key(s.master_secret());
-                self.fec_cipher_tx = fec_cipher(s.master_secret(), true);
-                self.fec_cipher_rx = fec_cipher(s.master_secret(), false);
+                self.fec_cipher_tx = fec_cipher(s.master_secret(), true)?;
+                self.fec_cipher_rx = fec_cipher(s.master_secret(), false)?;
                 self.fec_salt_tx = fec_salt(s.master_secret(), true);
                 self.fec_salt_rx = fec_salt(s.master_secret(), false);
             }
@@ -1572,11 +1572,11 @@ impl ServerTransport {
         let std: std::net::UdpSocket = s.into();
         Ok(Self { peers: Arc::new(RwLock::new(HashMap::new())), key_index: RwLock::new(HashMap::new()), socket: Arc::new(UdpSocket::from_std(std)?), probe_replies: Mutex::new(HashMap::new()) })
     }
-    pub fn register(&self, conn_id: u64, addr: SocketAddr, session: Session) {
+    pub fn register(&self, conn_id: u64, addr: SocketAddr, session: Session) -> Result<(), TransportError> {
         let hdr_key = header_key(session.master_secret());
         let master = session.master_secret();
-        let fec_cipher_tx = fec_cipher(master, false);
-        let fec_cipher_rx = fec_cipher(master, true);
+        let fec_cipher_tx = fec_cipher(master, false)?;
+        let fec_cipher_rx = fec_cipher(master, true)?;
         let fec_salt_tx = fec_salt(master, false);
         let fec_salt_rx = fec_salt(master, true);
         if let Ok(mut idx) = self.key_index.write() {
@@ -1599,6 +1599,7 @@ impl ServerTransport {
                 },
             );
         }
+        Ok(())
     }
 
     /// Unmask with each peer's own session key: a single global key cannot work
@@ -1640,7 +1641,7 @@ impl ServerTransport {
                 let input = parse_rekey_frame(hdr.conn_id, hdr.seq, payload, &mut s)?;
                 s.rekey(&input)?;
                 let m = s.master_secret();
-                (input, header_key(m), fec_cipher(m, false), fec_cipher(m, true), fec_salt(m, false), fec_salt(m, true))
+                (input, header_key(m), fec_cipher(m, false)?, fec_cipher(m, true)?, fec_salt(m, false), fec_salt(m, true))
             };
             let _ = input;
             if let Ok(mut peers) = self.peers.write()
@@ -1904,7 +1905,7 @@ impl ServerTransport {
             let (dg, input) = rekey_datagram(&mut s, conn_id, &hdr_key)?;
             s.rekey(&input)?;
             let m = s.master_secret();
-            (dg, input, header_key(m), fec_cipher(m, false), fec_cipher(m, true), fec_salt(m, false), fec_salt(m, true))
+            (dg, input, header_key(m), fec_cipher(m, false)?, fec_cipher(m, true)?, fec_salt(m, false), fec_salt(m, true))
         };
         let _ = input;
         if let Ok(mut peers) = self.peers.write()
@@ -2131,7 +2132,7 @@ mod tests {
         let srv = ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())).unwrap_or_else(|_| panic!("bind"));
         let sid = ok(srv.socket.local_addr());
         let cid: u64 = 0x1122334455667788;
-        srv.register(cid, sid, server_s);
+        let _ = srv.register(cid, sid, server_s);
         let client = ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), sid, sid, cid, client_s, None).unwrap_or_else(|_| panic!("client"));
         let p0 = client.active_port();
         let mut c = client;
@@ -2167,8 +2168,8 @@ mod tests {
             Ok(v) => v,
             Err(e) => panic!("{e:?}"),
         };
-        srv.register(1, srv.socket().local_addr().unwrap_or_else(|_| unreachable!()), a_srv);
-        srv.register(2, srv.socket().local_addr().unwrap_or_else(|_| unreachable!()), b_srv);
+        let _ = srv.register(1, srv.socket().local_addr().unwrap_or_else(|_| unreachable!()), a_srv);
+        let _ = srv.register(2, srv.socket().local_addr().unwrap_or_else(|_| unreachable!()), b_srv);
         if let Ok(mut peers) = srv.peers.write() {
             if let Some(a) = peers.get_mut(&1) {
                 let _ = a.fec.on_fec(0, [8u16; FEC_GROUP], &[1u8; 8]);
@@ -2204,7 +2205,7 @@ mod tests {
             Some(v) => v,
             None => panic!("local addr"),
         };
-        srv.register(cid, c_addr, server_s);
+        let _ = srv.register(cid, c_addr, server_s);
         assert!(c.recv_once().await.is_none());
         ok(srv.send(cid, b"once!").await);
         let got = match c.recv_once().await {
@@ -2230,7 +2231,7 @@ mod tests {
         let (mut client_s, server_s, _) = pair();
         let srv = ok(ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())));
         let cid = 0x1234u64;
-        srv.register(cid, "127.0.0.1:1".parse().unwrap_or_else(|_| unreachable!()), server_s);
+        let _ = srv.register(cid, "127.0.0.1:1".parse().unwrap_or_else(|_| unreachable!()), server_s);
         let hkey = ok(srv.peers.read()).get(&cid).map(|v| v.hdr_key).unwrap_or([0; 32]);
         if let Some(p) = ok(srv.peers.write()).get_mut(&cid) {
             p.last_seen = Instant::now() - Duration::from_secs(200);
@@ -2294,7 +2295,7 @@ mod tests {
             Some(v) => v,
             None => panic!("local"),
         };
-        srv.register(cid, c_addr, server_s);
+        let _ = srv.register(cid, c_addr, server_s);
         // Simulate a 60 s TCP fallback: the cached slot is long expired.
         c.hopper.slot = 0;
         c.hopper.active = 2; // a hop changed the active index during fallback
@@ -2500,7 +2501,7 @@ mod tests {
             Err(e) => panic!("{e:?}"),
         };
         let cid = 0xC1C2C3C4C5C6C7C8u64;
-        srv.register(cid, srv_addr, server_s);
+        let _ = srv.register(cid, srv_addr, server_s);
         let hkey = header_key(client_s.master_secret());
         let mut c = match ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), srv_addr, srv_addr, cid, client_s, None) {
             Ok(v) => v,
@@ -2538,7 +2539,7 @@ mod tests {
         };
         let cid = 0x5151u64;
         let hkey = header_key(server_s.master_secret());
-        srv.register(cid, addr, server_s);
+        let _ = srv.register(cid, addr, server_s);
         let mut raw = vec![0u8; HEADER_LEN + 16];
         ok(write_header(&mut raw, UdpHeader { flags: FLAG_PROBE, conn_id: cid, seq: u64::MAX }));
         mask_raw(&mut raw, &hkey);
@@ -2559,7 +2560,7 @@ mod tests {
         };
         let cid = 0x1234567887654321u64;
         let stale: SocketAddr = "127.0.0.1:40000".parse().unwrap_or_else(|_| unreachable!());
-        srv.register(cid, stale, server_s);
+        let _ = srv.register(cid, stale, server_s);
         let hkey = header_key(client_s.master_secret());
         let c = match ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), srv_addr, srv_addr, cid, client_s, None) {
             Ok(v) => v,
@@ -2660,8 +2661,8 @@ mod tests {
             Ok(v) => v,
             Err(e) => panic!("{e:?}"),
         };
-        srv.register(ca, srv_addr, a_srv_s);
-        srv.register(cb, srv_addr, b_srv_s);
+        let _ = srv.register(ca, srv_addr, a_srv_s);
+        let _ = srv.register(cb, srv_addr, b_srv_s);
         let srv = Arc::new(tokio::sync::Mutex::new(srv));
         let mut a = match ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), srv_addr, srv_addr, ca, a_s, None) {
             Ok(v) => v,
@@ -2806,7 +2807,7 @@ mod tests {
             Err(e) => panic!("{e:?}"),
         };
         let _ = sink.set_nonblocking(true);
-        srv.register(cid, sink_addr, server_s);
+        let _ = srv.register(cid, sink_addr, server_s);
         let hkey = header_key(client_s.master_secret());
         let mut c = match ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), sink_addr, sink_addr, cid, client_s, None) {
             Ok(v) => v,
@@ -2838,7 +2839,7 @@ mod tests {
         let cid = 0xABCDEFu64;
         let addr: SocketAddr = "127.0.0.1:4242".parse().unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 4242)));
         let st = ServerTransport::new(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap_or_else(|_| panic!("server transport"));
-        st.register(cid, addr, server);
+        let _ = st.register(cid, addr, server);
         let old_key = st.peers.read().map(|p| p.get(&cid).map(|v| v.hdr_key).unwrap_or([0; 32])).unwrap_or([0; 32]);
         client.set_tx_seq(REKEY_THRESHOLD);
         let (mut dg, input) = rekey_datagram(&mut client, cid, &old_key).unwrap_or_else(|_| panic!("rekey datagram"));
@@ -2855,7 +2856,7 @@ mod tests {
         let m = [7u8; 32];
         let lens = [8u16; FEC_GROUP];
         let hdr = UdpHeader { flags: FLAG_FEC, conn_id: 1, seq: 0 };
-        let (tx, rx) = (fec_cipher(&m, true), fec_cipher(&m, false));
+        let (tx, rx) = (fec_cipher(&m, true).unwrap_or_else(|_| unreachable!()), fec_cipher(&m, false).unwrap_or_else(|_| unreachable!()));
         let (st, sr) = (fec_salt(&m, true), fec_salt(&m, false));
         let sealed = seal_fec(&tx, &st, hdr, &lens, &[0xAAu8; 16]).unwrap_or_else(|_| panic!("seal"));
         assert_eq!(open_fec(&tx, &st, hdr, sealed.get(HEADER_LEN..).unwrap_or_default()).unwrap_or_else(|_| panic!("open")), vec![0xAAu8; 16]);
