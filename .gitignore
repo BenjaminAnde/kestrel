@@ -34,3 +34,4 @@ Thumbs.db
 # Local env
 .env
 .env.local
+fuzz/Cargo.lock
