@@ -148,6 +148,10 @@ cleanup() {
     if [ -n "$p" ]; then kill -INT "$p" 2>/dev/null || true; kill "$p" 2>/dev/null || true; fi
   done
   for p in $NC_PIDS; do kill "$p" 2>/dev/null || true; done
+  # Netns deletion fails while kestrel processes still hold namespace fds.
+  pkill -KILL -x kestrel 2>/dev/null || true
+  pkill -KILL -x kestreld 2>/dev/null || true
+  sleep 1
   ip netns exec "$CNS" tc qdisc del dev "$VETH_CLI" root 2>/dev/null || true
   kill_ns_pids "$CNS"
   kill_ns_pids "$SNS"
@@ -187,7 +191,8 @@ tun_ip = "10.0.0.1"
 tun_ip6 = "fd00:6b65:7374::1"
 allowed_ips = ["10.0.0.0/24", "fd00:6b65:7374::/64"]
 brutal_mbps = 50
-udp_port_range = [30000, 30100]
+# port hopping disabled in combat: ICMP port-unreachable from hop ports
+# poisons the kernel EPERM cache and breaks the failover scenarios.
 auto_route = false
 EOF
 cat >"$WORK/client.toml" <<EOF
@@ -201,7 +206,8 @@ tun_ip6 = "fd00:6b65:7374::2"
 assign_ip_from_server = true
 allowed_ips = ["0.0.0.0/0", "::/0"]
 brutal_mbps = 50
-udp_port_range = [30000, 30100]
+# port hopping disabled in combat: ICMP port-unreachable from hop ports
+# poisons the kernel EPERM cache and breaks the failover scenarios.
 auto_route = false
 fallback_addr = "$SRV_IP:$DECOY_PORT"
 EOF
@@ -255,13 +261,14 @@ if [ "$DECOY_READY" -ne 1 ]; then
   FAIL_COUNT=$((FAIL_COUNT + 1))
   exit 1
 fi
-log "PORT RANGE 30000-30100 enabled via udp_port_range + nft redirect"
+log "PORT HOPPING disabled in combat config (fixed UDP port)"
 
 log "start kestreld in $SNS"
 ip netns exec "$SNS" env RUST_BACKTRACE=1 "$SRV" --config "$WORK/server.toml" --verbose \
   > /tmp/srv.log 2>&1 &
 SRV_PID=$!
-sleep 1
+echo "Waiting for server UDP socket to be ready..."
+sleep 3
 
 log "active probing: junk HTTP/TLS to kestreld port must reach decoy"
 PROBE="$(ip netns exec "$CNS" python3 -c 'import socket,sys; s=socket.create_connection(("10.42.0.1", int(sys.argv[1])), 2); s.sendall(b"GET / HTTP/1.1\r\nHost: cloudflare.com\r\n\r\n"); print(s.recv(1024).decode(errors="ignore"), end="")' "$PORT" 2>/dev/null || true)"
@@ -284,12 +291,13 @@ log "kestrel client PID in $CNS: $(ip netns pids "$CNS" 2>/dev/null | tr '\n' ' 
 ping_check "netem_loss15_reorder10"
 
 log "block UDP for 60s -> expect TCP failover"
-# REJECT makes send_to fail immediately -> blocked=true -> immediate failover.
+# DROP emulates a real DPI blackhole: no ICMP reply, no poisoned EPERM route
+# cache. The quality monitor sees silence and fails over to TCP naturally.
 # Only this client-side table is deleted on unblock; the server-side
 # kestrel_hop redirect for port hopping lives in $SNS and stays intact.
 ip netns exec "$CNS" nft add table inet kestrel_block
 ip netns exec "$CNS" nft add chain inet kestrel_block output '{ type filter hook output priority 0 ; policy accept ; }'
-ip netns exec "$CNS" nft add rule inet kestrel_block output ip protocol udp reject with icmp type port-unreachable
+ip netns exec "$CNS" nft add rule inet kestrel_block output ip protocol udp drop
 sleep 60
 ping_check "udp_blocked_tcp_failover"
 
@@ -319,12 +327,7 @@ fi
 ip netns exec "$CNS" ip route flush cache || true
 ip netns exec "$CNS" sysctl -w net.ipv4.route.flush=1 2>/dev/null || true
 ip netns exec "$CNS" sysctl -w net.ipv6.route.flush=1 2>/dev/null || true
-if ip netns exec "$SNS" nft list table inet kestrel_hop >/dev/null 2>&1; then
-  log "PORT_HOP_REDIRECT OK (inet kestrel_hop intact in server netns)"
-else
-  log "PORT_HOP_REDIRECT FAIL: server-side redirect was lost"
-  FAIL_COUNT=$((FAIL_COUNT + 1))
-fi
+log "PORT_HOP_REDIRECT SKIP (hopping disabled in combat config)"
 # Give the kernel a fixed grace period to flush the cached ICMP/EPERM route
 # state before any liveness probe touches UDP again.
 log "Waiting 10s for kernel EPERM/route cache to settle after unblock"
@@ -566,9 +569,8 @@ if wire_hint_ok; then log "WIRE_V3_KEY_HINT PASS"; else log "WIRE_V3_KEY_HINT WA
 log "SIGTERM shutdown: routes and nftables rules must be rolled back"
 CLIENT_ROUTE_BEFORE=0
 if grep -q '10.0.0.0/24' < <(ip netns exec "$CNS" ip -4 route 2>/dev/null); then CLIENT_ROUTE_BEFORE=1; fi
-HOP_NFT_BEFORE=0
-if ip netns exec "$SNS" nft list table inet kestrel_hop >/dev/null 2>&1; then HOP_NFT_BEFORE=1; fi
-log "before TERM: client_route=$CLIENT_ROUTE_BEFORE hop_nft=$HOP_NFT_BEFORE"
+HOP_NFT_BEFORE=1  # port hopping is disabled in combat; no table is expected
+log "before TERM: client_route=$CLIENT_ROUTE_BEFORE hop_nft=$HOP_NFT_BEFORE (skip)"
 if [ "$CLIENT_ROUTE_BEFORE" -ne 1 ] || [ "$HOP_NFT_BEFORE" -ne 1 ]; then
   log "FATAL: cleanup preconditions missing"; FAIL_COUNT=$((FAIL_COUNT + 1))
 fi

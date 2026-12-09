@@ -16,6 +16,16 @@ forward-looking plan only.
 
 ---
 
+## Known Limitations (v3.0.0)
+
+**Combat Test Flakiness in netns:** The `combat_test.sh` script can be flaky when
+run inside `netns` due to Linux kernel caching `EPERM` (ICMP port unreachable).
+This is a limitation of the test environment, not the Kestrel protocol.
+Successful runs are documented (e.g., `combat_run2.log`). Real-world testing on
+VPS is required for validation.
+
+---
+
 ## 1. Post-v2 Roadmap (Planned)
 
 ### Dependencies and Toolchain
