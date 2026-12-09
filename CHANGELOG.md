@@ -6,6 +6,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v3.0.0
 
 ## [Unreleased]
 
+## [3.0.2] - 2026-12-10
+
+Post-audit hardening and data-plane optimization (not yet tagged).
+
+### Fixed
+
+- **HIGH-01 residual:** `kestreld::die()` now calls `run_panic_undo()` before
+  `process::exit`, so a failed `TcpListener::bind()` after `apply_server()`
+  no longer leaks forwarding/nft rules.
+
+### Changed
+
+- Safe cleanup and test deduplication; the root `tests/audit_v301.rs` moved to
+  `crates/kestrel-cli/tests/` so `check_loc.sh` counts it honestly.
+- Enabled `zeroize` features for `aes-gcm` and `chacha20poly1305`, matching the
+  key-wiping guarantee in the docs.
+- Data plane: stack-based AEAD tags, stack-based data AAD, borrowed ciphertext
+  on receive, single-allocation downlink datagrams, cached `hdr_hint` and a
+  shared `KeyMaterial` constructor. No allocation or hash on the hot path where
+  it can be avoided.
+
 ## [3.0.1] - 2026-12-10
 
 Audit-response release: all CRITICAL, HIGH and MEDIUM findings from
@@ -79,7 +100,8 @@ First public release.
 - IPv4/IPv6 dual stack and `--auto-route` with rollback on exit.
 - One-line server installer and `kestrel://` connection URIs.
 
-[Unreleased]: https://github.com/BenjaminAnde/kestrel/compare/v3.0.1...HEAD
+[Unreleased]: https://github.com/BenjaminAnde/kestrel/compare/v3.0.2...HEAD
+[3.0.2]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.0.2
 [3.0.1]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.0.1
 [3.0.0]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.0.0
 [1.1.4]: https://github.com/BenjaminAnde/kestrel/releases/tag/v1.1.4
