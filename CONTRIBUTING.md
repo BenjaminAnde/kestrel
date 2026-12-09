@@ -29,8 +29,12 @@ CI enforces two Rust-only budgets with `scripts/check_loc.sh` (see `.tokei.toml`
 - **Test Rust LoC <= 2,000** — in-file test modules, `crates/*/tests/*.rs`, `fuzz/fuzz_targets/*.rs`.
 
 Non-Rust files (docs, YAML, shell) are not counted. Tests and fuzz targets no longer
-consume production headroom. Prefer deleting or simplifying over adding, but the
-wire-v2 headroom is now real (~1,900 lines).
+consume production headroom. `cargo fmt --all -- --check` is enforced since v3.0.0
+(rustfmt is applied to the whole workspace). Prefer deleting or simplifying over
+adding; check the remaining headroom with `bash scripts/check_loc.sh` before a PR.
+
+Security-critical changes under `crates/kestrel-crypto/` require review per
+`.github/CODEOWNERS`. See `RELEASE.md` for the publication checklist.
 
 ## Code rules
 

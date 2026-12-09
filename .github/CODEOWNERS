@@ -1,0 +1,4 @@
+# Crypto is security-critical: require review from the maintainer.
+/crates/kestrel-crypto/     @BenjaminAnde
+/crates/kestrel-stealth/    @BenjaminAnde
+/scripts/create_audit_package.sh @BenjaminAnde

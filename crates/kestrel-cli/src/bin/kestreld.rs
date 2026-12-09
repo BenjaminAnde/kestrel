@@ -10,53 +10,61 @@ use std::time::{Duration, Instant};
 use bytes::BytesMut;
 use clap::Parser;
 use kestrel_cli::{
-    blocked_packet, build_allowed, build_key_set, cid_tag, decode_psk, load_server,
-    make_assign_frame, IpReservation, stealth_config, terminated, RouteGuard,
+    IpReservation, RouteGuard, blocked_packet, build_allowed, build_key_set, cid_tag, decode_psk, load_server, make_assign_frame, register_panic_undo, run_panic_undo, stealth_config, terminated,
 };
 use kestrel_crypto::alloc;
+use kestrel_transport::{ServerTransport, TcpMsg, migrate_aad, spawn_tcp_reader, write_tcp_frame};
 use kestrel_tun::OsTun;
-use kestrel_transport::{
-    migrate_aad, spawn_tcp_reader, write_tcp_frame, ServerTransport, TcpMsg,
-};
 use tokio::io::AsyncWriteExt;
-use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::TcpListener;
-use tokio::signal::unix::{signal, SignalKind};
+use tokio::net::tcp::OwnedWriteHalf;
+use tokio::signal::unix::{SignalKind, signal};
 
 const PEER_TTL: Duration = Duration::from_secs(180);
 
-struct NftGuard { table: &'static str }
+struct NftGuard {
+    table: &'static str,
+}
 impl NftGuard {
     fn apply(table: &'static str, config: &str) -> Result<Self, String> {
-        let mut child = Command::new("nft").args(["-f", "-"]).stdin(Stdio::piped()).spawn()
-            .map_err(|e| e.to_string())?;
-        if let Some(mut stdin) = child.stdin.take() { let _ = stdin.write_all(config.as_bytes()); }
+        let mut child = Command::new("nft").args(["-f", "-"]).stdin(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(config.as_bytes());
+        }
         let status = child.wait().map_err(|e| e.to_string())?;
-        if !status.success() { return Err(format!("nft -f failed for {table}")); }
+        if !status.success() {
+            return Err(format!("nft -f failed for {table}"));
+        }
+        register_panic_undo(&["nft".to_string(), "delete".to_string(), "table".to_string(), "inet".to_string(), table.to_string()]);
         Ok(Self { table })
     }
     fn hop(base_port: u16, range: [u16; 2]) -> Result<Self, String> {
         let lo = range[0].min(range[1]);
         let hi = range[0].max(range[1]);
-        let config = format!(
-            "table inet kestrel_hop {{\n  chain prerouting {{\n    type nat hook prerouting priority -100 ;\n    udp dport {}-{} redirect to :{}\n  }}\n}}\n",
-            lo, hi, base_port
-        );
+        let config = format!("table inet kestrel_hop {{\n  chain prerouting {{\n    type nat hook prerouting priority -100 ;\n    udp dport {}-{} redirect to :{}\n  }}\n}}\n", lo, hi, base_port);
         Self::apply("kestrel_hop", &config)
     }
 }
 impl Drop for NftGuard {
-    fn drop(&mut self) { let _ = Command::new("nft").args(["delete", "table", "inet", self.table]).status(); }
+    fn drop(&mut self) {
+        let _ = Command::new("nft").args(["delete", "table", "inet", self.table]).status();
+    }
 }
 
 #[derive(Parser)]
 struct Args {
-    #[arg(long, default_value = "server.toml")] config: String,
-    #[arg(long)] auto_route: bool,
-    #[arg(long)] verbose: bool,
+    #[arg(long, default_value = "server.toml")]
+    config: String,
+    #[arg(long)]
+    auto_route: bool,
+    #[arg(long)]
+    verbose: bool,
 }
 
-fn die<E: std::fmt::Debug>(e: E) -> ! { eprintln!("kestreld: {e:?}"); std::process::exit(1) }
+fn die<E: std::fmt::Debug>(e: E) -> ! {
+    eprintln!("kestreld: {e:?}");
+    std::process::exit(1)
+}
 
 fn random_conn_id() -> Result<u64, String> {
     let mut b = [0u8; 8];
@@ -73,7 +81,9 @@ fn alloc_ip(base: Ipv4Addr, used: &HashMap<Ipv4Addr, u64>) -> Option<Ipv4Addr> {
     let oct = base.octets();
     for last in 2u8..=254 {
         let ip = Ipv4Addr::new(oct[0], oct[1], oct[2], last);
-        if !used.contains_key(&ip) { return Some(ip); }
+        if !used.contains_key(&ip) {
+            return Some(ip);
+        }
     }
     None
 }
@@ -82,27 +92,70 @@ fn alloc_ip(base: Ipv4Addr, used: &HashMap<Ipv4Addr, u64>) -> Option<Ipv4Addr> {
 async fn main() {
     let args = Args::parse();
     let verbose = args.verbose;
+    std::panic::set_hook(Box::new(|info| {
+        eprintln!("kestreld panic: {info}");
+        run_panic_undo();
+    }));
 
-    let mut cfg = match load_server(&args.config) { Ok(v) => v, Err(e) => die(e) };
-    if args.auto_route { cfg.auto_route = true; }
-    let bind: std::net::SocketAddr = match cfg.listen.parse() { Ok(v) => v, Err(e) => die(e) };
+    let mut cfg = match load_server(&args.config) {
+        Ok(v) => v,
+        Err(e) => die(e),
+    };
+    if args.auto_route {
+        cfg.auto_route = true;
+    }
+    let bind: std::net::SocketAddr = match cfg.listen.parse() {
+        Ok(v) => v,
+        Err(e) => die(e),
+    };
 
-    let keys = match build_key_set(&cfg) { Ok(v) => v, Err(e) => die(e) };
-    let base_ip = match cfg.tun_ip.parse::<Ipv4Addr>() { Ok(v) => v, Err(e) => die(e) };
-    let base_ip6 = match cfg.tun_ip6.parse::<Ipv6Addr>() { Ok(v) => v, Err(e) => die(e) };
+    let keys = match build_key_set(&cfg) {
+        Ok(v) => v,
+        Err(e) => die(e),
+    };
+    let base_ip = match cfg.tun_ip.parse::<Ipv4Addr>() {
+        Ok(v) => v,
+        Err(e) => die(e),
+    };
+    let base_ip6 = match cfg.tun_ip6.parse::<Ipv6Addr>() {
+        Ok(v) => v,
+        Err(e) => die(e),
+    };
     let mut stealth_cfg = stealth_config(&cfg.sni, &cfg.fallback_addr);
-    stealth_cfg.stealth_psk = match decode_psk(&cfg.stealth_psk) { Some(v) => v, None => die("bad stealth_psk") };
+    stealth_cfg.stealth_psk = match decode_psk(&cfg.stealth_psk) {
+        Some(v) => v,
+        None => die("bad stealth_psk"),
+    };
     let stealth = Arc::new(kestrel_stealth::StealthServer::new(keys, stealth_cfg));
-    let server_transport = match ServerTransport::new(bind) { Ok(v) => v, Err(e) => die(e) };
+    let server_transport = match ServerTransport::new(bind) {
+        Ok(v) => v,
+        Err(e) => die(e),
+    };
     let transport = Arc::new(tokio::sync::Mutex::new(server_transport));
     let _hop_nft = match cfg.udp_port_range {
-        Some(r) => match NftGuard::hop(bind.port(), r) { Ok(g) => Some(g), Err(e) => { eprintln!("nft port hop: {e}"); None } },
+        Some(r) => match NftGuard::hop(bind.port(), r) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                eprintln!("nft port hop: {e}");
+                None
+            }
+        },
         None => None,
     };
-    let allowed = Arc::new(match build_allowed(&cfg.allowed_ips, 0) { Ok(v) => v, Err(e) => die(e) });
-    let device = match OsTun::create_with_addr(&cfg.tun_name, &cfg.tun_ip) { Ok(v) => v, Err(e) => die(e) };
-    if let Err(e) = device.reconfigure_v6(base_ip6) { die(e); }
-    if let Err(e) = device.add_routes(&cfg.allowed_ips) { die(e); }
+    let allowed = Arc::new(match build_allowed(&cfg.allowed_ips, 0) {
+        Ok(v) => v,
+        Err(e) => die(e),
+    });
+    let device = match OsTun::create_with_addr(&cfg.tun_name, &cfg.tun_ip) {
+        Ok(v) => v,
+        Err(e) => die(e),
+    };
+    if let Err(e) = device.reconfigure_v6(base_ip6) {
+        die(e);
+    }
+    if let Err(e) = device.add_routes(&cfg.allowed_ips) {
+        die(e);
+    }
     let tun = Arc::new(device);
     let assigned: Arc<Mutex<HashMap<Ipv4Addr, u64>>> = Arc::new(Mutex::new(HashMap::new()));
     type Writer = Arc<tokio::sync::Mutex<OwnedWriteHalf>>;
@@ -120,7 +173,10 @@ async fn main() {
             b.resize(2048, 0);
             let sock = t_udp.lock().await.socket();
             if let Ok((n, from)) = sock.recv_from(&mut b).await {
-                let raw = match b.get(..n).map(|v| v.to_vec()) { Some(v) => v, None => continue };
+                let raw = match b.get(..n).map(|v| v.to_vec()) {
+                    Some(v) => v,
+                    None => continue,
+                };
                 // The MutexGuard temporary in an `if let` scrutinee lives until
                 // the end of the whole block: re-locking t_udp inside would deadlock.
                 let probe = { t_udp.lock().await.check_probe(&raw) };
@@ -133,7 +189,9 @@ async fn main() {
                         a_udp.add_host(IpAddr::V4(ip), h.conn_id);
                     }
                     let reply = { t_udp.lock().await.build_probe_reply(h) };
-                    if let Some(dg) = reply { let _ = sock.send_to(&dg, from).await; }
+                    if let Some(dg) = reply {
+                        let _ = sock.send_to(&dg, from).await;
+                    }
                     continue;
                 }
                 let handled = { t_udp.lock().await.handle_datagram(&raw, from) };
@@ -143,7 +201,9 @@ async fn main() {
                         // A valid UDP datagram means the client is back in UDP_ACTIVE:
                         // drop its (possibly dead) TCP writer and re-bind the assigned
                         // addresses to this conn_id before checking the source.
-                        if let Ok(mut m) = writers_udp.lock() { m.remove(&cid); }
+                        if let Ok(mut m) = writers_udp.lock() {
+                            m.remove(&cid);
+                        }
                         if let Ok(m) = assigned_udp.lock() {
                             for (ip, owner) in m.iter() {
                                 if *owner == cid {
@@ -152,15 +212,21 @@ async fn main() {
                                 }
                             }
                         }
-                        if !a_udp.allows_in(&plain, cid) { continue; }
-                        if blocked_packet(&plain) { continue; }
+                        if !a_udp.allows_in(&plain, cid) {
+                            continue;
+                        }
+                        if blocked_packet(&plain) {
+                            continue;
+                        }
                         let _ = io_udp.send_packet(&plain).await;
                     }
                     Ok(None) => {}
                     Err(_) => {}
                 }
             }
-            if tr_udp.lock().await.inactive_since(PEER_TTL).len() > 64 { tokio::time::sleep(Duration::from_millis(5)).await; }
+            if tr_udp.lock().await.inactive_since(PEER_TTL).len() > 64 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         }
     });
 
@@ -173,8 +239,13 @@ async fn main() {
         b.resize(2048, 0);
         loop {
             match io_block.recv_packet(&mut b).await {
-                Ok(n) if n > 0 && let Some(p) = b.get(..n).map(|v| v.to_vec()) => {
-                    if tx.send(p).await.is_err() { break; }
+                Ok(n)
+                    if n > 0
+                        && let Some(p) = b.get(..n).map(|v| v.to_vec()) =>
+                {
+                    if tx.send(p).await.is_err() {
+                        break;
+                    }
                 }
                 Ok(_) => continue,
                 Err(_) => break,
@@ -186,35 +257,61 @@ async fn main() {
         while let Some(p) = rx.recv().await {
             let cid = match a_out.route_out(&p) {
                 Some(v) => v,
-                None => {  continue; }
+                None => {
+                    continue;
+                }
             };
             let writer = { writers_out.lock().ok().and_then(|m| m.get(&cid).cloned()) };
             if let Some(w) = writer {
                 // Reply goes through this peer's TCP fallback.
                 let sess = { t_out.lock().await.session(cid) };
-                let sess = match sess { Some(v) => v, None => continue };
+                let sess = match sess {
+                    Some(v) => v,
+                    None => continue,
+                };
                 let mut b = alloc(p.len());
-                if let Some(dst) = b.get_mut(kestrel_crypto::HEADROOM..) { dst.copy_from_slice(&p); }
+                if let Some(dst) = b.get_mut(kestrel_crypto::HEADROOM..) {
+                    dst.copy_from_slice(&p);
+                }
                 let (seq, ct) = {
-                    let mut s = match sess.lock() { Ok(v) => v, Err(_) => continue };
+                    let mut s = match sess.lock() {
+                        Ok(v) => v,
+                        Err(_) => continue,
+                    };
                     let seq = s.tx_seq();
                     let aad = seq.to_be_bytes();
-                    if s.seal(&aad, &mut b).is_err() { continue; }
-                    (seq, match b.get(kestrel_crypto::HEADROOM..) { Some(v) => v.to_vec(), None => continue })
+                    if s.seal(&aad, &mut b).is_err() {
+                        continue;
+                    }
+                    (
+                        seq,
+                        match b.get(kestrel_crypto::HEADROOM..) {
+                            Some(v) => v.to_vec(),
+                            None => continue,
+                        },
+                    )
                 };
                 let mut wg = w.lock().await;
                 if let Err(e) = tokio::time::timeout(Duration::from_secs(5), write_tcp_frame(&mut *wg, cid, seq, &ct)).await {
                     eprintln!("tcp reply: {e:?}");
-                    drop(wg); drop(w);
-                    if let Ok(mut m) = writers_out.lock() { m.remove(&cid); }
+                    drop(wg);
+                    drop(w);
+                    if let Ok(mut m) = writers_out.lock() {
+                        m.remove(&cid);
+                    }
                 }
             } else {
                 let prepared = t_out.lock().await.prepare_send_with_fec(cid, &p);
                 match prepared {
                     Ok(((sock, dg, addr), fec)) => {
-                        if let Err(e) = sock.send_to(&dg, addr).await { eprintln!("udp reply: {e:?}"); }
+                        if let Err(e) = sock.send_to(&dg, addr).await {
+                            eprintln!("udp reply: {e:?}");
+                        }
                         if let Some((sock, dg, addr)) = fec
-                            && let Err(e) = sock.send_to(&dg, addr).await { eprintln!("udp fec: {e:?}"); }
+                            && let Err(e) = sock.send_to(&dg, addr).await
+                        {
+                            eprintln!("udp fec: {e:?}");
+                        }
                     }
                     Err(e) => eprintln!("udp prepare: {e:?}"),
                 }
@@ -232,9 +329,15 @@ async fn main() {
             tick.tick().await;
             let inactive = { t_idle.lock().await.inactive_since(PEER_TTL) };
             for cid in inactive {
-                if !t_idle.lock().await.remove_if_inactive(cid, PEER_TTL) { continue; }
-                if let Ok(mut m) = writers_idle.lock() { m.remove(&cid); }
-                if let Ok(mut map) = assigned_idle.lock() { map.retain(|_, v| *v != cid); }
+                if !t_idle.lock().await.remove_if_inactive(cid, PEER_TTL) {
+                    continue;
+                }
+                if let Ok(mut m) = writers_idle.lock() {
+                    m.remove(&cid);
+                }
+                if let Ok(mut map) = assigned_idle.lock() {
+                    map.retain(|_, v| *v != cid);
+                }
                 a_idle.remove_cid(cid);
             }
         }
@@ -242,18 +345,27 @@ async fn main() {
 
     let _route_guard = if cfg.auto_route {
         let mut g = RouteGuard::empty();
-        if let Err(e) = g.apply_server() { eprintln!("auto-route: {e}"); }
+        if let Err(e) = g.apply_server() {
+            eprintln!("auto-route: {e}");
+        }
         Some(g)
-    } else { None };
-    let listener = match TcpListener::bind(bind).await { Ok(v) => v, Err(e) => die(e) };
+    } else {
+        None
+    };
+    let listener = match TcpListener::bind(bind).await {
+        Ok(v) => v,
+        Err(e) => die(e),
+    };
     let hs_sem = Arc::new(tokio::sync::Semaphore::new(256));
     let assigned_tcp = assigned.clone();
     println!("kestreld listening on {bind} (multi-peer, ttl={:?})", PEER_TTL);
     let mut term = signal(SignalKind::terminate()).ok();
+    let mut intr = signal(SignalKind::interrupt()).ok();
     loop {
         let (stream, _) = tokio::select! {
             accepted = listener.accept() => match accepted { Ok(v) => v, Err(_) => continue },
             _ = terminated(&mut term) => break,
+            _ = terminated(&mut intr) => break,
         };
 
         let h = stealth.clone();
@@ -265,15 +377,32 @@ async fn main() {
         let assigned_c = assigned_tcp.clone();
         let writers_tcp = tcp_writers.clone();
         tokio::spawn(async move {
-            let Ok(Ok(_permit)) = tokio::time::timeout(Duration::from_secs(1), sem.acquire_owned()).await else { return; };
-            let (hs, mut stream) = match h.handle(stream).await { Ok(v) => v, Err(_) => return };
+            let Ok(Ok(_permit)) = tokio::time::timeout(Duration::from_secs(1), sem.acquire_owned()).await else {
+                return;
+            };
+            let (hs, mut stream) = match h.handle(stream).await {
+                Ok(v) => v,
+                Err(_) => return,
+            };
             let _ = stream.set_nodelay(true);
-            let hs = match hs { Some(v) => v, None => return };
-            let cid = match random_conn_id() { Ok(v) if !t.lock().await.contains(v) => v, _ => return };
+            let hs = match hs {
+                Some(v) => v,
+                None => return,
+            };
+            let cid = match random_conn_id() {
+                Ok(v) if !t.lock().await.contains(v) => v,
+                _ => return,
+            };
             let ip = {
-                let mut used = match assigned_c.lock() { Ok(v) => v, Err(_) => return };
+                let mut used = match assigned_c.lock() {
+                    Ok(v) => v,
+                    Err(_) => return,
+                };
                 match alloc_ip(base_ip, &used) {
-                    Some(v) => { used.insert(v, cid); v }
+                    Some(v) => {
+                        used.insert(v, cid);
+                        v
+                    }
                     None => return,
                 }
             };
@@ -283,37 +412,57 @@ async fn main() {
             let ip6 = assign_v6(ip);
             let frame = match make_assign_frame(&mut sess, cid, ip, ip6) {
                 Ok(v) => v,
-                Err(e) => { eprintln!("assign frame: {e:?}"); return; }
+                Err(e) => {
+                    eprintln!("assign frame: {e:?}");
+                    return;
+                }
             };
             // Register before writing so an interrupted handshake is already
             // owned by the idle reaper and its address/IP cannot leak.
-            if let Ok(addr) = stream.peer_addr() { t.lock().await.register(cid, addr, sess); res.committed = true; }
+            if let Ok(addr) = stream.peer_addr() {
+                t.lock().await.register(cid, addr, sess);
+                res.committed = true;
+            }
             a.add_host(IpAddr::V4(ip), cid);
             a.add_host(IpAddr::V6(ip6), cid);
-            if let Err(e) = tun_route.add_routes(&[format!("{ip}/32")]) { eprintln!("tun route: {e:?}"); }
-            if stream.write_all(&frame).await.is_err() { return; }
-            if stream.flush().await.is_err() { return; }
+            if let Err(e) = tun_route.add_routes(&[format!("{ip}/32")]) {
+                eprintln!("tun route: {e:?}");
+            }
+            if stream.write_all(&frame).await.is_err() {
+                return;
+            }
+            if stream.flush().await.is_err() {
+                return;
+            }
 
             eprintln!("peer {} connected", cid_tag(cid));
-            if verbose { eprintln!("peer {} assigned {ip}", cid_tag(cid)); }
+            if verbose {
+                eprintln!("peer {} assigned {ip}", cid_tag(cid));
+            }
 
-            let shared = match t.lock().await.session(cid) { Some(v) => v, None => return };
+            let shared = match t.lock().await.session(cid) {
+                Some(v) => v,
+                None => return,
+            };
             let bound_addr = stream.peer_addr().ok().map(|a| a.ip());
             let (r, w) = stream.into_split();
-            if let Ok(mut m) = writers_tcp.lock() { m.insert(cid, Arc::new(tokio::sync::Mutex::new(w))); }
+            if let Ok(mut m) = writers_tcp.lock() {
+                m.insert(cid, Arc::new(tokio::sync::Mutex::new(w)));
+            }
             let mut rx = spawn_tcp_reader(r);
             let started = Instant::now();
             while let Ok(Some(msg)) = tokio::time::timeout(PEER_TTL, rx.recv()).await {
                 if let TcpMsg::Migration(mcid, mseq, mct) = msg {
                     let mut mbuf = BytesMut::from(mct.as_slice());
                     let maad = migrate_aad(mcid, mseq);
-                    let ok = match shared.lock() { Ok(mut s) => s.open_raw(mseq, &maad, &mut mbuf).is_ok(), Err(_) => false };
+                    let ok = match shared.lock() {
+                        Ok(mut s) => s.open_raw(mseq, &maad, &mut mbuf).is_ok(),
+                        Err(_) => false,
+                    };
                     if !ok {
                         break;
                     }
-                    let old_cid = mbuf.get(..8)
-                        .and_then(|v| v.try_into().ok())
-                        .map(u64::from_be_bytes);
+                    let old_cid = mbuf.get(..8).and_then(|v| v.try_into().ok()).map(u64::from_be_bytes);
                     if let Some(old_cid) = old_cid {
                         // The old conn_id must belong to the peer that owns this
                         // TCP connection; otherwise any client could claim a victim's IP.
@@ -334,7 +483,9 @@ async fn main() {
                             // re-primes reply routing from it after failback.
                             a.add_host(IpAddr::V4(ip), cid);
                             a.add_host(IpAddr::V6(assign_v6(ip)), cid);
-                            if let Err(e) = tun_route.add_routes(&[format!("{ip}/32")]) { eprintln!("tun route: {e:?}"); }
+                            if let Err(e) = tun_route.add_routes(&[format!("{ip}/32")]) {
+                                eprintln!("tun route: {e:?}");
+                            }
                         }
                     }
                     continue;
@@ -343,7 +494,10 @@ async fn main() {
                     let mut full = BytesMut::with_capacity(kestrel_crypto::HEADROOM + fr.ciphertext.len());
                     full.resize(kestrel_crypto::HEADROOM, 0);
                     full.extend_from_slice(&fr.ciphertext);
-                    let ok = match shared.lock() { Ok(mut s) => s.open(fr.seq, &fr.seq.to_be_bytes(), &mut full).is_ok(), Err(_) => false };
+                    let ok = match shared.lock() {
+                        Ok(mut s) => s.open(fr.seq, &fr.seq.to_be_bytes(), &mut full).is_ok(),
+                        Err(_) => false,
+                    };
                     if !ok {
                         break;
                     }
@@ -354,10 +508,14 @@ async fn main() {
                     }
                     let _ = io.send_packet(&plain).await;
                     t.lock().await.touch(cid);
-                    if started.elapsed() > PEER_TTL { break; }
+                    if started.elapsed() > PEER_TTL {
+                        break;
+                    }
                 }
             }
-            if let Ok(mut m) = writers_tcp.lock() { m.remove(&cid); }
+            if let Ok(mut m) = writers_tcp.lock() {
+                m.remove(&cid);
+            }
         });
     }
 }

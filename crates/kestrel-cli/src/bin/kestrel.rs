@@ -7,43 +7,58 @@ use std::time::Duration;
 use bytes::BytesMut;
 use clap::Parser;
 use kestrel_cli::{
-    cid_tag, decode_ek, decode_psk, genkey, load_client, load_server, read_assign_frame,
-    read_tls_record, rotate_key, stealth_config, terminated, validate_client, ConnectionUri,
-    RouteGuard,
+    ConnectionUri, RouteGuard, cid_tag, decode_ek, decode_psk, genkey, load_client, load_server, read_assign_frame, read_tls_record, rotate_key, stealth_config, terminated, validate_client,
 };
 use kestrel_crypto::client_finish;
-use kestrel_stealth::{
-    build_client_hello, parse_client_hello, parse_server_hello, stealth_key, verify_confirm,
-};
-use kestrel_tun::OsTun;
+use kestrel_stealth::{build_client_hello, parse_client_hello, parse_server_hello, stealth_key, verify_confirm};
 use kestrel_transport::{ClientTransport, RecvEvent};
+use kestrel_tun::OsTun;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
-use tokio::signal::unix::{signal, SignalKind};
+use tokio::signal::unix::{SignalKind, signal};
 
 #[derive(Parser)]
 struct Args {
-    #[arg(long)] config: Option<String>,
-    #[arg(long)] uri: Option<String>,
-    #[arg(long)] genkey: bool,
+    #[arg(long)]
+    config: Option<String>,
+    #[arg(long)]
+    uri: Option<String>,
+    #[arg(long)]
+    genkey: bool,
     /// Wire v2: generate a new KEM key and print a rotation_keys TOML block.
-    #[arg(long)] rotate: bool,
-    #[arg(long, default_value_t = 30)] rotate_days: u64,
-    #[arg(long, default_value = "127.0.0.1")] host: String,
-    #[arg(long, default_value_t = 58321)] port: u16,
-    #[arg(long, default_value = "cloudflare.com")] sni: String,
-    #[arg(long)] auto_route: bool,
-    #[arg(long)] verbose: bool,
+    #[arg(long)]
+    rotate: bool,
+    #[arg(long, default_value_t = 30)]
+    rotate_days: u64,
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+    #[arg(long, default_value_t = 58321)]
+    port: u16,
+    #[arg(long, default_value = "cloudflare.com")]
+    sni: String,
+    #[arg(long)]
+    auto_route: bool,
+    #[arg(long)]
+    verbose: bool,
 }
 
-fn die<E: std::fmt::Debug>(e: E) -> ! { eprintln!("kestrel: {e:?}"); std::process::exit(1) }
+fn die<E: std::fmt::Debug>(e: E) -> ! {
+    eprintln!("kestrel: {e:?}");
+    std::process::exit(1)
+}
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
     let args = Args::parse();
     if args.rotate {
-        let path = match args.config.as_ref() { Some(p) => p, None => die("--rotate needs --config server.toml") };
-        let cfg = match load_server(path) { Ok(v) => v, Err(e) => die(e) };
+        let path = match args.config.as_ref() {
+            Some(p) => p,
+            None => die("--rotate needs --config server.toml"),
+        };
+        let cfg = match load_server(path) {
+            Ok(v) => v,
+            Err(e) => die(e),
+        };
         match rotate_key(&cfg, &args.host, args.rotate_days) {
             Ok(k) => {
                 println!("# Append to {path}:");
@@ -73,33 +88,71 @@ async fn main() {
     }
 
     let mut cfg = if let Some(p) = args.config.as_ref() {
-        match load_client(p) { Ok(v) => v, Err(e) => die(e) }
+        match load_client(p) {
+            Ok(v) => v,
+            Err(e) => die(e),
+        }
     } else if let Some(u) = args.uri.as_ref() {
-        let uri = match ConnectionUri::parse(u) { Ok(v) => v, Err(e) => die(e) };
+        let uri = match ConnectionUri::parse(u) {
+            Ok(v) => v,
+            Err(e) => die(e),
+        };
         uri.into_client_config("1.1.1.1:443")
     } else {
         eprintln!("specify --config, --uri or --genkey");
         std::process::exit(2);
     };
-    if args.auto_route { cfg.auto_route = true; }
-    if let Err(e) = validate_client(&cfg) { die(e); }
-    let server: std::net::SocketAddr = match cfg.server.parse() { Ok(v) => v, Err(e) => die(e) };
-    let ek = match decode_ek(&cfg.server_ek_b64) { Some(v) => v, None => die("bad server_ek") };
+    if args.auto_route {
+        cfg.auto_route = true;
+    }
+    if let Err(e) = validate_client(&cfg) {
+        die(e);
+    }
+    let server: std::net::SocketAddr = match cfg.server.parse() {
+        Ok(v) => v,
+        Err(e) => die(e),
+    };
+    let ek = match decode_ek(&cfg.server_ek_b64) {
+        Some(v) => v,
+        None => die("bad server_ek"),
+    };
     let mut scfg = stealth_config(&cfg.sni, &cfg.fallback_addr);
-    scfg.stealth_psk = match decode_psk(&cfg.stealth_psk) { Some(v) => v, None => die("bad stealth_psk") };
+    scfg.stealth_psk = match decode_psk(&cfg.stealth_psk) {
+        Some(v) => v,
+        None => die("bad stealth_psk"),
+    };
 
-    let mut stream = match TcpStream::connect(server).await { Ok(v) => v, Err(e) => die(e) };
+    let mut stream = match TcpStream::connect(server).await {
+        Ok(v) => v,
+        Err(e) => die(e),
+    };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-    let (ch, offer) = match build_client_hello(&ek, &scfg, now) { Ok(v) => v, Err(e) => die(e) };
-    if let Err(e) = stream.write_all(&ch).await { die(e); }
-    let sh = match read_tls_record(&mut stream).await { Ok(v) => v, Err(e) => die(e) };
-    let shi = match parse_server_hello(&sh) { Some(v) => v, None => die("bad ServerHello") };
-    let ch_info = match parse_client_hello(&ch) { Some(v) => v, None => die("bad ClientHello") };
-    if !verify_confirm(&stealth_key(&scfg.stealth_psk), &ch_info.session_id, &shi.x_pk, &shi.confirm)
-        || shi.kem_ct != offer.kem_ct {
+    let (ch, offer) = match build_client_hello(&ek, &scfg, now) {
+        Ok(v) => v,
+        Err(e) => die(e),
+    };
+    if let Err(e) = stream.write_all(&ch).await {
+        die(e);
+    }
+    let sh = match read_tls_record(&mut stream).await {
+        Ok(v) => v,
+        Err(e) => die(e),
+    };
+    let shi = match parse_server_hello(&sh) {
+        Some(v) => v,
+        None => die("bad ServerHello"),
+    };
+    let ch_info = match parse_client_hello(&ch) {
+        Some(v) => v,
+        None => die("bad ClientHello"),
+    };
+    if !verify_confirm(&stealth_key(&scfg.stealth_psk), &ch_info.session_id, &shi.x_pk, &shi.confirm) || shi.kem_ct != offer.kem_ct {
         die("ServerHello confirm/key_share mismatch");
     }
-    let mut session = match client_finish(offer, &shi.x_pk, &ch, &sh) { Ok(v) => v, Err(e) => die(e) };
+    let mut session = match client_finish(offer, &shi.x_pk, &ch, &sh) {
+        Ok(v) => v,
+        Err(e) => die(e),
+    };
 
     // The 0x1A frame is read from the same TCP stream with exact reads: even if
     // the server coalesced ServerHello and assign into one write, no tail is lost.
@@ -107,30 +160,49 @@ async fn main() {
         Ok(v) => v,
         Err(e) => die(e),
     };
-    let tunnel_ip = if cfg.assign_ip_from_server { assigned_ip } else {
-        match cfg.tun_ip.parse::<Ipv4Addr>() { Ok(v) => v, Err(e) => die(e) }
+    let tunnel_ip = if cfg.assign_ip_from_server {
+        assigned_ip
+    } else {
+        match cfg.tun_ip.parse::<Ipv4Addr>() {
+            Ok(v) => v,
+            Err(e) => die(e),
+        }
     };
-    let tunnel_ip6 = if cfg.assign_ip_from_server { assigned_ip6 } else {
-        match cfg.tun_ip6.parse::<std::net::Ipv6Addr>() { Ok(v) => v, Err(e) => die(e) }
+    let tunnel_ip6 = if cfg.assign_ip_from_server {
+        assigned_ip6
+    } else {
+        match cfg.tun_ip6.parse::<std::net::Ipv6Addr>() {
+            Ok(v) => v,
+            Err(e) => die(e),
+        }
     };
     drop(stream);
 
     let hop_secret = blake3::derive_key("Kestrel-v1.1/hop", session.master_secret());
-    let mut transport = match ClientTransport::new(
-        "0.0.0.0:0".parse().unwrap_or_else(|_| unreachable!()),
-        server, server, cid, session, cfg.brutal_mbps,
-    ) { Ok(v) => v, Err(e) => die(e) };
+    let mut transport = match ClientTransport::new("0.0.0.0:0".parse().unwrap_or_else(|_| unreachable!()), server, server, cid, session, cfg.brutal_mbps) {
+        Ok(v) => v,
+        Err(e) => die(e),
+    };
     if let Some(range) = cfg.udp_port_range {
         transport.set_hop_schedule(range, hop_secret);
     }
     transport.set_verbose(args.verbose);
     let transport = Arc::new(tokio::sync::Mutex::new(transport));
-    let device = match OsTun::create_with_addr(&cfg.tun_name, &tunnel_ip.to_string()) { Ok(v) => v, Err(e) => die(e) };
+    let device = match OsTun::create_with_addr(&cfg.tun_name, &tunnel_ip.to_string()) {
+        Ok(v) => v,
+        Err(e) => die(e),
+    };
     // Reassert the address/route granted in the assign frame before the main
     // loop, even if the interface was created with a different IP.
-    if let Err(e) = device.reconfigure_v4(tunnel_ip) { die(e); }
-    if let Err(e) = device.reconfigure_v6(tunnel_ip6) { die(e); }
-    if args.verbose { eprintln!("tun {} up -> {}/24", cfg.tun_name, tunnel_ip); }
+    if let Err(e) = device.reconfigure_v4(tunnel_ip) {
+        die(e);
+    }
+    if let Err(e) = device.reconfigure_v6(tunnel_ip6) {
+        die(e);
+    }
+    if args.verbose {
+        eprintln!("tun {} up -> {}/24", cfg.tun_name, tunnel_ip);
+    }
     let tun = Arc::new(device);
     // Client-side AllowedIps enforcement is intentionally absent: the server
     // assigns the tunnel address and the kernel routes by destination (SPEC §11).
@@ -144,8 +216,13 @@ async fn main() {
         b.resize(2048, 0);
         loop {
             match io_in.recv_packet(&mut b).await {
-                Ok(n) if n > 0 && let Some(p) = b.get(..n).map(|v| v.to_vec()) => {
-                    if tx.send(p).await.is_err() { break; }
+                Ok(n)
+                    if n > 0
+                        && let Some(p) = b.get(..n).map(|v| v.to_vec()) =>
+                {
+                    if tx.send(p).await.is_err() {
+                        break;
+                    }
                 }
                 Ok(_) => continue,
                 Err(_) => break,
@@ -155,19 +232,31 @@ async fn main() {
 
     let _route_guard = if cfg.auto_route {
         let mut g = RouteGuard::empty();
-        if let Err(e) = g.apply_client(&server.ip().to_string(), &cfg.tun_name) { die(e); }
+        if let Err(e) = g.apply_client(&server.ip().to_string(), &cfg.tun_name) {
+            die(e);
+        }
         Some(g)
-    } else { None };
+    } else {
+        None
+    };
     // Install allowed_ips routes only after the guard captured the real default
     // gateway: `0.0.0.0/0 dev tun` would otherwise hide it from apply_client.
-    if let Err(e) = tun.add_routes(&cfg.allowed_ips) { die(e); }
+    if let Err(e) = tun.add_routes(&cfg.allowed_ips) {
+        die(e);
+    }
     // Final reassert after adding the default route: keep /24 and UP intact
     // when the routing table changes.
-    if let Err(e) = tun.reconfigure_v4(tunnel_ip) { die(e); }
-    if let Err(e) = tun.reconfigure_v6(tunnel_ip6) { die(e); }
+    if let Err(e) = tun.reconfigure_v4(tunnel_ip) {
+        die(e);
+    }
+    if let Err(e) = tun.reconfigure_v6(tunnel_ip6) {
+        die(e);
+    }
     {
         let mut t = transport.lock().await;
-        if let Err(e) = t.send_junk().await { eprintln!("junk: {e:?}"); }
+        if let Err(e) = t.send_junk().await {
+            eprintln!("junk: {e:?}");
+        }
     }
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -179,12 +268,17 @@ async fn main() {
     let reader = transport.clone();
     tokio::spawn(async move {
         loop {
-            let next = { let mut t = reader.lock().await; t.recv_once().await };
+            let next = {
+                let mut t = reader.lock().await;
+                t.recv_once().await
+            };
             let keep = match next {
                 Some(v) => net_tx.send(v).await.is_ok(),
                 None => true,
             };
-            if !keep { break; }
+            if !keep {
+                break;
+            }
         }
     });
     let verbose = args.verbose;
@@ -199,16 +293,25 @@ async fn main() {
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
             let mut t = prober.lock().await;
-            if !t.on_tcp() { continue; }
-            if retry_with_new_socket { t.rebind_primary_socket(); }
+            if !t.on_tcp() {
+                continue;
+            }
+            if retry_with_new_socket {
+                t.rebind_primary_socket();
+            }
             match t.send_probes().await {
                 Ok(()) => retry_with_new_socket = false,
-                Err(e) => { eprintln!("udp probes: {e:?}"); retry_with_new_socket = true; }
+                Err(e) => {
+                    eprintln!("udp probes: {e:?}");
+                    retry_with_new_socket = true;
+                }
             }
         }
     });
     eprintln!("kestrel connected to {server} (peer {})", cid_tag(cid));
-    if args.verbose { eprintln!("assigned tunnel ip {tunnel_ip}"); }
+    if args.verbose {
+        eprintln!("assigned tunnel ip {tunnel_ip}");
+    }
     let mut term = signal(SignalKind::terminate()).ok();
     loop {
         tokio::select! {

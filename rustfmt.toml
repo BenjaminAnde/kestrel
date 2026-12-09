@@ -1,0 +1,6 @@
+max_width = 200
+use_small_heuristics = "Max"
+fn_call_width = 190
+struct_lit_width = 190
+chain_width = 190
+array_width = 190

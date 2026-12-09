@@ -19,10 +19,20 @@ use tun::AbstractDevice;
 pub const TUN_MTU: u16 = 1340;
 
 #[derive(Debug)]
-pub enum TunError { Io(std::io::Error), Length, Format(String) }
-impl From<std::io::Error> for TunError { fn from(e: std::io::Error) -> Self { Self::Io(e) } }
+pub enum TunError {
+    Io(std::io::Error),
+    Length,
+    Format(String),
+}
+impl From<std::io::Error> for TunError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
 impl From<tun::Error> for TunError {
-    fn from(e: tun::Error) -> Self { Self::Io(std::io::Error::other(e.to_string())) }
+    fn from(e: tun::Error) -> Self {
+        Self::Io(std::io::Error::other(e.to_string()))
+    }
 }
 
 /// Sync I/O abstraction: real TUN device or in-memory test channel.
@@ -36,7 +46,9 @@ pub fn recv_into<IO: PacketIo>(dev: &mut IO, buf: &mut BytesMut) -> Result<usize
     const SLOT: usize = 2048;
     buf.resize(HEADROOM + SLOT, 0);
     let n = dev.recv_packet(buf)?;
-    if n > SLOT { return Err(TunError::Length); }
+    if n > SLOT {
+        return Err(TunError::Length);
+    }
     buf.copy_within(0..n, HEADROOM);
     buf.truncate(HEADROOM + n);
     Ok(n)
@@ -74,11 +86,7 @@ impl OsTun {
         let real_name = dev.tun_name()?;
         let async_dev = tun::AsyncDevice::new(dev)?;
         let (writer, reader) = async_dev.split()?;
-        Ok(Self {
-            reader: Arc::new(Mutex::new(reader)),
-            writer: Arc::new(Mutex::new(writer)),
-            name: real_name,
-        })
+        Ok(Self { reader: Arc::new(Mutex::new(reader)), writer: Arc::new(Mutex::new(writer)), name: real_name })
     }
 
     pub async fn recv_packet(&self, buf: &mut BytesMut) -> Result<usize, TunError> {
@@ -93,7 +101,9 @@ impl OsTun {
         Ok(())
     }
 
-    pub fn reconfigure_v4(&self, ip: Ipv4Addr) -> Result<(), TunError> { Self::apply_v4(&self.name, ip) }
+    pub fn reconfigure_v4(&self, ip: Ipv4Addr) -> Result<(), TunError> {
+        Self::apply_v4(&self.name, ip)
+    }
 
     pub fn reconfigure_v6(&self, ip: Ipv6Addr) -> Result<(), TunError> {
         let prefix = format!("{ip}/64");
@@ -111,7 +121,9 @@ impl OsTun {
     }
 
     pub fn add_routes(&self, prefixes: &[String]) -> Result<(), TunError> {
-        for p in prefixes { Self::add_route(&self.name, p)?; }
+        for p in prefixes {
+            Self::add_route(&self.name, p)?;
+        }
         Ok(())
     }
 
@@ -122,29 +134,34 @@ impl OsTun {
 
     fn run_ip(args: &[&str]) -> Result<(), TunError> {
         let out = Command::new("ip").args(args).output()?;
-        if !out.status.success() {
-            Err(TunError::Format(format!("ip {} failed", args.join(" "))))
-        } else {
-            Ok(())
-        }
+        if !out.status.success() { Err(TunError::Format(format!("ip {} failed", args.join(" ")))) } else { Ok(()) }
     }
 }
 
-pub struct MemoryIo { rx: Receiver<Vec<u8>>, tx: Sender<Vec<u8>> }
+pub struct MemoryIo {
+    rx: Receiver<Vec<u8>>,
+    tx: Sender<Vec<u8>>,
+}
 impl MemoryIo {
     pub fn pair() -> (Self, Self) {
         let (a_tx, a_rx) = mpsc::channel();
         let (b_tx, b_rx) = mpsc::channel();
         (Self { rx: a_rx, tx: b_tx }, Self { rx: b_rx, tx: a_tx })
     }
-    pub fn inject(&self, p: Vec<u8>) { let _ = self.tx.send(p); }
+    pub fn inject(&self, p: Vec<u8>) {
+        let _ = self.tx.send(p);
+    }
 }
 impl PacketIo for MemoryIo {
     fn recv_packet(&mut self, buf: &mut BytesMut) -> Result<usize, TunError> {
         match self.rx.try_recv() {
             Ok(p) => {
-                if p.len() > buf.len() { return Err(TunError::Length); }
-                if let Some(d) = buf.get_mut(..p.len()) { d.copy_from_slice(&p); }
+                if p.len() > buf.len() {
+                    return Err(TunError::Length);
+                }
+                if let Some(d) = buf.get_mut(..p.len()) {
+                    d.copy_from_slice(&p);
+                }
                 Ok(p.len())
             }
             Err(mpsc::TryRecvError::Empty) => Ok(0),
@@ -172,7 +189,11 @@ impl Trie {
                 let mut zero = Trie::Empty;
                 let mut one = Trie::Empty;
                 if let Some((b, rest)) = bits.split_first() {
-                    if *b { one.insert(rest, value); } else { zero.insert(rest, value); }
+                    if *b {
+                        one.insert(rest, value);
+                    } else {
+                        zero.insert(rest, value);
+                    }
                 }
                 *self = Self::Branch(Box::new(zero), Box::new(one), None);
             }
@@ -182,28 +203,50 @@ impl Trie {
                 let mut zero = Trie::Empty;
                 let mut one = Trie::Empty;
                 if let Some((b, rest)) = bits.split_first() {
-                    if *b { one.insert(rest, value); } else { zero.insert(rest, value); }
-                } else { zero = Self::Leaf(old); }
+                    if *b {
+                        one.insert(rest, value);
+                    } else {
+                        zero.insert(rest, value);
+                    }
+                } else {
+                    zero = Self::Leaf(old);
+                }
                 *self = Self::Branch(Box::new(zero), Box::new(one), Some(old));
             }
             Self::Branch(zero, one, here) => {
-                if bits.is_empty() { *here = Some(value); return; }
+                if bits.is_empty() {
+                    *here = Some(value);
+                    return;
+                }
                 if let Some((b, rest)) = bits.split_first() {
-                    if *b { one.insert(rest, value); } else { zero.insert(rest, value); }
+                    if *b {
+                        one.insert(rest, value);
+                    } else {
+                        zero.insert(rest, value);
+                    }
                 }
             }
         }
     }
     fn lookup(&self, bits: &[bool]) -> Option<u64> {
         let mut node = self;
-        let mut best = match node { Self::Leaf(v) => Some(*v), Self::Branch(_, _, v) => *v, Self::Empty => None };
+        let mut best = match node {
+            Self::Leaf(v) => Some(*v),
+            Self::Branch(_, _, v) => *v,
+            Self::Empty => None,
+        };
         for b in bits {
             node = match node {
                 Self::Branch(zero, one, here) => {
-                    if let Some(v) = here { best = Some(*v); }
+                    if let Some(v) = here {
+                        best = Some(*v);
+                    }
                     if *b { one.as_ref() } else { zero.as_ref() }
                 }
-                Self::Leaf(v) => { best = Some(*v); break; }
+                Self::Leaf(v) => {
+                    best = Some(*v);
+                    break;
+                }
                 Self::Empty => break,
             };
         }
@@ -217,21 +260,35 @@ impl Trie {
 
 fn bits_v4(a: Ipv4Addr) -> Vec<bool> {
     let mut out = Vec::with_capacity(32);
-    for o in a.octets() { for i in (0..8).rev() { out.push((o >> i) & 1 == 1); } }
+    for o in a.octets() {
+        for i in (0..8).rev() {
+            out.push((o >> i) & 1 == 1);
+        }
+    }
     out
 }
 fn bits_v6(a: Ipv6Addr) -> Vec<bool> {
     let mut out = Vec::with_capacity(128);
-    for o in a.octets() { for i in (0..8).rev() { out.push((o >> i) & 1 == 1); } }
+    for o in a.octets() {
+        for i in (0..8).rev() {
+            out.push((o >> i) & 1 == 1);
+        }
+    }
     out
 }
 
 /// Cryptokey routing table for IPv4 and IPv6.
 #[derive(Default)]
-pub struct AllowedIps { v4: Trie, v6: Trie, dynamic: RwLock<HashMap<IpAddr, Vec<u64>>> }
+pub struct AllowedIps {
+    v4: Trie,
+    v6: Trie,
+    dynamic: RwLock<HashMap<IpAddr, Vec<u64>>>,
+}
 
 impl AllowedIps {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
     /// An IP can be owned by several conn_ids during a UDP<->TCP session migration.
     /// The most recently added owner becomes primary: outbound replies follow it.
     pub fn add_host(&self, ip: IpAddr, conn_id: u64) {
@@ -243,9 +300,12 @@ impl AllowedIps {
     }
     pub fn remove_host(&self, ip: &IpAddr, conn_id: u64) {
         if let Ok(mut d) = self.dynamic.write()
-            && let Some(owners) = d.get_mut(ip) {
+            && let Some(owners) = d.get_mut(ip)
+        {
             owners.retain(|v| *v != conn_id);
-            if owners.is_empty() { d.remove(ip); }
+            if owners.is_empty() {
+                d.remove(ip);
+            }
         }
     }
     /// Drop a conn_id from every dynamic owner list (peer teardown). A migrated
@@ -253,11 +313,16 @@ impl AllowedIps {
     /// not enough: whichever peer dies first would leave the other stale.
     pub fn remove_cid(&self, conn_id: u64) {
         if let Ok(mut d) = self.dynamic.write() {
-            d.retain(|_, owners| { owners.retain(|v| *v != conn_id); !owners.is_empty() });
+            d.retain(|_, owners| {
+                owners.retain(|v| *v != conn_id);
+                !owners.is_empty()
+            });
         }
     }
     /// Primary (most recent) owner for outbound routing.
-    pub fn lookup_out(&self, ip: IpAddr) -> Option<u64> { self.longest_match(ip) }
+    pub fn lookup_out(&self, ip: IpAddr) -> Option<u64> {
+        self.longest_match(ip)
+    }
     pub fn add(&mut self, cidr: &str, conn_id: u64) -> Result<(), TunError> {
         let (net, prefix) = cidr.split_once('/').ok_or_else(|| TunError::Format("missing /prefix".into()))?;
         let plen: usize = prefix.parse().map_err(|_| TunError::Format("bad prefix".into()))?;
@@ -281,7 +346,10 @@ impl AllowedIps {
     pub fn longest_match(&self, ip: IpAddr) -> Option<u64> {
         if let Ok(d) = self.dynamic.read()
             && let Some(v) = d.get(&ip)
-            && let Some(first) = v.first() { return Some(*first); }
+            && let Some(first) = v.first()
+        {
+            return Some(*first);
+        }
         self.static_match(ip)
     }
 
@@ -299,9 +367,15 @@ impl AllowedIps {
     }
     /// Inbound: verify that the claimed source belongs to that peer.
     pub fn allows_in(&self, packet: &[u8], conn_id: u64) -> bool {
-        let src = match extract_addrs(packet) { Some((s, _)) => s, None => return false };
+        let src = match extract_addrs(packet) {
+            Some((s, _)) => s,
+            None => return false,
+        };
         if let Ok(d) = self.dynamic.read()
-            && let Some(owners) = d.get(&src) { return owners.contains(&conn_id); }
+            && let Some(owners) = d.get(&src)
+        {
+            return owners.contains(&conn_id);
+        }
         self.static_match(src) == Some(conn_id)
     }
 }
@@ -321,10 +395,14 @@ fn read_v6(s: &[u8], at: usize) -> Option<Ipv6Addr> {
 pub fn extract_addrs(packet: &[u8]) -> Option<(IpAddr, IpAddr)> {
     let ver = packet.first().copied()? >> 4;
     if ver == 4 {
-        if packet.len() < 20 { return None; }
+        if packet.len() < 20 {
+            return None;
+        }
         Some((IpAddr::V4(read_v4(packet, 12)?), IpAddr::V4(read_v4(packet, 16)?)))
     } else if ver == 6 {
-        if packet.len() < 40 { return None; }
+        if packet.len() < 40 {
+            return None;
+        }
         Some((IpAddr::V6(read_v6(packet, 8)?), IpAddr::V6(read_v6(packet, 24)?)))
     } else {
         None
@@ -335,7 +413,12 @@ pub fn extract_addrs(packet: &[u8]) -> Option<(IpAddr, IpAddr)> {
 mod tests {
     use super::*;
 
-    fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T { match r { Ok(v) => v, Err(e) => panic!("{e:?}") } }
+    fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
+        match r {
+            Ok(v) => v,
+            Err(e) => panic!("{e:?}"),
+        }
+    }
 
     fn ip4(src: [u8; 4], dst: [u8; 4]) -> Vec<u8> {
         let mut p = vec![0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0];
@@ -374,11 +457,15 @@ mod tests {
     fn chaos_5k_mutated_ip_packets() {
         let mut state = 0xABCD1234EF567890u64;
         for _ in 0..5_000usize {
-            state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
             let n = (state as usize) % 96;
             let mut p = vec![0u8; n];
             for b in p.iter_mut() {
-                state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
                 *b = state as u8;
             }
             let _ = extract_addrs(&p);

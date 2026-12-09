@@ -37,6 +37,17 @@ jobs:
         run: shellcheck scripts/*.sh
       - uses: taiki-e/install-action@71d339ebf191fcbc3d49cd04b9484a4261f29975 # v2.62.9
         with:
+          tool: cargo-fuzz,cargo-llvm-cov
+      - name: fuzz targets (60 s each)
+        run: |
+          rustup toolchain install nightly --profile minimal
+          for t in fuzz_client_hello fuzz_data_frame fuzz_udp_packet; do
+            cargo +nightly fuzz run "$t" -- -max_total_time=60
+          done
+      - name: coverage
+        run: cargo llvm-cov --workspace --lcov --output-path lcov.info
+      - uses: taiki-e/install-action@71d339ebf191fcbc3d49cd04b9484a4261f29975 # v2.62.9
+        with:
           tool: tokei
       - name: Split LoC budget (production <= 5000, tests <= 2000)
         shell: bash

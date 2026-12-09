@@ -7,8 +7,9 @@ RUN cargo build --release --target x86_64-unknown-linux-musl -p kestrel-cli --bi
     && cp target/x86_64-unknown-linux-musl/release/kestreld /out/kestreld
 
 FROM alpine:3.21
-RUN apk add --no-cache iproute2 ca-certificates \
+RUN apk add --no-cache iproute2 nftables ca-certificates \
     && mkdir -p /etc/kestrel
 COPY --from=builder /out/kestreld /usr/local/bin/kestreld
-# Mount your config: -v $(pwd)/server.toml:/etc/kestrel/server.toml:ro
+# Run with: docker run --network host --cap-add NET_ADMIN \
+#   -v $(pwd)/server.toml:/etc/kestrel/server.toml:ro ghcr.io/benjaminande/kestrel:v3.0.0
 ENTRYPOINT ["/usr/local/bin/kestreld", "--config", "/etc/kestrel/server.toml"]

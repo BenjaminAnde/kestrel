@@ -6,32 +6,29 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use bytes::BytesMut;
-use kestrel_crypto::{
-    client_finish, client_offer, server_accept, server_offer, HandshakeInput, KemKeySet,
-    KemKeypair, Session,
-};
-use kestrel_transport::{
-    apply_mask, header_key, header_mask, key_hint, write_header, ClientTransport, RecvEvent,
-    ServerTransport, UdpHeader, FLAG_PROBE, HEADER_LEN,
-};
+use kestrel_crypto::{HandshakeInput, KemKeySet, KemKeypair, Session, client_finish, client_offer, server_accept, server_offer};
+use kestrel_transport::{ClientTransport, FLAG_PROBE, HEADER_LEN, RecvEvent, ServerTransport, UdpHeader, apply_mask, header_key, header_mask, key_hint, write_header};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
-    match r { Ok(v) => v, Err(e) => panic!("unexpected error: {e:?}") }
+    match r {
+        Ok(v) => v,
+        Err(e) => panic!("unexpected error: {e:?}"),
+    }
 }
 
 fn pair() -> (Session, Session) {
     let kp = KemKeypair::generate();
     let offer = ok(client_offer(&kp.ek));
-    let acc = ok(server_accept(server_offer(), &KemKeySet::new(kp), HandshakeInput {
-        ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct,
-        client_hello: &[], server_hello: &[], now: 0,
-    }));
+    let acc = ok(server_accept(server_offer(), &KemKeySet::new(kp), HandshakeInput { ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct, client_hello: &[], server_hello: &[], now: 0 }));
     (ok(client_finish(offer, &acc.x_pk, &[], &[])), acc.session)
 }
 
 fn addr(s: &str) -> SocketAddr {
-    match s.parse() { Ok(v) => v, Err(e) => panic!("bad addr: {e}") }
+    match s.parse() {
+        Ok(v) => v,
+        Err(e) => panic!("bad addr: {e}"),
+    }
 }
 
 fn forged(flags: u8, cid: u64, seq: u64, payload: &[u8], key: &[u8; 32]) -> Vec<u8> {
@@ -58,7 +55,10 @@ async fn forged_replay_seq_does_not_poison_the_session() {
     ok(client.send(b"legit").await);
     let mut buf = BytesMut::with_capacity(2048);
     let (n, from) = ok(srv.recv_from(&mut buf).await);
-    let raw = match buf.get(..n).map(|v| v.to_vec()) { Some(v) => v, None => panic!("short") };
+    let raw = match buf.get(..n).map(|v| v.to_vec()) {
+        Some(v) => v,
+        None => panic!("short"),
+    };
     assert!(ok(srv.handle_datagram(&raw, from)).is_some());
 
     // Unauthenticated seq=u64::MAX with a garbage tag must fail AEAD and leave
@@ -68,7 +68,10 @@ async fn forged_replay_seq_does_not_poison_the_session() {
 
     ok(client.send(b"after").await);
     let (n, from) = ok(srv.recv_from(&mut buf).await);
-    let raw = match buf.get(..n).map(|v| v.to_vec()) { Some(v) => v, None => panic!("short") };
+    let raw = match buf.get(..n).map(|v| v.to_vec()) {
+        Some(v) => v,
+        None => panic!("short"),
+    };
     let out = ok(srv.handle_datagram(&raw, from));
     assert_eq!(out.map(|v| v.2), Some(b"after".to_vec()));
 }
@@ -99,14 +102,25 @@ async fn pong_in_tcp_fallback_restores_udp_without_blocking() {
     let mut buf = BytesMut::with_capacity(2048);
     let (n, from) = ok(srv.recv_from(&mut buf).await);
     assert_eq!(from.port(), c.probe_source_port(), "probe source port differs from client log");
-    let raw = match buf.get(..n).map(|v| v.to_vec()) { Some(v) => v, None => panic!("short") };
-    let hdr = match srv.check_probe(&raw) { Some(v) => v, None => panic!("probe rejected") };
+    let raw = match buf.get(..n).map(|v| v.to_vec()) {
+        Some(v) => v,
+        None => panic!("short"),
+    };
+    let hdr = match srv.check_probe(&raw) {
+        Some(v) => v,
+        None => panic!("probe rejected"),
+    };
     ok(srv.reply_probe(hdr, from).await);
 
     let mut sentinel = false;
     for _ in 0..8 {
-        if let Some(Ok(RecvEvent::Pong)) = c.recv_once().await { sentinel = true; break; }
-        if c.failback_done() { break; }
+        if let Some(Ok(RecvEvent::Pong)) = c.recv_once().await {
+            sentinel = true;
+            break;
+        }
+        if c.failback_done() {
+            break;
+        }
     }
     assert!(sentinel, "main loop never saw the Pong");
     assert!(c.failback_done(), "client stayed in TCP_FALLBACK");
@@ -135,7 +149,10 @@ async fn forged_probe_is_never_answered() {
 
         let mut buf = BytesMut::with_capacity(2048);
         let (n, _) = ok(srv.recv_from(&mut buf).await);
-        let raw = match buf.get(..n).map(|v| v.to_vec()) { Some(v) => v, None => panic!("short") };
+        let raw = match buf.get(..n).map(|v| v.to_vec()) {
+            Some(v) => v,
+            None => panic!("short"),
+        };
         // Same responder path as kestreld: check first, then reply.
         let mut replied = false;
         if let Some(h) = srv.check_probe(&raw) {
