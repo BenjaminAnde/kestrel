@@ -347,8 +347,9 @@ ip netns exec "$CNS" tc qdisc del dev "$VETH_CLI" root 2>/dev/null || true
 # route/neighbour state settles. Give the tunnel a bounded grace period before
 # Level 2, otherwise ACL/FEC/multi-client inherit a half-dead client.
 echo "Waiting for tunnel to stabilize (5 pings)..."
+ip netns exec "$CNS" ip route flush cache || true
 SUCCESS=0
-for i in {1..30}; do
+for i in {1..60}; do
   if ip netns exec "$CNS" ping -c 1 -W 1 10.0.0.1 >/dev/null 2>&1; then
     SUCCESS=$((SUCCESS+1))
     if [ "$SUCCESS" -ge 5 ]; then
