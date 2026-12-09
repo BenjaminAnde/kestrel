@@ -1,4 +1,9 @@
-# Source-of-truth for the 5 000 LoC budget: Rust sources only.
+# Kestrel v2 — Rust source-of-truth for the split LoC budget.
+#
+# `tokei` itself still reports all files below; the authoritative split is
+# computed by `scripts/check_loc.sh` (CI runs it):
+#   * Production Rust LoC: crates/*/src/**/*.rs minus #[cfg(test)] modules (<= 5000)
+#   * Test Rust LoC:       #[cfg(test)] modules + crates/*/tests/*.rs + fuzz targets (<= 2000)
 exclude = [
   "target",
   "**/target",

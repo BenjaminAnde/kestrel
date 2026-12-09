@@ -21,12 +21,16 @@ End-to-end checks (need root, run in a disposable VM):
 sudo bash scripts/combat_test.sh
 ```
 
-## The 5,000 LoC budget
+## The split LoC budget
 
-CI enforces a Rust-only budget with `tokei` (see `.tokei.toml`). Non-Rust
-files (docs, YAML, shell) are not counted, but Rust additions must keep the
-total at or below 5,000 code lines. Prefer deleting or simplifying over
-adding.
+CI enforces two Rust-only budgets with `scripts/check_loc.sh` (see `.tokei.toml`):
+
+- **Production Rust LoC <= 5,000** — `crates/*/src/**/*.rs` without `#[cfg(test)]` modules.
+- **Test Rust LoC <= 2,000** — in-file test modules, `crates/*/tests/*.rs`, `fuzz/fuzz_targets/*.rs`.
+
+Non-Rust files (docs, YAML, shell) are not counted. Tests and fuzz targets no longer
+consume production headroom. Prefer deleting or simplifying over adding, but the
+wire-v2 headroom is now real (~1,900 lines).
 
 ## Code rules
 

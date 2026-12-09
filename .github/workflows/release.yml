@@ -33,15 +33,9 @@ jobs:
       - uses: taiki-e/install-action@71d339ebf191fcbc3d49cd04b9484a4261f29975 # v2.62.9
         with:
           tool: tokei
-      - name: LoC budget (tokei <= 5000)
+      - name: Split LoC budget (production <= 5000, tests <= 2000)
         shell: bash
-        run: |
-          set -euo pipefail
-          total=$(tokei --types Rust --exclude target --exclude .git --exclude docs \
-            --exclude .combat --output json | python3 -c \
-            'import json,sys; d=json.load(sys.stdin); print(sum(v["code"] for k,v in d.items() if k != "Total"))')
-          echo "Rust LoC: $total"
-          test "$total" -le 5000
+        run: bash scripts/check_loc.sh
 
   audit:
     name: audit + deny
