@@ -21,6 +21,10 @@ use tokio::sync::Semaphore;
 pub const KEY_SHARE_GROUP: u16 = 0x11EC; // X25519MLKEM768
 /// v2 extension carrying BLAKE3(EK)[0..4] so the server can pick the active KEM key.
 pub const KEY_ID_EXT: u16 = 0x4B45;
+/// v3 extension carrying the 16-byte server possession proof.
+pub const CONFIRM_EXT: u16 = 0x4B46;
+/// Wire v3: TLS application_data record type used for all post-handshake frames.
+pub const APP_DATA_TYPE: u8 = 0x17;
 const WINDOW: u64 = 60;
 /// Two 16,384-bit Bloom generations, each covering CACHE_TTL/2 = 45 s.
 /// An entry is remembered for at least 45 s and at most 90 s, with O(1)
@@ -192,10 +196,12 @@ pub struct ClientHelloInfo {
 /// Build a binary-valid TLS 1.3 ClientHello with key_share 0x11EC.
 /// key_share carries client X25519 pk || ML-KEM ciphertext (1120 bytes total);
 /// a TLS padding extension brings the whole record into 1.3-1.6 KB.
+/// RFC 8701 GREASE: both bytes equal `0x?A`, e.g. 0x0A0A … 0xFAFA.
 fn grease() -> Result<u16, StealthError> {
-    let mut b = [0u8; 2];
+    let mut b = [0u8; 1];
     getrandom::fill(&mut b).map_err(|_| StealthError::Random)?;
-    Ok(u16::from_be_bytes([(b[0] & 0xF0) | 0x0A, (b[1] & 0xF0) | 0x0A]))
+    let v = ((b[0] & 0x0F) << 4) | 0x0A;
+    Ok(u16::from_be_bytes([v, v]))
 }
 
 /// Chrome-shaped TLS 1.3 ClientHello with post-quantum X25519MLKEM768 key share.
@@ -248,7 +254,7 @@ pub fn build_client_hello(server_ek: &[u8], cfg: &StealthConfig, now: u64)
     alpn_list.extend_from_slice(&alpn);
     push_ext(&mut exts, 0x0010, &alpn_list);
 
-    push_ext(&mut exts, 0x0005, &[1, 0]); // status_request
+    push_ext(&mut exts, 0x0005, &[1, 0, 0]); // status_request (type=ocsp, empty context)
     // 0x000d signature_algorithms (Chrome order)
     let sigs = [
         0x0403u16, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0603, 0x0806, 0x0601,
@@ -273,8 +279,8 @@ pub fn build_client_hello(server_ek: &[u8], cfg: &StealthConfig, now: u64)
 
     push_ext(&mut exts, 0x002d, &[1, 0]); // psk_key_exchange_modes
     // 0x002b supported_versions: GREASE + TLS 1.3
-    push_ext(&mut exts, 0x002b, &[g5.to_be_bytes()[0], g5.to_be_bytes()[1], 0x03, 0x04]);
-    push_ext(&mut exts, 0x001b, &[2, 0x02, 0x02]); // compress_certificate: brotli
+    push_ext(&mut exts, 0x002b, &[4, g5.to_be_bytes()[0], g5.to_be_bytes()[1], 0x03, 0x04]);
+    push_ext(&mut exts, 0x001b, &[2, 0x02, 0x01]); // brotli + zlib
     push_ext(&mut exts, 0x4469, &[]); // application_settings
 
     let overhead = 82usize;
@@ -550,22 +556,34 @@ pub fn verify_confirm(secret: &[u8; 32], session_id: &[u8; 32],
     kestrel_crypto::ct_eq(&expected, confirm)
 }
 
-pub fn build_server_hello(server_x_pk: &[u8; 32], confirm: &[u8; 16]) -> Vec<u8> {
-    let mut exts = Vec::new();
-    push_ext(&mut exts, 0x002B, &[0x03, 0x04]);
-    let mut kd = Vec::with_capacity(48);
+/// Wire v3 ServerHello: a structurally valid TLS 1.3 ServerHello with a fresh
+/// 32-byte random, the client's session_id echoed, TLS_AES_128_GCM cipher, a
+/// full 1120-byte X25519MLKEM768 key share and a v3 confirmation extension.
+pub fn build_server_hello(server_x_pk: &[u8; 32], confirm: &[u8; 16],
+                          session_id: &[u8; 32], kem_ct: &[u8]) -> Vec<u8> {
+    let mut seed = Vec::with_capacity(64);
+    seed.extend_from_slice(confirm);
+    seed.extend_from_slice(session_id);
+    let random = blake3::hash(&seed);
+    let random = random.as_bytes();
+
+    let mut kd = Vec::with_capacity(32 + kem_ct.len());
     kd.extend_from_slice(server_x_pk);
-    kd.extend_from_slice(confirm);
+    kd.extend_from_slice(kem_ct);
     let mut ks = Vec::with_capacity(4 + kd.len());
     ks.extend_from_slice(&KEY_SHARE_GROUP.to_be_bytes());
     ks.extend_from_slice(&(kd.len() as u16).to_be_bytes());
     ks.extend_from_slice(&kd);
+
+    let mut exts = Vec::new();
+    push_ext(&mut exts, 0x002B, &[0x03, 0x04]);
     push_ext(&mut exts, 0x0033, &ks);
+    push_ext(&mut exts, CONFIRM_EXT, confirm);
 
     let mut body = Vec::with_capacity(74 + exts.len());
     body.extend_from_slice(&0x0303u16.to_be_bytes());
-    body.extend_from_slice(&[0u8; 32]);
-    body.extend_from_slice(&[0u8; 32]);
+    body.extend_from_slice(random);
+    body.extend_from_slice(session_id);
     body.extend_from_slice(&0x1302u16.to_be_bytes());
     body.push(0);
     body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
@@ -573,7 +591,37 @@ pub fn build_server_hello(server_x_pk: &[u8; 32], confirm: &[u8; 16]) -> Vec<u8>
     record(0x16, 0x0303, 0x02, &body)
 }
 
-pub struct ServerHelloInfo { pub x_pk: [u8; 32], pub confirm: [u8; 16] }
+/// Wrap a Kestrel control/data frame in a TLS 1.3 application_data record
+/// with 900–1380 byte length jitter (vision padding, SPEC §6).
+pub fn wrap_app_data(frame: &[u8]) -> Vec<u8> {
+    let mut target = 900usize + (frame.len() % 481);
+    target = target.max(frame.len() + 2);
+    let mut body = Vec::with_capacity(target);
+    body.extend_from_slice(&(frame.len() as u16).to_be_bytes());
+    body.extend_from_slice(frame);
+    body.resize(target, 0);
+    let mut out = Vec::with_capacity(5 + body.len());
+    out.push(APP_DATA_TYPE);
+    out.extend_from_slice(&0x0303u16.to_be_bytes());
+    out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Reverse `wrap_app_data`. Returns the embedded frame, ignoring padding.
+pub fn unwrap_app_data(record: &[u8]) -> Option<Vec<u8>> {
+    if record.first().copied() != Some(APP_DATA_TYPE) { return None; }
+    let len = be_u16(record.get(1..3)?)? as usize;
+    let body = record.get(5..5 + len)?;
+    let inner = be_u16(body.get(..2)?)? as usize;
+    body.get(2..2 + inner).map(|v| v.to_vec())
+}
+
+pub struct ServerHelloInfo {
+    pub x_pk: [u8; 32],
+    pub confirm: [u8; 16],
+    pub kem_ct: Vec<u8>,
+}
 
 pub fn parse_server_hello(bytes: &[u8]) -> Option<ServerHelloInfo> {
     let mut c = Cur::new(bytes);
@@ -592,6 +640,7 @@ pub fn parse_server_hello(bytes: &[u8]) -> Option<ServerHelloInfo> {
     let _ = b.u8()?;
     let ext_total = b.u16()? as usize;
     let mut e = Cur::new(b.take(ext_total)?);
+    let (mut x_pk, mut kem_ct, mut confirm) = (None, None, None);
     while !e.rest().is_empty() {
         let typ = e.u16()?;
         let len = e.u16()? as usize;
@@ -601,15 +650,19 @@ pub fn parse_server_hello(bytes: &[u8]) -> Option<ServerHelloInfo> {
             if k.u16()? != KEY_SHARE_GROUP { return None; }
             let kl = k.u16()? as usize;
             let kd = k.take(kl)?;
-            if kd.len() != 48 { return None; }
+            if kd.len() != 1120 { return None; }
             let mut xp = [0u8; 32];
-            let mut cf = [0u8; 16];
             xp.copy_from_slice(kd.get(..32)?);
-            cf.copy_from_slice(kd.get(32..)?);
-            return Some(ServerHelloInfo { x_pk: xp, confirm: cf });
+            kem_ct = Some(kd.get(32..)?.to_vec());
+            x_pk = Some(xp);
+        } else if typ == CONFIRM_EXT {
+            if d.len() != 16 { return None; }
+            let mut cf = [0u8; 16];
+            cf.copy_from_slice(d);
+            confirm = Some(cf);
         }
     }
-    None
+    Some(ServerHelloInfo { x_pk: x_pk?, confirm: confirm?, kem_ct: kem_ct? })
 }
 
 pub struct AcceptedHandshake { pub info: ClientHelloInfo, pub accepted: Accepted }
@@ -643,6 +696,15 @@ impl StealthServer {
         if e.1 >= 8 { return false; }
         e.1 += 1;
         true
+    }
+
+    /// Equal 40–80 ms phase jitter on both the authentic and decoy paths so
+    /// an active prober cannot classify the handshake by RTT alone.
+    async fn phase_jitter() {
+        let mut b = [0u8; 2];
+        if getrandom::fill(&mut b).is_err() { return; }
+        let ms = 40 + (u16::from_be_bytes(b) as u64 % 41);
+        tokio::time::sleep(Duration::from_millis(ms)).await;
     }
 
     /// One permit and one hard deadline for the entire handshake/relay session.
@@ -688,13 +750,14 @@ impl StealthServer {
                 None => return Err(StealthError::Length),
             }
         }
+        Self::phase_jitter().await;
         match inspect_first_bytes_for_server(&first, &self.secret, now_secs()) {
             Verdict::Authentic(info) => {
                 // The ServerHello must exist before the transcript hash, so the
                 // ephemeral share is generated first and reused for accept().
                 let srv = server_offer();
                 let confirm = server_confirm(&self.secret, &info.session_id, &srv.x_pk);
-                let reply = build_server_hello(&srv.x_pk, &confirm);
+                let reply = build_server_hello(&srv.x_pk, &confirm, &info.session_id, &info.kem_ct);
                 let accepted = match server_accept(srv, &self.keys, HandshakeInput {
                     ek_id: info.ek_id,
                     client_x_pk: &info.x_pk,
@@ -840,7 +903,7 @@ mod tests {
 
         let srv_offer = server_offer();
         let conf = server_confirm(&secret, &accepted.session_id, &srv_offer.x_pk);
-        let sh = build_server_hello(&srv_offer.x_pk, &conf);
+        let sh = build_server_hello(&srv_offer.x_pk, &conf, &accepted.session_id, &accepted.kem_ct);
         let srv = ok(server_accept(srv_offer, &KemKeySet::new(kp), HandshakeInput {
             ek_id: accepted.ek_id,
             client_x_pk: &accepted.x_pk,

@@ -95,8 +95,9 @@ async fn main() {
     let sh = match read_tls_record(&mut stream).await { Ok(v) => v, Err(e) => die(e) };
     let shi = match parse_server_hello(&sh) { Some(v) => v, None => die("bad ServerHello") };
     let ch_info = match parse_client_hello(&ch) { Some(v) => v, None => die("bad ClientHello") };
-    if !verify_confirm(&stealth_key(&scfg.stealth_psk), &ch_info.session_id, &shi.x_pk, &shi.confirm) {
-        die("ServerHello confirm tag mismatch");
+    if !verify_confirm(&stealth_key(&scfg.stealth_psk), &ch_info.session_id, &shi.x_pk, &shi.confirm)
+        || shi.kem_ct != offer.kem_ct {
+        die("ServerHello confirm/key_share mismatch");
     }
     let mut session = match client_finish(offer, &shi.x_pk, &ch, &sh) { Ok(v) => v, Err(e) => die(e) };
 

@@ -6,10 +6,12 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use bytes::{Buf, BytesMut};
-use kestrel_crypto::{alloc, make_rekey_frame, parse_rekey_frame, HEADROOM, Session};
+use kestrel_crypto::{
+    alloc, make_rekey_frame, open0, parse_rekey_frame, seal, Cipher, HEADROOM, Session,
+};
 use kestrel_stealth::{
-    build_client_hello, parse_client_hello, parse_server_hello, stealth_key, verify_confirm,
-    StealthConfig,
+    build_client_hello, parse_client_hello, parse_server_hello, stealth_key, unwrap_app_data,
+    verify_confirm, wrap_app_data, StealthConfig,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -103,6 +105,56 @@ pub fn header_mask(key: &[u8; 32], ct: &[u8]) -> [u8; HEADER_LEN] {
 
 pub fn apply_mask(hdr: &mut [u8], mask: &[u8; HEADER_LEN]) {
     for (b, m) in hdr.iter_mut().zip(mask.iter()) { *b ^= *m; }
+}
+
+/// Wire v3: FEC packets carry an AEAD tag over `header || lens || xor`, so an
+/// unauthenticated on-path packet can no longer poison a recovery group.
+fn fec_cipher(master: &[u8; 32]) -> Cipher {
+    let key = blake3::derive_key("Kestrel-v3/fec", master);
+    Cipher::new(&key).unwrap_or_else(|_| Cipher::new(&[0u8; 32]).unwrap_or_else(|_| unreachable!()))
+}
+
+fn fec_aad(hdr: UdpHeader, lens: &[u16; FEC_GROUP]) -> [u8; HEADER_LEN + 16] {
+    let mut aad = [0u8; HEADER_LEN + 16];
+    if let Some(v) = aad.get_mut(..HEADER_LEN) {
+        let _ = write_header(v, UdpHeader { flags: hdr.flags, conn_id: hdr.conn_id, seq: hdr.seq });
+    }
+    for (i, l) in lens.iter().enumerate() {
+        if let Some(v) = aad.get_mut(HEADER_LEN + i * 2..HEADER_LEN + i * 2 + 2) {
+            v.copy_from_slice(&l.to_be_bytes());
+        }
+    }
+    aad
+}
+
+fn seal_fec(cipher: &Cipher, hdr: UdpHeader, lens: &[u16; FEC_GROUP], xor: &[u8])
+    -> Result<Vec<u8>, TransportError>
+{
+    let mut b = alloc(xor.len());
+    if let Some(p) = b.get_mut(HEADROOM..HEADROOM + xor.len()) { p.copy_from_slice(xor); }
+    let aad = fec_aad(hdr, lens);
+    seal(cipher, &[0u8; 16], hdr.seq, &aad, &mut b)?;
+    let ct = b.get(HEADROOM..).ok_or(TransportError::Length)?;
+    let mut out = Vec::with_capacity(HEADER_LEN + 16 + ct.len());
+    let mut h = [0u8; HEADER_LEN];
+    write_header(&mut h, hdr)?;
+    out.extend_from_slice(&h);
+    for l in lens { out.extend_from_slice(&l.to_be_bytes()); }
+    out.extend_from_slice(ct);
+    Ok(out)
+}
+
+fn open_fec(cipher: &Cipher, hdr: UdpHeader, payload: &[u8]) -> Result<Vec<u8>, TransportError> {
+    if payload.len() < 16 + 16 { return Err(TransportError::Length); }
+    let mut lens = [0u16; FEC_GROUP];
+    for (i, l) in lens.iter_mut().enumerate() {
+        let at = i * 2;
+        *l = u16_at(payload, at).ok_or(TransportError::Length)?;
+    }
+    let mut b = BytesMut::from(payload.get(16..).ok_or(TransportError::Length)?);
+    let aad = fec_aad(hdr, &lens);
+    open0(cipher, &[0u8; 16], hdr.seq, &aad, &mut b)?;
+    Ok(b.to_vec())
 }
 
 /// Build a masked `0x52` rekey datagram from the crypto-layer control frame.
@@ -284,24 +336,55 @@ impl FecDecoder {
     }
 }
 
-/// Brutal token-bucket pacer (Mbps).
-pub struct Pacer { rate: Option<f64>, inner: Mutex<(f64, Instant)> }
-impl Pacer {
+/// BBR-lite pacer: estimates delivery rate and min RTT, cycles pacing gains
+/// 1.25/0.75/1.0 and treats `brutal_mbps` as a ceiling, not a target.
+pub struct Bbr {
+    cap: Option<f64>, inner: Mutex<(f64, Instant, f64, Duration, u8)>,
+}
+/// Historical name kept for call sites.
+pub type Pacer = Bbr;
+
+impl Bbr {
     pub fn new(mbps: Option<f64>) -> Self {
-        Self { rate: mbps, inner: Mutex::new((0.0, Instant::now())) }
+        Self { cap: mbps, inner: Mutex::new((0.0, Instant::now(), 2_000_000.0, Duration::from_millis(20), 0)) }
+    }
+    /// Feed a delivery sample: observed RTT and delivered bytes.
+    pub fn on_sample(&self, rtt: Duration, bytes: usize) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.2 = g.2 * 0.9 + (bytes as f64 / rtt.as_secs_f64().max(0.001)) * 0.1;
+            g.3 = g.3.min(rtt.max(Duration::from_millis(1)));
+        }
+    }
+    /// Loss feedback: back off on congestion, probe cautiously otherwise.
+    pub fn on_loss(&self, loss: f64) {
+        if let Ok(mut g) = self.inner.lock() {
+            if loss > 0.15 { g.2 *= 0.8; }
+            else if loss < 0.02 { g.2 *= 1.02; }
+            g.4 = (g.4 + 1) % 3;
+        }
     }
     pub async fn wait(&self, bytes: usize) {
-        let rate = match self.rate { Some(r) if r > 0.0 => r * 1_000_000.0 / 8.0, _ => return };
+        let (gain, rate) = {
+            let mut g = match self.inner.lock() { Ok(v) => v, Err(_) => return };
+            let now = Instant::now();
+            let elapsed = now.duration_since(g.1);
+            g.0 += elapsed.as_secs_f64() * g.2;
+            g.1 = now;
+            let gain = [1.25f64, 0.75, 1.0][g.4 as usize % 3];
+            let mut rate = g.2 * gain;
+            if let Some(cap) = self.cap { rate = rate.min(cap * 1_000_000.0 / 8.0); }
+            (gain, rate.max(1_000.0))
+        };
+        let _ = gain;
+        // Token bucket consume with the BBR-modulated rate.
         loop {
             let delay = {
                 let mut g = match self.inner.lock() { Ok(v) => v, Err(_) => return };
                 let now = Instant::now();
-                let last = g.1;
-                g.0 += now.duration_since(last).as_secs_f64() * rate;
+                g.0 += now.duration_since(g.1).as_secs_f64() * rate;
                 g.1 = now;
-                let need = bytes as f64;
-                if g.0 >= need { g.0 -= need; return; }
-                ((need - g.0) / rate).max(0.001)
+                if g.0 >= bytes as f64 { g.0 -= bytes as f64; return; }
+                ((bytes as f64 - g.0) / rate).max(0.0005)
             };
             tokio::time::sleep(Duration::from_secs_f64(delay)).await;
         }
@@ -442,20 +525,25 @@ pub fn spawn_tcp_reader(r: tokio::net::tcp::OwnedReadHalf) -> mpsc::Receiver<Tcp
     tokio::spawn(async move {
         let mut r = r;
         loop {
-            let head = match tokio::time::timeout(Duration::from_secs(180), read_exact_checked(&mut r, 19)).await {
-                Ok(Ok(v)) => v,
-                _ => break,
+            let rec_head = match tokio::time::timeout(Duration::from_secs(180), read_exact_checked(&mut r, 5)).await {
+                Ok(Ok(v)) => v, _ => break,
             };
-            let magic = head.first().copied().unwrap_or(0);
-            let cid = u64::from_be_bytes(head.get(1..9).unwrap_or(&[0; 8]).try_into().unwrap_or([0; 8]));
-            let len = match u16_at(&head, 9) { Some(v) => v as usize, None => break };
+            let rec_len = match u16_at(&rec_head, 3) { Some(v) => v as usize, None => break };
+            let body = match tokio::time::timeout(Duration::from_secs(180), read_exact_checked(&mut r, rec_len)).await {
+                Ok(Ok(v)) => v, _ => break,
+            };
+            let mut record = rec_head;
+            record.extend_from_slice(&body);
+            let frame = match unwrap_app_data(&record) { Some(v) => v, None => break };
+            if frame.len() < 19 { break; }
+            let magic = frame.first().copied().unwrap_or(0);
+            let cid = u64::from_be_bytes(frame.get(1..9).unwrap_or(&[0; 8]).try_into().unwrap_or([0; 8]));
+            let len = match u16_at(&frame, 9) { Some(v) => v as usize, None => break };
+            let seq = u64::from_be_bytes(frame.get(11..19).unwrap_or(&[0; 8]).try_into().unwrap_or([0; 8]));
+            let ct = match frame.get(19..19 + len) { Some(v) => v.to_vec(), None => break };
             if magic == MIGRATE_MAGIC {
-                let ct = match tokio::time::timeout(Duration::from_secs(180), read_exact_checked(&mut r, len)).await { Ok(Ok(v)) => v, _ => break };
-                let mseq = u64::from_be_bytes(head.get(11..19).unwrap_or(&[0; 8]).try_into().unwrap_or([0; 8]));
-                if tx.send(TcpMsg::Migration(cid, mseq, ct)).await.is_err() { break; }
+                if tx.send(TcpMsg::Migration(cid, seq, ct)).await.is_err() { break; }
             } else if magic == TCP_MAGIC {
-                let seq = u64::from_be_bytes(head.get(11..19).unwrap_or(&[0; 8]).try_into().unwrap_or([0; 8]));
-                let ct = match tokio::time::timeout(Duration::from_secs(180), read_exact_checked(&mut r, len)).await { Ok(Ok(v)) => v, _ => break };
                 if tx.send(TcpMsg::Frame(TcpFrame { conn_id: cid, seq, ciphertext: ct })).await.is_err() { break; }
             } else {
                 break;
@@ -466,13 +554,13 @@ pub fn spawn_tcp_reader(r: tokio::net::tcp::OwnedReadHalf) -> mpsc::Receiver<Tcp
 }
 
 async fn write_tcp_hdr<W: AsyncWriteExt + Unpin>(w: &mut W, magic: u8, conn_id: u64, seq: u64, ct: &[u8]) -> Result<(), TransportError> {
-    let mut head = [0u8; 19];
-    head[0] = magic;
+    let mut head = vec![0u8; 19];
+    if let Some(v) = head.first_mut() { *v = magic; }
     if let Some(v) = head.get_mut(1..9) { v.copy_from_slice(&conn_id.to_be_bytes()); }
     if let Some(v) = head.get_mut(9..11) { v.copy_from_slice(&(ct.len() as u16).to_be_bytes()); }
     if let Some(v) = head.get_mut(11..19) { v.copy_from_slice(&seq.to_be_bytes()); }
-    w.write_all(&head).await?;
-    w.write_all(ct).await?;
+    head.extend_from_slice(ct);
+    w.write_all(&wrap_app_data(&head)).await?;
     Ok(())
 }
 
@@ -495,6 +583,7 @@ pub struct ClientTransport {
     udp_session: Option<Arc<Mutex<Session>>>,
     fec_enc: FecEncoder,
     fec_dec: FecDecoder,
+    fec_cipher: Cipher,
     pacer: Pacer,
     quality: QualityMonitor,
     tcp_write: Option<tokio::net::tcp::OwnedWriteHalf>,
@@ -516,11 +605,12 @@ impl ClientTransport {
         let mut buffer = BytesMut::with_capacity(BUF_SIZE);
         buffer.resize(BUF_SIZE, 0);
         let hdr_key = header_key(session.master_secret());
+        let fec_cipher = fec_cipher(session.master_secret());
         Ok(Self {
             conn_id, server_udp, server_tcp, hopper,
             session: Arc::new(Mutex::new(session)),
             udp_session: None,
-            fec_enc: FecEncoder::default(), fec_dec: FecDecoder::default(),
+            fec_enc: FecEncoder::default(), fec_dec: FecDecoder::default(), fec_cipher,
             pacer: Pacer::new(mbps), quality: QualityMonitor::default(),
             tcp_write: None, tcp_rx: None, tcp_since: None, buffer, udp_blocked: false, udp_conn_id: conn_id,
             hop_base: server_udp, hdr_key, last_data_sent: Instant::now(), junk_sent: false, verbose: false,
@@ -617,6 +707,7 @@ impl ClientTransport {
             let mut s = self.session.lock().map_err(|_| TransportError::Lock)?;
             let r = rekey_datagram(&mut s, self.conn_id, &self.hdr_key)?;
             self.hdr_key = header_key(s.master_secret());
+            self.fec_cipher = fec_cipher(s.master_secret());
             r
         };
         if on_tcp {
@@ -631,6 +722,7 @@ impl ClientTransport {
             let mut s = self.session.lock().map_err(|_| TransportError::Lock)?;
             s.rekey(&input)?;
             self.hdr_key = header_key(s.master_secret());
+            self.fec_cipher = fec_cipher(s.master_secret());
         }
         if self.verbose { eprintln!("[CLI] rekey: new epoch (0x52)"); }
         Ok(())
@@ -680,18 +772,19 @@ impl ClientTransport {
         buf.advance(off);
         let hmask = header_mask(&self.hdr_key, buf.get(HEADER_LEN..).unwrap_or_default());
         if let Some(h) = buf.get_mut(..HEADER_LEN) { apply_mask(h, &hmask); }
-        if let Some(mut fec) = self.fec_enc.push(seq, buf.get(HEADER_LEN..).ok_or(TransportError::Length)?) {
-            // The encoder does not know conn_id; set it here or the server
-            // sees FEC with conn_id=0 and reports "unknown conn_id".
-            if let Some(hdr) = parse_header(&fec) {
-                let hmask = header_mask(&self.hdr_key, fec.get(HEADER_LEN..).unwrap_or_default());
-                if let Some(h) = fec.get_mut(..HEADER_LEN) {
-                    let _ = write_header(h, UdpHeader { conn_id: self.conn_id, ..hdr });
-                    apply_mask(h, &hmask);
-                }
+        if let Some(fec) = self.fec_enc.push(seq, buf.get(HEADER_LEN..).ok_or(TransportError::Length)?) {
+            let base = parse_header(&fec).map(|h| h.seq).ok_or(TransportError::Length)?;
+            let mut lens = [0u16; FEC_GROUP];
+            for (i, l) in lens.iter_mut().enumerate() {
+                *l = u16_at(&fec, HEADER_LEN + i * 2).ok_or(TransportError::Length)?;
             }
-            self.pacer.wait(fec.len()).await;
-            let res = sock.send_to(&fec, self.server_udp).await;
+            let xor = fec.get(HEADER_LEN + 16..).ok_or(TransportError::Length)?;
+            let hdr = UdpHeader { flags: FLAG_FEC, conn_id: self.conn_id, seq: base };
+            let mut sealed = seal_fec(&self.fec_cipher, hdr, &lens, xor)?;
+            let m = header_mask(&self.hdr_key, sealed.get(HEADER_LEN..).unwrap_or_default());
+            if let Some(h) = sealed.get_mut(..HEADER_LEN) { apply_mask(h, &m); }
+            self.pacer.wait(sealed.len()).await;
+            let res = sock.send_to(&sealed, self.server_udp).await;
             if let Err(e) = res {
                 self.udp_blocked = true;
                 if e.kind() == std::io::ErrorKind::PermissionDenied { self.quality.note_blocked(); }
@@ -700,6 +793,8 @@ impl ClientTransport {
         }
         self.pacer.wait(buf.len()).await;
         self.quality.on_sent();
+        self.pacer.on_loss(self.quality.loss_ratio());
+        self.pacer.on_sample(self.hopper.baseline.max(Duration::from_millis(1)), buf.len());
         let res = sock.send_to(buf.as_ref(), self.server_udp).await;
         if let Err(e) = res {
             self.udp_blocked = true;
@@ -747,19 +842,19 @@ impl ClientTransport {
                 let mut s = match self.session.lock() { Ok(v) => v, Err(_) => return Err(TransportError::Lock) };
                 s.rekey(&input)?;
                 self.hdr_key = header_key(s.master_secret());
+            self.fec_cipher = fec_cipher(s.master_secret());
             }
             self.quality.reset();
             if self.verbose { eprintln!("[CLI] rekey: adopted peer epoch (0x52)"); }
             return Ok(None);
         }
         let (seq, ct) = if hdr.flags & FLAG_FEC != 0 {
-            if payload.len() < 16 { return Ok(None); }
+            let xor = match open_fec(&self.fec_cipher, hdr, payload) { Ok(v) => v, Err(_) => return Ok(None) };
             let mut lens = [0u16; FEC_GROUP];
             for (i, l) in lens.iter_mut().enumerate() {
                 *l = match u16_at(payload, i * 2) { Some(v) => v, None => return Ok(None) };
             }
-            let xor = payload.get(16..).ok_or(TransportError::Length)?;
-            match self.fec_dec.on_fec(hdr.seq, lens, xor) {
+            match self.fec_dec.on_fec(hdr.seq, lens, &xor) {
                 Some(v) => v,
                 None => return Ok(None),
             }
@@ -869,12 +964,19 @@ impl ClientTransport {
         let hello = parse_server_hello(&sh).ok_or(TransportError::Format)?;
         let ch_info = parse_client_hello(&ch).ok_or(TransportError::Format)?;
         if !verify_confirm(&stealth_key(&cfg.stealth_psk), &ch_info.session_id,
-                           &hello.x_pk, &hello.confirm) {
+                           &hello.x_pk, &hello.confirm) || hello.kem_ct != offer.kem_ct {
             return Err(TransportError::Format);
         }
         let mut sess = kestrel_crypto::client_finish(offer, &hello.x_pk, &ch, &sh)?;
 
-        let ah = read_exact_checked(&mut s, 11).await?;
+        let rec_head = read_exact_checked(&mut s, 5).await?;
+        let rec_len = rec_head.get(3..5)
+            .and_then(|v| Some(u16::from_be_bytes([*v.first()?, *v.get(1)?]) as usize))
+            .ok_or(TransportError::Length)?;
+        let body = read_exact_checked(&mut s, rec_len).await?;
+        let mut record = rec_head;
+        record.extend_from_slice(&body);
+        let ah = unwrap_app_data(&record).ok_or(TransportError::Format)?;
         if ah.first().copied() != Some(ASSIGN_MAGIC) { return Err(TransportError::Format); }
         let new_cid = ah.get(1..9)
             .and_then(|v| v.try_into().ok())
@@ -883,7 +985,7 @@ impl ClientTransport {
         let alen = ah.get(9..11)
             .and_then(|v| Some(u16::from_be_bytes([*v.first()?, *v.get(1)?]) as usize))
             .ok_or(TransportError::Length)?;
-        let act = read_exact_checked(&mut s, alen).await?;
+        let act = ah.get(11..11 + alen).ok_or(TransportError::Length)?.to_vec();
         let mut full = BytesMut::with_capacity(HEADROOM + act.len());
         full.resize(HEADROOM, 0);
         full.extend_from_slice(&act);
@@ -985,6 +1087,8 @@ pub struct PeerState {
     pub session: Arc<Mutex<Session>>,
     pub hdr_key: [u8; 32],
     pub fec: FecDecoder,
+    pub fec_enc: FecEncoder,
+    pub fec_cipher: Cipher,
     pub last_seen: Instant,
 }
 
@@ -1006,8 +1110,13 @@ impl ServerTransport {
     }
     pub fn register(&self, conn_id: u64, addr: SocketAddr, session: Session) {
         let hdr_key = header_key(session.master_secret());
+        let fec_cipher = fec_cipher(session.master_secret());
         if let Ok(mut p) = self.peers.write() {
-            p.insert(conn_id, PeerState { addr, session: Arc::new(Mutex::new(session)), hdr_key, fec: FecDecoder::default(), last_seen: Instant::now() });
+            p.insert(conn_id, PeerState {
+                addr, session: Arc::new(Mutex::new(session)), hdr_key,
+                fec: FecDecoder::default(), fec_enc: FecEncoder::default(),
+                fec_cipher, last_seen: Instant::now(),
+            });
         }
     }
 
@@ -1035,16 +1144,17 @@ impl ServerTransport {
         };
         if hdr.flags & FLAG_REKEY != 0 {
             let shared = self.session(hdr.conn_id).ok_or(TransportError::Length)?;
-            let (input, new_key) = {
+            let (input, new_key, new_fec) = {
                 let mut s = match shared.lock() { Ok(v) => v, Err(_) => return Err(TransportError::Lock) };
                 let input = parse_rekey_frame(hdr.conn_id, hdr.seq, payload, &mut s)?;
                 s.rekey(&input)?;
-                (input, header_key(s.master_secret()))
+                (input, header_key(s.master_secret()), fec_cipher(s.master_secret()))
             };
             let _ = input;
             if let Ok(mut peers) = self.peers.write()
                 && let Some(p) = peers.get_mut(&hdr.conn_id) {
                 p.hdr_key = new_key;
+                p.fec_cipher = new_fec;
                 p.last_seen = Instant::now();
             }
             return Ok(None);
@@ -1054,16 +1164,14 @@ impl ServerTransport {
         let rec = {
             let mut peers = match self.peers.write() { Ok(v) => v, Err(_) => return Err(TransportError::Lock) };
             let peer = match peers.get_mut(&hdr.conn_id) { Some(v) => v, None => return Ok(None) };
-            let fec = &mut peer.fec;
-            if fec.len() > 512 { fec.prune(hdr.seq.saturating_sub(512 * FEC_GROUP as u64)); }
+            if peer.fec.len() > 512 { peer.fec.prune(hdr.seq.saturating_sub(512 * FEC_GROUP as u64)); }
             if hdr.flags & FLAG_FEC != 0 {
-                if payload.len() < 16 { return Ok(None); }
+                let xor = match open_fec(&peer.fec_cipher, hdr, payload) { Ok(v) => v, Err(_) => return Ok(None) };
                 let mut lens = [0u16; FEC_GROUP];
                 for (i, l) in lens.iter_mut().enumerate() { *l = match u16_at(payload, i * 2) { Some(v) => v, None => return Ok(None) }; }
-                let xor = match payload.get(16..) { Some(v) => v, None => return Ok(None) };
-                fec.on_fec(hdr.seq, lens, xor)
+                peer.fec.on_fec(hdr.seq, lens, &xor)
             } else {
-                fec.on_data(hdr.seq, payload)
+                peer.fec.on_data(hdr.seq, payload)
             }
         };
         match rec {
@@ -1209,15 +1317,15 @@ impl ServerTransport {
         };
         let needs = match shared.lock() { Ok(s) => s.needs_rekey(), Err(_) => false };
         if !needs { return Ok(None); }
-        let (datagram, input, new_key) = {
+        let (datagram, input, new_key, new_fec) = {
             let mut s = match shared.lock() { Ok(v) => v, Err(_) => return Err(TransportError::Lock) };
             let (dg, input) = rekey_datagram(&mut s, conn_id, &hdr_key)?;
             s.rekey(&input)?;
-            (dg, input, header_key(s.master_secret()))
+            (dg, input, header_key(s.master_secret()), fec_cipher(s.master_secret()))
         };
         let _ = input;
         if let Ok(mut peers) = self.peers.write()
-            && let Some(p) = peers.get_mut(&conn_id) { p.hdr_key = new_key; }
+            && let Some(p) = peers.get_mut(&conn_id) { p.hdr_key = new_key; p.fec_cipher = new_fec; }
         Ok(Some((self.socket.clone(), datagram, addr)))
     }
 
@@ -1225,6 +1333,13 @@ impl ServerTransport {
     /// the transport lock before the async send (B-006).
     pub fn prepare_send(&self, conn_id: u64, plain: &[u8])
         -> Result<PreparedSend, TransportError> {
+        Ok(self.prepare_send_with_fec(conn_id, plain)?.0)
+    }
+
+    /// Wire v3 downlink FEC: returns the data datagram and, every 8 packets,
+    /// an authenticated redundancy datagram for the reverse direction.
+    pub fn prepare_send_with_fec(&self, conn_id: u64, plain: &[u8])
+        -> Result<(PreparedSend, Option<PreparedSend>), TransportError> {
         let (addr, shared, hdr_key) = {
             let peers = match self.peers.read() { Ok(v) => v, Err(_) => return Err(TransportError::Lock) };
             let peer = peers.get(&conn_id).ok_or(TransportError::Length)?;
@@ -1232,7 +1347,7 @@ impl ServerTransport {
         };
         let mut b = alloc(plain.len());
         if let Some(dst) = b.get_mut(HEADROOM..) { dst.copy_from_slice(plain); }
-        {
+        let seq = {
             let mut s = match shared.lock() { Ok(v) => v, Err(_) => return Err(TransportError::Lock) };
             let seq = s.tx_seq();
             let aad = data_aad(UdpHeader { flags: 0, conn_id, seq });
@@ -1240,10 +1355,26 @@ impl ServerTransport {
             let off = HEADROOM - HEADER_LEN;
             if let Some(h) = b.get_mut(off..off + HEADER_LEN) { write_header(h, UdpHeader { flags: 0, conn_id, seq })?; }
             b.advance(off);
-        }
+            seq
+        };
         let hmask = header_mask(&hdr_key, b.get(HEADER_LEN..).unwrap_or_default());
         if let Some(h) = b.get_mut(..HEADER_LEN) { apply_mask(h, &hmask); }
-        Ok((self.socket.clone(), b.to_vec(), addr))
+        let data = (self.socket.clone(), b.to_vec(), addr);
+
+        let mut peers = match self.peers.write() { Ok(v) => v, Err(_) => return Err(TransportError::Lock) };
+        let peer = match peers.get_mut(&conn_id) { Some(v) => v, None => return Err(TransportError::Length) };
+        let raw = match peer.fec_enc.push(seq, b.get(HEADER_LEN..).unwrap_or_default()) {
+            Some(v) => v, None => return Ok((data, None)),
+        };
+        let base = parse_header(&raw).map(|h| h.seq).ok_or(TransportError::Length)?;
+        let mut lens = [0u16; FEC_GROUP];
+        for (i, l) in lens.iter_mut().enumerate() { *l = u16_at(&raw, HEADER_LEN + i * 2).ok_or(TransportError::Length)?; }
+        let xor = raw.get(HEADER_LEN + 16..).ok_or(TransportError::Length)?;
+        let hdr = UdpHeader { flags: FLAG_FEC, conn_id, seq: base };
+        let mut sealed = seal_fec(&peer.fec_cipher, hdr, &lens, xor)?;
+        let m = header_mask(&hdr_key, sealed.get(HEADER_LEN..).unwrap_or_default());
+        if let Some(h) = sealed.get_mut(..HEADER_LEN) { apply_mask(h, &m); }
+        Ok((data, Some((self.socket.clone(), sealed, addr))))
     }
 
     /// Seal and send one datagram to the peer's active UDP address.
@@ -1251,8 +1382,9 @@ impl ServerTransport {
         if let Some((sock, rekey, addr)) = self.prepare_rekey(conn_id)? {
             sock.send_to(&rekey, addr).await?;
         }
-        let (sock, datagram, addr) = self.prepare_send(conn_id, plain)?;
+        let ((sock, datagram, addr), fec) = self.prepare_send_with_fec(conn_id, plain)?;
         sock.send_to(&datagram, addr).await?;
+        if let Some((sock, dg, addr)) = fec { sock.send_to(&dg, addr).await?; }
         Ok(())
     }
 
@@ -1287,6 +1419,15 @@ mod tests {
         (c, acc.session, ek)
     }
     fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T { match r { Ok(v) => v, Err(e) => panic!("{e:?}") } }
+
+    async fn read_tls_frame<R: tokio::io::AsyncReadExt + Unpin>(r: &mut R) -> Result<Vec<u8>, TransportError> {
+        let h = read_exact_checked(r, 5).await?;
+        let n = u16_at(&h, 3).ok_or(TransportError::Length)? as usize;
+        let b = read_exact_checked(r, n).await?;
+        let mut rec = h;
+        rec.extend_from_slice(&b);
+        unwrap_app_data(&rec).ok_or(TransportError::Format)
+    }
 
     fn mask_raw(raw: &mut [u8], key: &[u8; 32]) {
         if raw.len() < HEADER_LEN { return; }
@@ -1497,7 +1638,7 @@ mod tests {
             let secret = stealth_key(&TEST_PSK);
             let srv = server_offer();
             let conf = server_confirm(&secret, &info.session_id, &srv.x_pk);
-            let sh = build_server_hello(&srv.x_pk, &conf);
+            let sh = build_server_hello(&srv.x_pk, &conf, &info.session_id, &info.kem_ct);
             let acc = match server_accept(srv, &KemKeySet::new(kp), HandshakeInput {
                 ek_id: info.ek_id, client_x_pk: &info.x_pk, kem_ct: &info.kem_ct,
                 client_hello: ch, server_hello: &sh, now: 0,
@@ -1505,17 +1646,17 @@ mod tests {
             if s.write_all(&sh).await.is_err() { return; }
             let mut sess = acc.session;
             let assign = mock_assign(&mut sess, cid);
-            if s.write_all(&assign).await.is_err() { return; }
-            let mh = match read_exact_checked(&mut s, 19).await { Ok(v) => v, Err(_) => return };
+            if s.write_all(&wrap_app_data(&assign)).await.is_err() { return; }
+            let mh = match read_tls_frame(&mut s).await { Ok(v) => v, Err(_) => return };
             let mlen = match u16_at(&mh, 9) { Some(v) => v as usize, None => return };
-            let mct = match read_exact_checked(&mut s, mlen).await { Ok(v) => v, Err(_) => return };
+            let mct = match mh.get(19..19 + mlen) { Some(v) => v.to_vec(), None => return };
             let mseq = u64::from_be_bytes(mh.get(11..19).unwrap_or(&[0; 8]).try_into().unwrap_or([0; 8]));
             let mut mbuf = BytesMut::from(mct.as_slice());
             if sess.open_raw(mseq, &migrate_aad(cid, mseq), &mut mbuf).is_err() { return; }
-            let fh = match read_exact_checked(&mut s, 19).await { Ok(v) => v, Err(_) => return };
+            let fh = match read_tls_frame(&mut s).await { Ok(v) => v, Err(_) => return };
             let flen = match u16_at(&fh, 9) { Some(v) => v as usize, None => return };
             let fseq = u64::from_be_bytes(fh.get(11..19).unwrap_or(&[0; 8]).try_into().unwrap_or([0; 8]));
-            let fct = match read_exact_checked(&mut s, flen).await { Ok(v) => v, Err(_) => return };
+            let fct = match fh.get(19..19 + flen) { Some(v) => v.to_vec(), None => return };
             let mut pf = BytesMut::with_capacity(HEADROOM + fct.len());
             pf.resize(HEADROOM, 0);
             pf.extend_from_slice(&fct);
@@ -1713,7 +1854,7 @@ mod tests {
             let info = match parse_client_hello(ch) { Some(v) => v, None => return };
             let srv = server_offer();
             let conf = server_confirm(&stealth_key(&TEST_PSK), &info.session_id, &srv.x_pk);
-            let sh = build_server_hello(&srv.x_pk, &conf);
+            let sh = build_server_hello(&srv.x_pk, &conf, &info.session_id, &info.kem_ct);
             let acc = match server_accept(srv, &KemKeySet::new(kp), HandshakeInput {
                 ek_id: info.ek_id, client_x_pk: &info.x_pk, kem_ct: &info.kem_ct,
                 client_hello: ch, server_hello: &sh, now: 0,
@@ -1721,10 +1862,8 @@ mod tests {
             if s.write_all(&sh).await.is_err() { return; }
             let mut sess = acc.session;
             let assign = mock_assign(&mut sess, ca);
-            if s.write_all(&assign).await.is_err() { return; }
-            let mh = match read_exact_checked(&mut s, 19).await { Ok(v) => v, Err(_) => return };
-            let ml = match u16_at(&mh, 9) { Some(v) => v as usize, None => return };
-            let _ = read_exact_checked(&mut s, ml).await;
+            if s.write_all(&wrap_app_data(&assign)).await.is_err() { return; }
+            let _ = match read_tls_frame(&mut s).await { Ok(v) => v, Err(_) => return };
             let _ = s;
         });
 

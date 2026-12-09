@@ -209,10 +209,12 @@ async fn main() {
                     if let Ok(mut m) = writers_out.lock() { m.remove(&cid); }
                 }
             } else {
-                let prepared = t_out.lock().await.prepare_send(cid, &p);
+                let prepared = t_out.lock().await.prepare_send_with_fec(cid, &p);
                 match prepared {
-                    Ok((sock, dg, addr)) => {
+                    Ok(((sock, dg, addr), fec)) => {
                         if let Err(e) = sock.send_to(&dg, addr).await { eprintln!("udp reply: {e:?}"); }
+                        if let Some((sock, dg, addr)) = fec
+                            && let Err(e) = sock.send_to(&dg, addr).await { eprintln!("udp fec: {e:?}"); }
                     }
                     Err(e) => eprintln!("udp prepare: {e:?}"),
                 }

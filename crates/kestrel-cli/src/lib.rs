@@ -10,7 +10,7 @@ use std::time::Duration;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use kestrel_crypto::KemKeySet;
-use kestrel_stealth::{valid_dns_name, StealthConfig};
+use kestrel_stealth::{unwrap_app_data, valid_dns_name, wrap_app_data, StealthConfig};
 use kestrel_tun::{AllowedIps, TunError};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
@@ -326,7 +326,7 @@ pub fn make_assign_frame(session: &mut kestrel_crypto::Session, conn_id: u64, ip
     out.extend_from_slice(&conn_id.to_be_bytes());
     out.extend_from_slice(&(ct.len() as u16).to_be_bytes());
     out.extend_from_slice(ct);
-    Ok(out)
+    Ok(wrap_app_data(&out))
 }
 
 pub fn parse_assign_frame(ct: &[u8], conn_id: u64, session: &mut kestrel_crypto::Session)
@@ -377,18 +377,24 @@ pub async fn read_tls_record<R: AsyncReadExt + Unpin>(r: &mut R) -> Result<Vec<u
 pub async fn read_assign_frame<R: AsyncReadExt + Unpin>(r: &mut R, session: &mut kestrel_crypto::Session)
     -> Result<(u64, Ipv4Addr, Ipv6Addr), String>
 {
-    let head = read_exact_timeout(r, 11).await?;
-    if head.first().copied() != Some(ASSIGN_MAGIC) { return Err("bad assign frame magic".into()); }
-    let cid = head.get(1..9)
+    let head = read_exact_timeout(r, 5).await?;
+    let rec_len = head.get(3..5)
+        .and_then(|s| Some(u16::from_be_bytes([*s.first()?, *s.get(1)?]) as usize))
+        .ok_or("bad TLS application record")?;
+    let body = read_exact_timeout(r, rec_len).await?;
+    let mut record = head;
+    record.extend_from_slice(&body);
+    let frame = unwrap_app_data(&record).ok_or("bad application_data frame")?;
+    if frame.first().copied() != Some(ASSIGN_MAGIC) { return Err("bad assign frame magic".into()); }
+    let cid = frame.get(1..9)
         .and_then(|s| s.try_into().ok())
         .map(u64::from_be_bytes)
         .ok_or("bad assign conn_id")?;
-    let len = head.get(9..11)
+    let len = frame.get(9..11)
         .and_then(|s| Some(u16::from_be_bytes([*s.first()?, *s.get(1)?]) as usize))
         .ok_or("bad assign length")?;
-    if len > 256 { return Err("assign frame too large".into()); }
-    let ct = read_exact_timeout(r, len).await?;
-    let (ip, ip6) = parse_assign_frame(&ct, cid, session).map_err(|e| format!("{e:?}"))?;
+    let ct = frame.get(11..11 + len).ok_or("bad assign ciphertext")?;
+    let (ip, ip6) = parse_assign_frame(ct, cid, session).map_err(|e| format!("{e:?}"))?;
     Ok((cid, ip, ip6))
 }
 
@@ -476,6 +482,17 @@ mod tests {
         match r { Ok(v) => v, Err(e) => panic!("kestrel engine error: {e:?}") }
     }
 
+    async fn read_tls_frame<R: tokio::io::AsyncReadExt + Unpin>(r: &mut R) -> Result<Vec<u8>, String> {
+        let h = read_exact_timeout(r, 5).await?;
+        let n = h.get(3..5)
+            .and_then(|v| Some(u16::from_be_bytes([*v.first()?, *v.get(1)?]) as usize))
+            .ok_or("bad record length")?;
+        let b = read_exact_timeout(r, n).await?;
+        let mut rec = h;
+        rec.extend_from_slice(&b);
+        unwrap_app_data(&rec).ok_or_else(|| "bad application data".to_string())
+    }
+
     use super::*;
     use bytes::BytesMut;
     use kestrel_crypto::{
@@ -547,7 +564,7 @@ mod tests {
         let info = match parse_client_hello(&ch) { Some(v) => v, None => panic!("CH parse") };
         let srv = server_offer();
         let conf = server_confirm(&stealth_key(&TEST_PSK), &info.session_id, &srv.x_pk);
-        let sh = build_server_hello(&srv.x_pk, &conf);
+        let sh = build_server_hello(&srv.x_pk, &conf, &info.session_id, &info.kem_ct);
         let acc = err(server_accept(srv, &KemKeySet::new(kp), HandshakeInput {
             ek_id: info.ek_id, client_x_pk: &info.x_pk, kem_ct: &info.kem_ct,
             client_hello: &ch, server_hello: &sh, now,
@@ -605,7 +622,7 @@ mod tests {
             let hi = match parse_client_hello(ch) { Some(v) => v, None => return };
             let srv = server_offer();
             let conf = server_confirm(&stealth_key(&TEST_PSK), &hi.session_id, &srv.x_pk);
-            let sh = build_server_hello(&srv.x_pk, &conf);
+            let sh = build_server_hello(&srv.x_pk, &conf, &hi.session_id, &hi.kem_ct);
             let a = match server_accept(srv, &keys, HandshakeInput {
                 ek_id: hi.ek_id, client_x_pk: &hi.x_pk, kem_ct: &hi.kem_ct,
                 client_hello: ch, server_hello: &sh, now: 0,
@@ -614,13 +631,12 @@ mod tests {
             let mut server_session = a.session;
             let assign = match make_assign_frame(&mut server_session, new_cid, new_ip, Ipv6Addr::LOCALHOST) { Ok(v) => v, Err(_) => return };
             if s.write_all(&assign).await.is_err() { return; }
-            let mh = match read_exact_timeout(&mut s, 19).await { Ok(v) => v, Err(_) => return };
-            let ml = u16::from_be_bytes([mh.get(9).copied().unwrap_or(0), mh.get(10).copied().unwrap_or(0)]) as usize;
-            let _ = read_exact_timeout(&mut s, ml).await;
-            let fh = match read_exact_timeout(&mut s, 19).await { Ok(v) => v, Err(_) => return };
-            let fl = u16::from_be_bytes([fh.get(9).copied().unwrap_or(0), fh.get(10).copied().unwrap_or(0)]) as usize;
+            let mh = match read_tls_frame(&mut s).await { Ok(v) => v, Err(_) => return };
+            let _ = mh;
+            let fh = match read_tls_frame(&mut s).await { Ok(v) => v, Err(_) => return };
             let fseq = u64::from_be_bytes(fh.get(11..19).unwrap_or(&[0; 8]).try_into().unwrap_or([0; 8]));
-            let fct = match read_exact_timeout(&mut s, fl).await { Ok(v) => v, Err(_) => return };
+            let fl = match fh.get(9..11) { Some(v) => u16::from_be_bytes([v[0], v[1]]) as usize, None => return };
+            let fct = match fh.get(19..19 + fl) { Some(v) => v.to_vec(), None => return };
             let mut full = bytes::BytesMut::with_capacity(kestrel_crypto::HEADROOM + fct.len());
             full.resize(kestrel_crypto::HEADROOM, 0);
             full.extend_from_slice(&fct);
@@ -677,7 +693,7 @@ mod tests {
         let info = match parse_client_hello(&ch) { Some(v) => v, None => panic!("CH parse") };
         let srv = server_offer();
         let conf = server_confirm(&stealth_key(&TEST_PSK), &info.session_id, &srv.x_pk);
-        let sh = build_server_hello(&srv.x_pk, &conf);
+        let sh = build_server_hello(&srv.x_pk, &conf, &info.session_id, &info.kem_ct);
         let acc = err(server_accept(srv, &KemKeySet::new(kp), HandshakeInput {
             ek_id: info.ek_id, client_x_pk: &info.x_pk, kem_ct: &info.kem_ct,
             client_hello: &ch, server_hello: &sh, now,
