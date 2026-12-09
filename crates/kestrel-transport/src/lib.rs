@@ -861,19 +861,39 @@ impl ClientTransport {
         self.hopper.load(0).and_then(|s| s.local_addr().ok()).map(|a| a.port()).unwrap_or(0)
     }
     /// Fresh primary socket; callers reload it through PortHopper::load().
+    /// Replace socket 0 with a genuinely fresh UDP port. Linux caches the
+    /// EPERM from an ICMP port-unreachable on the socket, so reusing any old
+    /// local address keeps the poisoned state forever.
     pub fn rebind_primary_socket(&mut self) {
-        let ip = self.hopper.load(0).and_then(|s| s.local_addr().ok()).map(|a| a.ip()).unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-        let addr = SocketAddr::new(ip, 0);
-        let raw = match socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::DGRAM, Some(socket2::Protocol::UDP)) {
-            Ok(v) => v,
-            Err(_) => return,
-        };
-        if raw.bind(&socket2::SockAddr::from(addr)).is_err() || raw.set_nonblocking(true).is_err() {
-            return;
-        }
-        let std_sock: std::net::UdpSocket = raw.into();
-        if let Ok(new) = UdpSocket::from_std(std_sock) {
-            self.hopper.store(0, new);
+        let old_port = self.hopper.load(0).and_then(|s| s.local_addr().ok()).map(|a| a.port());
+        let bind: SocketAddr = SocketAddr::from(([0, 0, 0, 0], 0));
+        for _ in 0..8 {
+            let raw = match socket2::Socket::new(socket2::Domain::for_address(bind), socket2::Type::DGRAM, Some(socket2::Protocol::UDP)) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let _ = raw.set_recv_buffer_size(SOCK_BUF);
+            let _ = raw.set_send_buffer_size(SOCK_BUF);
+            if raw.bind(&socket2::SockAddr::from(bind)).is_err() || raw.set_nonblocking(true).is_err() {
+                continue;
+            }
+            let new = match UdpSocket::from_std(raw.into()) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let new_port = match new.local_addr() {
+                Ok(a) => a.port(),
+                Err(_) => continue,
+            };
+            if old_port == Some(new_port) {
+                continue;
+            }
+            if self.hopper.store(0, new) {
+                if self.verbose {
+                    eprintln!("[CLI] primary UDP socket rebound: {:?} -> {}", old_port, new_port);
+                }
+                return;
+            }
         }
     }
     /// Install a TCP fallback manually (used by the state-machine integration test).
