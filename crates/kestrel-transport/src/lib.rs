@@ -1039,7 +1039,6 @@ impl ClientTransport {
             match res {
                 Ok(_) => {
                     self.last_eperm = None;
-                    self.udp_quiet_until = Instant::now() + Duration::from_secs(3);
                     return Ok(());
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
