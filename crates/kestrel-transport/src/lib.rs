@@ -893,6 +893,10 @@ impl ClientTransport {
         self.tcp_rx = None;
         self.tcp_since = None;
         self.udp_blocked = false;
+        // Sequence spaces differ between the TCP and UDP sessions: never carry
+        // a half-built FEC group across the failover boundary.
+        self.fec_enc = FecEncoder::default();
+        self.fec_dec = FecDecoder::default();
         self.last_data_sent = Instant::now();
         self.quality.reset();
     }
@@ -1120,6 +1124,8 @@ impl ClientTransport {
                     self.tcp_rx = None;
                     self.tcp_since = None;
                     self.udp_blocked = false;
+                    self.fec_enc = FecEncoder::default();
+                    self.fec_dec = FecDecoder::default();
                     self.quality.reset();
                 }
             }
@@ -1242,6 +1248,13 @@ impl ClientTransport {
                 if self.verbose && hdr.flags != 0 {
                     eprintln!("[CLI] received packet from {from}, flags={:#x}, len={}", hdr.flags, raw.len());
                 }
+                // During TCP_FALLBACK `self.session` is the TCP session while
+                // UDP datagrams belong to the retained UDP session. Only probe
+                // replies (which explicitly use `udp_session`) may be processed;
+                // data/FEC would be opened with the wrong AEAD key.
+                if self.tcp_write.is_some() && hdr.flags & FLAG_PROBE == 0 {
+                    continue;
+                }
                 let was_tcp = self.tcp_write.is_some();
                 match self.process_payload(hdr, p).await {
                     Ok(Some(out)) => return Some(Ok(RecvEvent::Data(out))),
@@ -1341,6 +1354,9 @@ impl ClientTransport {
         self.tcp_write = Some(w);
         self.tcp_since = Some(Instant::now());
         self.udp_session = Some(self.session.clone());
+        // The TCP session has its own seq space: drop partial UDP FEC groups.
+        self.fec_enc = FecEncoder::default();
+        self.fec_dec = FecDecoder::default();
         self.conn_id = new_cid;
         self.session = Arc::new(Mutex::new(sess));
         self.quality.reset();
