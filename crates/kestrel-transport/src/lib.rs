@@ -1007,22 +1007,23 @@ impl ClientTransport {
             make_rekey_frame(&mut s, self.conn_id)?
         } else {
             let mut s = self.session.lock().map_err(|_| TransportError::Lock)?;
-            let r = rekey_datagram(&mut s, self.conn_id, &self.hdr_key)?;
-            self.hdr_key = header_key(s.master_secret());
-            self.fec_cipher_tx = fec_cipher(s.master_secret(), true);
-            self.fec_cipher_rx = fec_cipher(s.master_secret(), false);
-            self.fec_salt_tx = fec_salt(s.master_secret(), true);
-            self.fec_salt_rx = fec_salt(s.master_secret(), false);
-            r
+            rekey_datagram(&mut s, self.conn_id, &self.hdr_key)?
         };
-        if on_tcp {
-            let write = self.tcp_write.as_mut().ok_or(TransportError::Length)?;
-            tokio::time::timeout(Duration::from_secs(5), write.write_all(&wire)).await.map_err(|_| TransportError::Timeout)?.map_err(TransportError::Io)?;
-        } else {
-            let sock = self.hopper.load(0).ok_or(TransportError::Length)?;
-            let mut wire = wire;
-            prepend_hint(&mut wire, &self.hdr_key);
-            sock.send_to(&wire, self.server_udp).await?;
+        // Retransmit the epoch frame 3x (100/200/400 ms): a single lost UDP
+        // datagram must not permanently desynchronise the two epochs.
+        for attempt in 0..3 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(100 << (attempt - 1))).await;
+            }
+            if on_tcp {
+                let write = self.tcp_write.as_mut().ok_or(TransportError::Length)?;
+                tokio::time::timeout(Duration::from_secs(5), write.write_all(&wire)).await.map_err(|_| TransportError::Timeout)?.map_err(TransportError::Io)?;
+            } else {
+                let sock = self.hopper.load(0).ok_or(TransportError::Length)?;
+                let mut framed = wire.clone();
+                prepend_hint(&mut framed, &self.hdr_key);
+                sock.send_to(&framed, self.server_udp).await?;
+            }
         }
         {
             let mut s = self.session.lock().map_err(|_| TransportError::Lock)?;
@@ -1849,7 +1850,7 @@ impl ServerTransport {
 
     /// Wire v2: prepare a masked `0x52` epoch-change datagram when the
     /// downlink AEAD counter is exhausted. Peers rekey on receipt.
-    fn prepare_rekey(&self, conn_id: u64) -> Result<Option<PreparedSend>, TransportError> {
+    fn prepare_rekey(&self, conn_id: u64) -> Result<Option<Vec<PreparedSend>>, TransportError> {
         let (shared, hdr_key, addr) = {
             let peers = match self.peers.read() {
                 Ok(v) => v,
@@ -1889,7 +1890,7 @@ impl ServerTransport {
             idx.entry(key_hint(&new_key)).or_default().push(conn_id);
         }
         prepend_hint(&mut datagram, &new_key);
-        Ok(Some((self.socket.clone(), datagram, addr)))
+        Ok(Some(vec![(self.socket.clone(), datagram.clone(), addr); 3]))
     }
 
     /// Prepare a sealed datagram; returns the socket clone so callers can drop
@@ -1966,8 +1967,13 @@ impl ServerTransport {
 
     /// Seal and send one datagram to the peer's active UDP address.
     pub async fn send(&self, conn_id: u64, plain: &[u8]) -> Result<(), TransportError> {
-        if let Some((sock, rekey, addr)) = self.prepare_rekey(conn_id)? {
-            sock.send_to(&rekey, addr).await?;
+        if let Some(frames) = self.prepare_rekey(conn_id)? {
+            for (i, (sock, rekey, addr)) in frames.into_iter().enumerate() {
+                if i > 0 {
+                    tokio::time::sleep(Duration::from_millis(100 << (i - 1))).await;
+                }
+                sock.send_to(&rekey, addr).await?;
+            }
         }
         let ((sock, datagram, addr), fec) = self.prepare_send_with_fec(conn_id, plain)?;
         sock.send_to(&datagram, addr).await?;
