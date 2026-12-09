@@ -21,6 +21,16 @@ pub fn cid_tag(cid: u64) -> String {
     hex::encode(h.as_bytes().get(..4).unwrap_or_default())
 }
 
+pub fn valid_tunnel_ip(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 10 && o[1] == 0 && o[2] == 0 && (2..=254).contains(&o[3])
+}
+
+pub fn valid_tunnel_ip6(ip: Ipv6Addr) -> bool {
+    let s = ip.segments();
+    s[..4] == [0xfd00, 0x6b65, 0x7374, 0] && s[4..7].iter().all(|x| *x == 0) && s[7] != 0
+}
+
 /// Block loopback/link-local/LAN, except the Kestrel TUN `10.0.0.0/24`.
 pub fn is_forbidden_dst(ip: IpAddr) -> bool {
     match ip {
@@ -409,7 +419,11 @@ pub fn parse_assign_frame(ct: &[u8], conn_id: u64, session: &mut kestrel_crypto:
     let body = full.get(kestrel_crypto::HEADROOM..).ok_or(ConfigError::Length)?;
     let v4: [u8; 4] = body.get(..4).and_then(|v| v.try_into().ok()).ok_or(ConfigError::Length)?;
     let v6: [u8; 16] = body.get(4..20).and_then(|v| v.try_into().ok()).ok_or(ConfigError::Length)?;
-    Ok((Ipv4Addr::from(v4), Ipv6Addr::from(v6)))
+    let (ip4, ip6) = (Ipv4Addr::from(v4), Ipv6Addr::from(v6));
+    if !valid_tunnel_ip(ip4) || !valid_tunnel_ip6(ip6) {
+        return Err(ConfigError::Format("assigned address outside tunnel prefix".into()));
+    }
+    Ok((ip4, ip6))
 }
 
 async fn read_exact_timeout<R: AsyncReadExt + Unpin>(r: &mut R, n: usize) -> Result<Vec<u8>, String> {
@@ -744,7 +758,7 @@ mod tests {
                 return;
             }
             let mut server_session = a.session;
-            let assign = match make_assign_frame(&mut server_session, new_cid, new_ip, Ipv6Addr::LOCALHOST) {
+            let assign = match make_assign_frame(&mut server_session, new_cid, new_ip, Ipv6Addr::new(0xfd00, 0x6b65, 0x7374, 0, 0, 0, 0, 9)) {
                 Ok(v) => v,
                 Err(_) => return,
             };

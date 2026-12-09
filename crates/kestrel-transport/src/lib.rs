@@ -1409,6 +1409,17 @@ impl ClientTransport {
         if body.len() < 20 {
             return Err(TransportError::Length);
         }
+        let ok4 = body.get(..4).and_then(|v| <[u8; 4]>::try_from(v).ok()).map(std::net::Ipv4Addr::from).is_some_and(|ip| {
+            let o = ip.octets();
+            o[0] == 10 && o[1] == 0 && o[2] == 0 && (2..=254).contains(&o[3])
+        });
+        let ok6 = body.get(4..20).and_then(|v| <[u8; 16]>::try_from(v).ok()).map(std::net::Ipv6Addr::from).is_some_and(|ip| {
+            let s = ip.segments();
+            s[..4] == [0xfd00, 0x6b65, 0x7374, 0] && s[4..7].iter().all(|x| *x == 0) && s[7] != 0
+        });
+        if !ok4 || !ok6 {
+            return Err(TransportError::Format);
+        }
 
         let old_cid = self.udp_conn_id;
         let migrate_seq = sess.tx_seq();
