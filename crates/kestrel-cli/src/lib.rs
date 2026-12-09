@@ -226,7 +226,9 @@ pub fn validate_server(c: &ServerConfig) -> Result<(), ConfigError> {
 }
 
 pub fn validate_client(c: &ClientConfig) -> Result<(), ConfigError> {
-    if !c.assign_ip_from_server { return Err(ConfigError::Format("assign_ip_from_server=false is unsupported".into())); }
+    if !c.assign_ip_from_server {
+        return Err(ConfigError::Format("assign_ip_from_server=false is unsupported".into()));
+    }
     c.server.parse::<SocketAddr>().map_err(|e| ConfigError::Format(e.to_string()))?;
     if decode_ek(&c.server_ek_b64).map(|v| v.len()) != Some(1184) {
         return Err(ConfigError::Length);
@@ -241,7 +243,20 @@ pub fn validate_client(c: &ClientConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
+fn check_config_mode(path: &str) -> Result<(), ConfigError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).map_err(|e| ConfigError::Format(e.to_string()))?.permissions().mode();
+        if mode & 0o077 != 0 {
+            return Err(ConfigError::Format("config must be 0600 (no group/world access)".into()));
+        }
+    }
+    Ok(())
+}
+
 pub fn load_server(path: &str) -> Result<ServerConfig, ConfigError> {
+    check_config_mode(path)?;
     let s = std::fs::read_to_string(path).map_err(|e| ConfigError::Format(e.to_string()))?;
     let c: ServerConfig = toml::from_str(&s).map_err(|e| ConfigError::Format(e.to_string()))?;
     validate_server(&c)?;
@@ -249,6 +264,7 @@ pub fn load_server(path: &str) -> Result<ServerConfig, ConfigError> {
 }
 
 pub fn load_client(path: &str) -> Result<ClientConfig, ConfigError> {
+    check_config_mode(path)?;
     let s = std::fs::read_to_string(path).map_err(|e| ConfigError::Format(e.to_string()))?;
     let c: ClientConfig = toml::from_str(&s).map_err(|e| ConfigError::Format(e.to_string()))?;
     validate_client(&c)?;
