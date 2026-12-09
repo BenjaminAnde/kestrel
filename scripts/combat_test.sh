@@ -536,7 +536,8 @@ wire_sh_ok() {
   local p
   for p in "$CLI_PCAP" "$SRV_PCAP"; do
     [ -s "$p" ] || continue
-    if grep -q '16 03 03' < <(tcpdump -nn -X -r "$p" 2>/dev/null); then return 0; fi
+    # tcpdump -X groups bytes as "1603 0301" (TLS record header 0x16 0x03 xx).
+    if grep -q '1603' < <(tcpdump -nn -X -r "$p" 2>/dev/null); then return 0; fi
   done
   return 1
 }
