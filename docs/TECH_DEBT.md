@@ -13,10 +13,11 @@
 > human audit is still recommended before enterprise deployment. The items below
 > are the remaining architectural trade-offs and deferred P2/P3 optimizations.
 >
-> **v3.0.1 residual:** HIGH-07 now retransmits the rekey datagram 3×
-> (100/200/400 ms) but does not retain a full grace epoch for in-flight packets;
-> HIGH-08 was mitigated by shortening the hot lock scopes, not by a full
-> Tx/Rx actor split. Both remain open architectural work.
+> **v3.0.2 residual:** HIGH-07 now retransmits the rekey datagram 3×
+> (100/200/400 ms) **and** retains a 2 s `OldEpoch` (session + FEC rx keys) so
+> in-flight packets from the previous epoch are accepted; HIGH-08 was mitigated
+> by shortening the hot lock scopes, not by a full Tx/Rx actor split. Only
+> HIGH-08 remains open architectural work.
 
 The wire format is specified in [SPEC.md](../SPEC.md). This file is the
 forward-looking plan only.

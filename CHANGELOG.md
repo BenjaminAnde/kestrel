@@ -15,6 +15,9 @@ Post-audit hardening and data-plane optimization (not yet tagged).
 - **HIGH-01 residual:** `kestreld::die()` now calls `run_panic_undo()` before
   `process::exit`, so a failed `TcpListener::bind()` after `apply_server()`
   no longer leaks forwarding/nft rules.
+- **HIGH-07 residual:** a 2 s grace epoch (`OldEpoch`) retains the previous
+  session and FEC receive keys so in-flight packets sealed before a rekey
+  can still be opened.
 
 ### Changed
 
