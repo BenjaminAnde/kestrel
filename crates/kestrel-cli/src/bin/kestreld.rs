@@ -63,6 +63,8 @@ struct Args {
 
 fn die<E: std::fmt::Debug>(e: E) -> ! {
     eprintln!("kestreld: {e:?}");
+    // process::exit skips Drop: undo any routes/nft already installed (HIGH-01).
+    run_panic_undo();
     std::process::exit(1)
 }
 
