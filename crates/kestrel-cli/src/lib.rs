@@ -26,14 +26,23 @@ pub fn is_forbidden_dst(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => {
             let [a, b, c, _] = v.octets();
-            a == 127 || (a == 169 && b == 254) || (a == 10 && (b != 0 || c != 0)) || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
+            let tunnel = a == 10 && b == 0 && c == 0;
+            !tunnel
+                && (a == 0
+                    || a == 10
+                    || (a == 100 && (b & 0xC0) == 0x40)
+                    || a == 127
+                    || (a == 169 && b == 254)
+                    || (a == 172 && (16..=31).contains(&b))
+                    || (a == 192 && (b == 0 || b == 168 || (b == 52 && c == 193)))
+                    || (a == 198 && (b == 18 || b == 19))
+                    || a >= 224)
         }
         IpAddr::V6(v) => match v.to_ipv4_mapped() {
             Some(v4) => is_forbidden_dst(IpAddr::V4(v4)),
             None => {
-                // The tunnel itself lives in fd00:6b65:7374::/64 (ULA): allow it.
                 let tun = v.segments()[..4] == [0xfd00, 0x6b65, 0x7374, 0];
-                !tun && (v.is_loopback() || v.is_unicast_link_local() || v.is_unique_local())
+                !tun && (v.is_loopback() || v.is_unspecified() || v.is_multicast() || v.is_unicast_link_local() || v.is_unique_local())
             }
         },
     }
@@ -608,7 +617,7 @@ mod tests {
     fn acl_blocks_loopback_metadata_and_lan_but_not_tun() {
         assert!(is_forbidden_dst(IpAddr::V4(Ipv4Addr::LOCALHOST)));
         assert!(is_forbidden_dst(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
-        assert!(is_forbidden_dst(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(is_forbidden_dst(IpAddr::V6(Ipv6Addr::LOCALHOST)) && is_forbidden_dst(IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200))) && is_forbidden_dst(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1))));
         assert!(is_forbidden_dst(IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 254))));
         assert!(is_forbidden_dst(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1))));
         assert!(!is_forbidden_dst(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7))));
