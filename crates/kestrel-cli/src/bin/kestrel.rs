@@ -7,7 +7,8 @@ use std::time::Duration;
 use bytes::BytesMut;
 use clap::Parser;
 use kestrel_cli::{
-    ConnectionUri, RouteGuard, cid_tag, decode_ek, decode_psk, genkey, load_client, load_server, read_assign_frame, read_tls_record, rotate_key, stealth_config, terminated, validate_client,
+    ConnectionUri, RouteGuard, cid_tag, decode_ek, decode_psk, genkey, load_client, load_server, read_assign_frame, read_tls_record, rotate_key, run_panic_undo, stealth_config, terminated,
+    validate_client,
 };
 use kestrel_crypto::client_finish;
 use kestrel_stealth::{build_client_hello, parse_client_hello, parse_server_hello, stealth_key, verify_confirm};
@@ -44,11 +45,16 @@ struct Args {
 
 fn die<E: std::fmt::Debug>(e: E) -> ! {
     eprintln!("kestrel: {e:?}");
+    run_panic_undo(); // process::exit skips Drop: roll back routes/nft explicitly
     std::process::exit(1)
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        eprintln!("kestrel panic: {info}");
+        run_panic_undo();
+    }));
     let args = Args::parse();
     if args.rotate {
         let path = match args.config.as_ref() {

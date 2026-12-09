@@ -14,5 +14,5 @@ description = "Stealth hybrid post-quantum VPN in Rust"
 [profile.release]
 lto = "thin"
 codegen-units = 1
-panic = "abort"
+# panic = "abort" removed: Drop-based kill-switch rollback must run on panics.
 strip = true
