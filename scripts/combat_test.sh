@@ -401,6 +401,17 @@ if ip netns exec "$CNS" ping -c 1 -W 1 127.0.0.1 >/dev/null 2>&1; then
 fi
 ip netns exec "$SNS" ip addr del 169.254.169.254/32 dev lo 2>/dev/null || true
 
+# CGNAT canary (HIGH-06): 100.100.100.200 is a cloud metadata address in
+# 100.64.0.0/10. It is made local on the server so a successful ping would
+# prove the destination ACL is missing the CGNAT range.
+ip netns exec "$SNS" ip addr add 100.100.100.200/32 dev lo 2>/dev/null || true
+if ip netns exec "$CNS" ping -c 1 -W 1 100.100.100.200 >/dev/null 2>&1; then
+  mark "ACL_CGNAT_CANARY" 0   # reachable through the tunnel => ACL broken
+else
+  mark "ACL_CGNAT_CANARY" 1   # blocked as expected
+fi
+ip netns exec "$SNS" ip addr del 100.100.100.200/32 dev lo 2>/dev/null || true
+
 # ---------------------------------------------------------------------------
 # Test 7: keepalive / liveness (CON-02)
 # Capture client->server UDP during an idle window. The keepalive datagram is

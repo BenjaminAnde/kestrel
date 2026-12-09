@@ -19,6 +19,10 @@ path = "src/bin/kestrel.rs"
 name = "kestreld"
 path = "src/bin/kestreld.rs"
 
+[[test]]
+name = "audit_v301"
+path = "../../tests/audit_v301.rs"
+
 [dependencies]
 base64 = "0.22"
 blake3 = "1"

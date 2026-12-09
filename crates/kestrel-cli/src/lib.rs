@@ -637,6 +637,11 @@ impl RouteGuard {
 
 /// Idempotent kill-switch rollback for paths where Rust destructors cannot
 /// run (`SIGKILL`, OOM-killer). Called by an external watchdog / `ExecStopPost`.
+/// Exponential reconnect delay after a TCP fallback dies or a session is lost.
+pub fn reconnect_backoff(current: Duration) -> Duration {
+    (current * 2).min(Duration::from_secs(60))
+}
+
 pub fn cleanup_kill_switch(tun: &str) {
     let routes = vec![
         vec!["ip", "route", "del", "0.0.0.0/1", "dev", tun],

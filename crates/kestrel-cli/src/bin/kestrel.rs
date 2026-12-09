@@ -105,7 +105,7 @@ async fn reconnect(
             }
             Err(e) => {
                 eprintln!("reconnect: {e}");
-                backoff = (backoff * 2).min(Duration::from_secs(60));
+                backoff = kestrel_cli::reconnect_backoff(backoff);
             }
         }
     }
