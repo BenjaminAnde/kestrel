@@ -923,7 +923,6 @@ impl ClientTransport {
         // a half-built FEC group across the failover boundary.
         self.fec_enc = FecEncoder::default();
         self.fec_dec = FecDecoder::default();
-        self.udp_quiet_until = Instant::now() + Duration::from_secs(3);
         self.last_data_sent = Instant::now();
         self.quality.reset();
     }
