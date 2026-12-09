@@ -7,8 +7,8 @@ use std::time::Duration;
 use bytes::BytesMut;
 use clap::Parser;
 use kestrel_cli::{
-    ClientConfig, ConnectionUri, RouteGuard, cid_tag, decode_ek, decode_psk, genkey, load_client, load_server, read_assign_frame, read_tls_record, rotate_key, run_panic_undo, stealth_config,
-    terminated, validate_client,
+    ClientConfig, ConnectionUri, RouteGuard, blocked_packet, build_allowed, cid_tag, decode_ek, decode_psk, genkey, load_client, load_server, read_assign_frame, read_tls_record, rotate_key,
+    run_panic_undo, stealth_config, terminated, validate_client,
 };
 use kestrel_crypto::client_finish;
 use kestrel_stealth::{build_client_hello, parse_client_hello, parse_server_hello, stealth_key, verify_confirm};
@@ -313,6 +313,10 @@ async fn main() {
         }
     });
     let cid = transport.lock().await.conn_id;
+    let allowed = match build_allowed(&["10.0.0.0/24".into(), "fd00:6b65:7374::/64".into()], cid) {
+        Ok(v) => v,
+        Err(e) => die(e),
+    };
     eprintln!("kestrel connected to {server} (peer {})", cid_tag(cid));
     if args.verbose {
         eprintln!("assigned tunnel ip {tunnel_ip}");
@@ -356,7 +360,10 @@ async fn main() {
                         eprintln!("kestrel: TCP_FALLBACK ended, reconnecting");
                         reconnect(&transport, server, &ek, &scfg, &cfg, &tun, verbose).await;
                     }
-                    Ok(RecvEvent::Data(p)) => { if let Err(e) = tun.send_packet(&p).await { eprintln!("tun write: {e:?}"); } }
+                    Ok(RecvEvent::Data(p)) => {
+                        if !allowed.allows_in(&p, cid) || blocked_packet(&p) { eprintln!("drop spoofed downlink packet"); }
+                        else if let Err(e) = tun.send_packet(&p).await { eprintln!("tun write: {e:?}"); }
+                    }
                     Err(e) => {
                         eprintln!("recv: {e:?}");
                         if matches!(e, kestrel_transport::TransportError::Crypto(kestrel_crypto::CryptoError::Aead | kestrel_crypto::CryptoError::Replay)) {
