@@ -6,8 +6,8 @@ publish = false
 
 [workspace]
 
-[package.metadata.cargo-fuzz]
-targets = ["fuzz_client_hello", "fuzz_data_frame", "fuzz_udp_packet"]
+[package.metadata]
+cargo-fuzz = true
 
 [[bin]]
 name = "fuzz_client_hello"
