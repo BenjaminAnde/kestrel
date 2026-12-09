@@ -26,16 +26,25 @@ pub const REKEY_MAGIC: u8 = 0x52;
 const KDF_CTX: &str = "Kestrel-v2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CryptoError { Length, Aead, Kem, Nonce, Replay }
+pub enum CryptoError { Length, Aead, Kem, Nonce, Replay, LowOrder }
 
 /// Constant-time byte comparison (stealth tags, tokens).
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool { bool::from(a.ct_eq(b)) }
+
+/// Reject low-order / identity X25519 shares and all-zero shared secrets.
+fn check_contributory(ss: &SharedSecret) -> Result<(), CryptoError> {
+    if !ss.was_contributory() || ss.as_bytes().iter().all(|b| *b == 0) {
+        return Err(CryptoError::LowOrder);
+    }
+    Ok(())
+}
 
 fn hw_aes() -> bool {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     { std::is_x86_feature_detected!("aes") && std::is_x86_feature_detected!("pclmulqdq") }
     #[cfg(target_arch = "aarch64")]
-    { std::arch::is_aarch64_feature_detected!("aes") }
+    { std::arch::is_aarch64_feature_detected!("aes")
+        && std::arch::is_aarch64_feature_detected!("pmull") }
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     { false }
 }
@@ -66,8 +75,11 @@ impl ZeroizeOnDrop for Cipher {}
 
 /// BytesMut with 64 bytes of reserved headroom; payload starts at HEADROOM.
 pub fn alloc(len: usize) -> BytesMut {
-    let mut b = BytesMut::with_capacity(HEADROOM + len + TAG_LEN);
-    b.resize(HEADROOM + len, 0);
+    let body = match len.checked_add(HEADROOM) { Some(v) => v, None => return BytesMut::new() };
+    let total = match body.checked_add(TAG_LEN) { Some(v) => v, None => return BytesMut::new() };
+    if total > isize::MAX as usize { return BytesMut::new(); }
+    let mut b = BytesMut::with_capacity(total);
+    b.resize(body, 0);
     b
 }
 
@@ -461,6 +473,7 @@ pub fn server_accept(offer: ServerOffer, kp: &KemKeySet, input: HandshakeInput<'
     let mut cx = [0u8; 32];
     cx.copy_from_slice(input.client_x_pk);
     let ss_x = offer.secret.diffie_hellman(&PublicKey::from(cx));
+    check_contributory(&ss_x)?;
     let x_pk = offer.x_pk;
     let entry = kp.entry(input.ek_id, input.now)?;
     let ss_pq = entry.dk.decapsulate_slice(input.kem_ct).map_err(|_| CryptoError::Kem)?;
@@ -478,6 +491,7 @@ pub fn client_finish(offer: Offer, server_x_pk: &[u8], client_hello: &[u8], serv
     let mut sx = [0u8; 32];
     sx.copy_from_slice(server_x_pk);
     let ss_x = offer.secret.diffie_hellman(&PublicKey::from(sx));
+    check_contributory(&ss_x)?;
     let th = transcript_hash(client_hello, server_hello, &offer.kem_ct);
     derive(ss_x, &offer.pqss, &th, true)
 }
@@ -750,6 +764,25 @@ mod tests {
         let primary_id = KemKeySet::id_of(&primary);
         let wrong = ok(server_accept(server_offer(), &keys, hi(&offer, Some(primary_id), &offer.kem_ct, 150)));
         assert_ne!(*good.session.master_secret(), *wrong.session.master_secret());
+    }
+
+    #[test]
+    fn low_order_x25519_share_is_rejected() {
+        let keys = KemKeySet::new(KemKeypair::generate());
+        let ek = keys.active_eks(0).first().cloned().unwrap_or_default();
+        let offer = ok(client_offer(&ek));
+        let res = server_accept(server_offer(), &keys, HandshakeInput {
+            ek_id: None, client_x_pk: &[0u8; 32], kem_ct: &offer.kem_ct,
+            client_hello: &[], server_hello: &[], now: 0,
+        });
+        assert!(matches!(res, Err(CryptoError::LowOrder)));
+    }
+
+    #[test]
+    fn alloc_overflow_is_checked() {
+        assert!(alloc(usize::MAX).is_empty());
+        assert!(alloc(usize::MAX - 1).is_empty());
+        assert_eq!(alloc(4).len(), HEADROOM + 4);
     }
 
     #[test]
