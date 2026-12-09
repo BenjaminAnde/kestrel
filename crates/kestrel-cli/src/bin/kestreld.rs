@@ -466,11 +466,15 @@ async fn main() {
                     if let Some(old_cid) = old_cid {
                         // The old conn_id must belong to the peer that owns this
                         // TCP connection; otherwise any client could claim a victim's IP.
-                        let bound = match (bound_addr, t.lock().await.addr_of(old_cid)) {
+                        // Snapshot under a short lock: never keep the guard
+                        // alive across the rest of the match/await sequence.
+                        let old_addr = t.lock().await.addr_of(old_cid);
+                        let stale = t.lock().await.inactive_since(PEER_TTL).contains(&old_cid);
+                        let bound = match (bound_addr, old_addr) {
                             (Some(a), Some(b)) => a == b.ip(),
                             _ => false,
                         };
-                        let fresh = !t.lock().await.inactive_since(PEER_TTL).contains(&old_cid);
+                        let fresh = !stale;
                         if !bound || !fresh {
                             break;
                         }
