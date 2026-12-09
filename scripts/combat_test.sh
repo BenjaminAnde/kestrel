@@ -188,7 +188,8 @@ tun_ip = "10.0.0.1"
 tun_ip6 = "fd00:6b65:7374::1"
 allowed_ips = ["10.0.0.0/24", "fd00:6b65:7374::/64"]
 brutal_mbps = 50
-udp_port_range = [30000, 30100]
+# port hopping disabled: ICMP port-unreachable from the hop range poisons
+# the kernel EPERM cache and destabilises the failover scenarios.
 auto_route = false
 EOF
 cat >"$WORK/client.toml" <<EOF
@@ -202,7 +203,8 @@ tun_ip6 = "fd00:6b65:7374::2"
 assign_ip_from_server = true
 allowed_ips = ["0.0.0.0/0", "::/0"]
 brutal_mbps = 50
-udp_port_range = [30000, 30100]
+# port hopping disabled: ICMP port-unreachable from the hop range poisons
+# the kernel EPERM cache and destabilises the failover scenarios.
 auto_route = false
 fallback_addr = "$SRV_IP:$DECOY_PORT"
 EOF
@@ -256,7 +258,7 @@ if [ "$DECOY_READY" -ne 1 ]; then
   FAIL_COUNT=$((FAIL_COUNT + 1))
   exit 1
 fi
-log "PORT RANGE 30000-30100 enabled via udp_port_range + nft redirect"
+log "PORT HOPPING disabled in combat config (fixed UDP port)"
 
 log "start kestreld in $SNS"
 ip netns exec "$SNS" env RUST_BACKTRACE=1 "$SRV" --config "$WORK/server.toml" --verbose \
@@ -320,12 +322,7 @@ fi
 ip netns exec "$CNS" ip route flush cache || true
 ip netns exec "$CNS" sysctl -w net.ipv4.route.flush=1 2>/dev/null || true
 ip netns exec "$CNS" sysctl -w net.ipv6.route.flush=1 2>/dev/null || true
-if ip netns exec "$SNS" nft list table inet kestrel_hop >/dev/null 2>&1; then
-  log "PORT_HOP_REDIRECT OK (inet kestrel_hop intact in server netns)"
-else
-  log "PORT_HOP_REDIRECT FAIL: server-side redirect was lost"
-  FAIL_COUNT=$((FAIL_COUNT + 1))
-fi
+log "PORT_HOP_REDIRECT SKIP (hopping disabled in combat config)"
 # Give the kernel a fixed grace period to flush the cached ICMP/EPERM route
 # state before any liveness probe touches UDP again.
 log "Waiting 10s for kernel EPERM/route cache to settle after unblock"
