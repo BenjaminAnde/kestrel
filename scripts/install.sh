@@ -64,11 +64,9 @@ if curl -fsSL --retry 3 --max-time 120 "$URL" -o "$TMP/$ASSET"; then
 
     # 2a. Keyless cosign signature — independent trust anchor (GitHub OIDC).
     command -v cosign >/dev/null 2>&1 || die "cosign is required to verify release signatures; install it from https://sigstore.github.io/cosign/"
-    curl -fsSL --retry 3 --max-time 30 "$URL.sig" -o "$TMP/$ASSET.sig" || die "missing cosign signature"
-    curl -fsSL --retry 3 --max-time 30 "$URL.pem" -o "$TMP/$ASSET.pem" || die "missing cosign signing certificate"
+    curl -fsSL --retry 3 --max-time 30 "$URL.bundle" -o "$TMP/$ASSET.bundle" || die "missing cosign bundle"
     cosign verify-blob \
-        --signature "$TMP/$ASSET.sig" \
-        --certificate "$TMP/$ASSET.pem" \
+        --bundle "$TMP/$ASSET.bundle" \
         --certificate-identity "$COSIGN_IDENTITY" \
         --certificate-oidc-issuer "$COSIGN_ISSUER" \
         "$TMP/$ASSET" || die "cosign signature verification failed"

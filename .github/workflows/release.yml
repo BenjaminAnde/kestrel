@@ -114,8 +114,7 @@ jobs:
 
           # Keyless OIDC signature: install.sh verifies identity + issuer.
           cosign sign-blob --yes \
-            --output-signature "$out.tar.gz.sig" \
-            --output-certificate "$out.tar.gz.pem" \
+            --bundle "$out.tar.gz.bundle" \
             "$out.tar.gz"
 
           # Minimal SLSA-style provenance statement with artifact digests.
@@ -152,8 +151,7 @@ jobs:
           path: |
             *.tar.gz
             *.sha256
-            *.sig
-            *.pem
+            *.bundle
             *.sbom.json
             provenance.json
           if-no-files-found: error
@@ -176,7 +174,6 @@ jobs:
           files: |
             artifacts/*.tar.gz
             artifacts/*.sha256
-            artifacts/*.sig
-            artifacts/*.pem
+            artifacts/*.bundle
             artifacts/*.sbom.json
             artifacts/provenance.json
