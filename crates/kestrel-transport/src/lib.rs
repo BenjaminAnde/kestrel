@@ -2665,6 +2665,16 @@ mod tests {
     }
 
     #[test]
+    fn fec_aead_roundtrip() {
+        let c = fec_cipher(&[7u8; 32]);
+        let lens = [8u16; FEC_GROUP];
+        let hdr = UdpHeader { flags: FLAG_FEC, conn_id: 1, seq: 0 };
+        let sealed = seal_fec(&c, hdr, &lens, &[0xAAu8; 16]).unwrap_or_else(|_| panic!("seal"));
+        let payload = sealed.get(HEADER_LEN..).unwrap_or_default();
+        assert_eq!(open_fec(&c, hdr, payload).unwrap_or_else(|_| panic!("open")), vec![0xAAu8; 16]);
+    }
+
+    #[test]
     fn header_mask_roundtrip() {
         let key = [7u8; 32];
         let mut raw = Vec::new();

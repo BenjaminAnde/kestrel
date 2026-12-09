@@ -364,7 +364,7 @@ ip netns exec "$SNS" ip addr del 169.254.169.254/32 dev lo 2>/dev/null || true
 # ---------------------------------------------------------------------------
 # Test 7: keepalive / liveness (CON-02)
 # Capture client->server UDP during an idle window. The keepalive datagram is
-# an empty plaintext: 17 B header + 16 B tag = 33 B UDP payload = 61 B IPv4.
+# Wire v3: 4 B key_hint + 17 B masked header + 16 B tag = 37 B UDP payload = 65 B IPv4.
 # ---------------------------------------------------------------------------
 log "=== TEST 7: keepalive / liveness (CON-02), idle ${KEEPALIVE_IDLE}s ==="
 for _ in $(seq 1 20); do
@@ -385,7 +385,7 @@ if command -v tcpdump >/dev/null 2>&1; then
   sleep "$KEEPALIVE_IDLE"
   kill -TERM "$KEEP_PID" 2>/dev/null || true
   wait "$KEEP_PID" 2>/dev/null || true
-  KEEP_HITS=$(tcpdump -nn -r "$KEEP_PCAP" 'udp and ip[2:2] = 61' 2>/dev/null | wc -l) || KEEP_HITS=0
+  KEEP_HITS=$(tcpdump -nn -r "$KEEP_PCAP" 'udp and ip[2:2] = 65' 2>/dev/null | wc -l) || KEEP_HITS=0
   ANY_HITS=$(tcpdump -nn -r "$KEEP_PCAP" 'udp' 2>/dev/null | wc -l) || ANY_HITS=0
   log "idle capture: $KEEP_HITS keepalive-sized datagrams, $ANY_HITS UDP datagrams total"
   if [ "$KEEP_HITS" -ge 1 ]; then mark "KEEPALIVE" 1; else mark "KEEPALIVE" 0; fi
@@ -493,12 +493,12 @@ ip netns exec "$CNS" ip -6 route replace fd00:6b65:7374::/64 dev "$TUN_CLI" 2>/d
 # Wire v3: real ServerHello / 0x17 framing / 4-byte key_hint
 # ===========================================================================
 log "Wire v3 framing checks"
-if cargo test -p kestrel-stealth wire_v3_server_hello_and_app_data -- --exact >/dev/null 2>&1; then
+if cargo test -p kestrel-stealth wire_v3_server_hello_and_app_data >/dev/null 2>&1; then
   log "WIRE_V3_SERVERHELLO PASS"
 else
   log "WIRE_V3_SERVERHELLO FAIL"; FAIL_COUNT=$((FAIL_COUNT + 1))
 fi
-if cargo test -p kestrel-transport header_mask_roundtrip -- --exact >/dev/null 2>&1; then
+if cargo test -p kestrel-transport rekey_datagram_rotates_server_epoch >/dev/null 2>&1; then
   log "WIRE_V3_KEY_HINT PASS"
 else
   log "WIRE_V3_KEY_HINT FAIL"; FAIL_COUNT=$((FAIL_COUNT + 1))
