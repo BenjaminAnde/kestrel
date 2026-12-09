@@ -1,22 +1,3 @@
 #![no_main]
-
-use kestrel_transport::{parse_header, FecDecoder, ServerTransport};
-use kestrel_tun::extract_addrs;
 use libfuzzer_sys::fuzz_target;
-
-fuzz_target!(|data: &[u8]| {
-    let _ = parse_header(data);
-    let _ = ServerTransport::is_probe(data, &[0u8; 32]);
-    let _ = extract_addrs(data);
-    let mut dec = FecDecoder::default();
-    let seq = data.first().copied().unwrap_or(0) as u64;
-    let _ = dec.on_data(seq, data);
-    let mut lens = [0u16; 8];
-    for (i, l) in lens.iter_mut().enumerate() {
-        *l = u16::from_be_bytes([
-            data.get(i * 2).copied().unwrap_or(0),
-            data.get(i * 2 + 1).copied().unwrap_or(0),
-        ]);
-    }
-    let _ = dec.on_fec(seq, lens, data);
-});
+fuzz_target!(|d: &[u8]| { let _ = kestrel_transport::parse_header(d); let _ = kestrel_transport::ServerTransport::is_probe(d, &[0; 32]); let _ = kestrel_tun::extract_addrs(d); let s = d.first().copied().unwrap_or(0) as u64; let mut x = kestrel_transport::FecDecoder::default(); let _ = x.on_data(s, d); let mut e = kestrel_transport::FecEncoder::default(); if let Some(f) = e.push(s, d) { let _ = x.on_fec(s, [d.len() as u16; 8], &f); } x.prune(s.saturating_sub(4096)); });

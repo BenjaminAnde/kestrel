@@ -21,6 +21,22 @@ path = "fuzz_targets/fuzz_data_frame.rs"
 name = "fuzz_udp_packet"
 path = "fuzz_targets/fuzz_udp_packet.rs"
 
+[[bin]]
+name = "fuzz_fec_frame"
+path = "fuzz_targets/fuzz_fec_frame.rs"
+
+[[bin]]
+name = "fuzz_rekey"
+path = "fuzz_targets/fuzz_rekey.rs"
+
+[[bin]]
+name = "fuzz_wire_frames"
+path = "fuzz_targets/fuzz_wire_frames.rs"
+
+[[bin]]
+name = "fuzz_acl"
+path = "fuzz_targets/fuzz_acl.rs"
+
 [dependencies]
 bytes = "1"
 libfuzzer-sys = "0.4"
