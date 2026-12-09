@@ -281,7 +281,10 @@ impl ReplayWindow {
         }
     }
 
-    pub fn accept(&mut self, seq: u64) -> bool {
+    /// Test-only footgun: production must use `check → open → commit` so that
+    /// a replay slot is never consumed by an unauthenticated packet.
+    #[doc(hidden)]
+    pub fn accept_unchecked_for_tests(&mut self, seq: u64) -> bool {
         if !self.check(seq) {
             return false;
         }
@@ -666,14 +669,14 @@ mod tests {
     #[test]
     fn replay_window() {
         let mut w = ReplayWindow::default();
-        assert!(w.accept(1));
-        assert!(!w.accept(1));
-        assert!(w.accept(2));
-        assert!(w.accept(1000));
-        assert!(w.accept(500));
-        assert!(!w.accept(500));
-        assert!(w.accept(3000));
-        assert!(!w.accept(2));
+        assert!(w.accept_unchecked_for_tests(1));
+        assert!(!w.accept_unchecked_for_tests(1));
+        assert!(w.accept_unchecked_for_tests(2));
+        assert!(w.accept_unchecked_for_tests(1000));
+        assert!(w.accept_unchecked_for_tests(500));
+        assert!(!w.accept_unchecked_for_tests(500));
+        assert!(w.accept_unchecked_for_tests(3000));
+        assert!(!w.accept_unchecked_for_tests(2));
     }
 
     #[test]
@@ -701,15 +704,15 @@ mod tests {
     #[test]
     fn replay_window_boundaries() {
         let mut w = ReplayWindow::default();
-        assert!(w.accept(0));
-        assert!(!w.accept(0));
-        assert!(w.accept(8191));
-        assert!(w.accept(1000));
-        assert!(!w.accept(1000));
-        assert!(w.accept(8192));
-        assert!(!w.accept(0));
-        assert!(w.accept(8193));
-        assert!(!w.accept(1000));
+        assert!(w.accept_unchecked_for_tests(0));
+        assert!(!w.accept_unchecked_for_tests(0));
+        assert!(w.accept_unchecked_for_tests(8191));
+        assert!(w.accept_unchecked_for_tests(1000));
+        assert!(!w.accept_unchecked_for_tests(1000));
+        assert!(w.accept_unchecked_for_tests(8192));
+        assert!(!w.accept_unchecked_for_tests(0));
+        assert!(w.accept_unchecked_for_tests(8193));
+        assert!(!w.accept_unchecked_for_tests(1000));
     }
 
     #[test]
@@ -724,7 +727,7 @@ mod tests {
             st ^= st << 17;
             let seq = st % 16384;
             let want = seq > max || (max - seq < 8192 && !seen.contains(&seq));
-            assert_eq!(w.accept(seq), want, "seq={seq} max={max}");
+            assert_eq!(w.accept_unchecked_for_tests(seq), want, "seq={seq} max={max}");
             if want {
                 max = max.max(seq);
                 seen.insert(seq);
@@ -892,7 +895,7 @@ mod tests {
             let _ = server_accept(server_offer(), &keys, HandshakeInput { ek_id: None, client_x_pk: &junk, kem_ct: &junk, client_hello: &junk, server_hello: &junk, now: 0 });
             let mut b = BytesMut::from(&junk[..]);
             let mut sess = ReplayWindow::default();
-            let _ = sess.accept(n as u64);
+            let _ = sess.accept_unchecked_for_tests(n as u64);
             let _ = open(&cipher, &[0u8; 16], 0, b"", &mut b);
         }
     }
