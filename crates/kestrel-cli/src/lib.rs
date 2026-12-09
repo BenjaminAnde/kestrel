@@ -226,6 +226,7 @@ pub fn validate_server(c: &ServerConfig) -> Result<(), ConfigError> {
 }
 
 pub fn validate_client(c: &ClientConfig) -> Result<(), ConfigError> {
+    if !c.assign_ip_from_server { return Err(ConfigError::Format("assign_ip_from_server=false is unsupported".into())); }
     c.server.parse::<SocketAddr>().map_err(|e| ConfigError::Format(e.to_string()))?;
     if decode_ek(&c.server_ek_b64).map(|v| v.len()) != Some(1184) {
         return Err(ConfigError::Length);
