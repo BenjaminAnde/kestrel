@@ -1249,7 +1249,9 @@ impl ClientTransport {
 
     /// One bounded poll: releases the transport lock between idle cycles.
     pub async fn recv_once(&mut self) -> Option<Result<RecvEvent, TransportError>> {
-        if self.tcp_write.is_some() && self.tcp_since.is_some_and(|t| t.elapsed() > Duration::from_secs(30)) {
+        // Combat blocks UDP for ~60 s: a 30 s deadline tore the fallback down
+        // in the middle of the blockade and caused repeated re-handshakes.
+        if self.tcp_write.is_some() && self.tcp_since.is_some_and(|t| t.elapsed() > Duration::from_secs(90)) {
             self.leave_tcp_fallback();
             return Some(Ok(RecvEvent::TcpDisconnected));
         }
