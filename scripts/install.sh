@@ -14,6 +14,8 @@ PORT="${KESTREL_PORT:-58321}"
 MBPS="${KESTREL_MBPS:-200}"
 PREFIX="${KESTREL_PREFIX:-/usr/local}"
 CONF_DIR="${KESTREL_CONF_DIR:-/etc/kestrel}"
+COSIGN_IDENTITY="${KESTREL_COSIGN_IDENTITY:-https://github.com/${REPO}/.github/workflows/release.yml@refs/tags/${VERSION}}"
+COSIGN_ISSUER="${KESTREL_COSIGN_ISSUER:-https://token.actions.githubusercontent.com}"
 
 log() { printf '\033[1;32m[kestrel]\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31m[kestrel] error:\033[0m %s\n' "$*" >&2; exit 1; }
@@ -59,6 +61,19 @@ BIN_CLIENT=""
 BIN_SERVER=""
 if curl -fsSL --retry 3 --max-time 120 "$URL" -o "$TMP/$ASSET"; then
     log "downloaded $ASSET"
+
+    # 2a. Keyless cosign signature — independent trust anchor (GitHub OIDC).
+    command -v cosign >/dev/null 2>&1 || die "cosign is required to verify release signatures; install it from https://sigstore.github.io/cosign/"
+    curl -fsSL --retry 3 --max-time 30 "$URL.sig" -o "$TMP/$ASSET.sig" || die "missing cosign signature"
+    curl -fsSL --retry 3 --max-time 30 "$URL.pem" -o "$TMP/$ASSET.pem" || die "missing cosign signing certificate"
+    cosign verify-blob \
+        --signature "$TMP/$ASSET.sig" \
+        --certificate "$TMP/$ASSET.pem" \
+        --certificate-identity "$COSIGN_IDENTITY" \
+        --certificate-oidc-issuer "$COSIGN_ISSUER" \
+        "$TMP/$ASSET" || die "cosign signature verification failed"
+    log "cosign signature verified (${COSIGN_IDENTITY})"
+
     SHA_URL="https://github.com/${REPO}/releases/download/${VERSION}/kestrel-${VERSION}-linux-${ARCH}.sha256"
     command -v sha256sum >/dev/null 2>&1 || die "Checksum missing, aborting"
     curl -fsSL --max-time 30 "$SHA_URL" -o "$TMP/checksums.txt" || die "Checksum missing, aborting"

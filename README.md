@@ -71,10 +71,11 @@ site for active probers.
 curl -fsSL https://raw.githubusercontent.com/BenjaminAnde/kestrel/v1.1.4/scripts/install.sh | sudo bash
 ```
 
-> **Warning (TOFU / root):** The one-liner runs as root via `sudo bash`. The first
-> install trusts the GitHub release and its `.sha256` from the same source — there
-> is no independent trust anchor. Verify the release fingerprint out-of-band
-> before deploying; a source fallback logs the exact git commit it built.
+> **Warning (root):** The one-liner runs as root via `sudo bash`. Since v2.0.0 it
+> **requires `cosign`** and verifies a keyless OIDC signature with a pinned
+> workflow identity and issuer, in addition to SHA-256. Source fallback logs the
+> exact git commit it built. The audit package is produced by
+> `bash scripts/create_audit_package.sh`.
 
 The installer detects `x86_64`/`aarch64`, downloads a release tarball and requires
 a matching SHA-256 checksum (or builds from source), generates keys, writes `/etc/kestrel/server.toml`

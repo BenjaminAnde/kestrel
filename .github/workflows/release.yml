@@ -56,6 +56,9 @@ jobs:
     name: build ${{ matrix.target }}
     needs: [check, audit]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # keyless cosign signing
     strategy:
       fail-fast: false
       matrix:
@@ -73,7 +76,7 @@ jobs:
           key: ${{ matrix.target }}
       - uses: taiki-e/install-action@71d339ebf191fcbc3d49cd04b9484a4261f29975 # v2.62.9
         with:
-          tool: cross
+          tool: cross,cosign,cargo-sbom
       - name: Build release binaries
         run: cross build --release --locked --target ${{ matrix.target }} -p kestrel-cli --bins
       - name: Package
@@ -94,6 +97,43 @@ jobs:
           cp deploy/kestreld.service "$stage/"
           tar -czf "$out.tar.gz" -C dist "$out"
           sha256sum "$out.tar.gz" > "$out.sha256"
+
+          # CycloneDX SBOM for the locked workspace.
+          cargo sbom --manifest-path Cargo.toml --output-format json > "$out.sbom.json"
+
+          # Keyless OIDC signature: install.sh verifies identity + issuer.
+          cosign sign-blob --yes \
+            --output-signature "$out.tar.gz.sig" \
+            --output-certificate "$out.tar.gz.pem" \
+            "$out.tar.gz"
+
+          # Minimal SLSA-style provenance statement with artifact digests.
+          python3 - "$out" <<'PY'
+import hashlib, json, os, sys
+name = sys.argv[1]
+def digest(p):
+    if not os.path.exists(p): return None
+    return "sha256:" + hashlib.sha256(open(p, "rb").read()).hexdigest()
+prov = {
+    "buildDefinition": {
+        "buildType": "https://github.com/BenjaminAnde/kestrel/.github/workflows/release.yml@refs/tags/v2.0.0",
+        "externalParameters": {
+            "workflow": os.environ.get("GITHUB_WORKFLOW"),
+            "ref": os.environ.get("GITHUB_REF"),
+            "target": os.environ.get("TARGET"),
+        },
+    },
+    "runDetails": {
+        "builder": {"id": "https://github.com/actions/runner"},
+        "metadata": {"invocationId": os.environ.get("GITHUB_RUN_ID")},
+    },
+    "subject": [
+        {"name": f"{name}.tar.gz", "digest": {"sha256": digest(f"{name}.tar.gz").split(":")[1]}},
+        {"name": f"{name}.sbom.json", "digest": {"sha256": digest(f"{name}.sbom.json").split(":")[1]}},
+    ],
+}
+open("provenance.json", "w").write(json.dumps(prov, indent=2))
+PY
           printf 'ARTIFACT=%s\n' "$out" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -101,6 +141,10 @@ jobs:
           path: |
             *.tar.gz
             *.sha256
+            *.sig
+            *.pem
+            *.sbom.json
+            provenance.json
           if-no-files-found: error
 
   release:
@@ -121,3 +165,7 @@ jobs:
           files: |
             artifacts/*.tar.gz
             artifacts/*.sha256
+            artifacts/*.sig
+            artifacts/*.pem
+            artifacts/*.sbom.json
+            artifacts/provenance.json
