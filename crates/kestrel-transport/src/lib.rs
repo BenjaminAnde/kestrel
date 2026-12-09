@@ -16,6 +16,8 @@ pub const HEADER_LEN: usize = 17;
 /// Wire v3: 4-byte cleartext key hint prepended to every UDP datagram.
 pub const KEY_HINT_LEN: usize = 8;
 pub const FEC_GROUP: usize = 8;
+/// Hard cap on buffered FEC groups per peer (~64 KiB instead of ~8 MiB).
+pub const MAX_FEC_GROUPS: usize = 64;
 const FLAG_FEC: u8 = 0x40;
 pub const FLAG_PROBE: u8 = 0x20;
 /// Wire v2: masked datagram carrying an encrypted rekey seed (epoch change).
@@ -366,7 +368,7 @@ impl FecDecoder {
     fn touch(&mut self, base: u64) {
         self.order.retain(|b| *b != base);
         self.order.push_back(base);
-        while self.order.len() > 512 {
+        while self.order.len() > MAX_FEC_GROUPS {
             if let Some(old) = self.order.pop_front() {
                 self.data.remove(&old);
                 self.lens.remove(&old);
@@ -1236,6 +1238,9 @@ impl ClientTransport {
             }
             return Ok(None);
         }
+        if self.fec_dec.len() > MAX_FEC_GROUPS {
+            self.fec_dec.prune(hdr.seq.saturating_sub((MAX_FEC_GROUPS as u64) * (FEC_GROUP as u64)));
+        }
         let recovered = hdr.flags & FLAG_FEC != 0;
         let (seq, ct) = if recovered {
             let xor = match open_fec(&self.fec_cipher_rx, &self.fec_salt_rx, hdr, payload) {
@@ -1663,8 +1668,8 @@ impl ServerTransport {
                 Some(v) => v,
                 None => return Ok(None),
             };
-            if peer.fec.len() > 512 {
-                peer.fec.prune(hdr.seq.saturating_sub(512 * FEC_GROUP as u64));
+            if peer.fec.len() > MAX_FEC_GROUPS {
+                peer.fec.prune(hdr.seq.saturating_sub((MAX_FEC_GROUPS as u64) * (FEC_GROUP as u64)));
             }
             if hdr.flags & FLAG_FEC != 0 {
                 let xor = match open_fec(&peer.fec_cipher_rx, &peer.fec_salt_rx, hdr, payload) {
