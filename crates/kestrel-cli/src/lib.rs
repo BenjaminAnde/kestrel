@@ -209,20 +209,24 @@ pub fn seed_from_hex(s: &str) -> Result<[u8; 64], ConfigError> {
     Ok(out)
 }
 
+fn validate_common(tun_ip: &str, psk: &str, allowed: &[String]) -> Result<(), ConfigError> {
+    if decode_psk(psk).is_none() {
+        return Err(ConfigError::Length);
+    }
+    let _ = tun_ip.parse::<std::net::IpAddr>().map_err(|e| ConfigError::Format(e.to_string()))?;
+    if allowed.is_empty() {
+        return Err(ConfigError::Format("allowed_ips is empty".into()));
+    }
+    Ok(())
+}
+
 pub fn validate_server(c: &ServerConfig) -> Result<(), ConfigError> {
     c.listen.parse::<SocketAddr>().map_err(|e| ConfigError::Format(e.to_string()))?;
     if c.fallback_addr != "auto" && c.fallback_addr.parse::<SocketAddr>().is_err() && !c.fallback_addr.contains(':') {
         return Err(ConfigError::Format("fallback_addr must be auto, host:port or ip:port".into()));
     }
     let _ = seed_from_hex(&c.server_seed_hex)?;
-    if decode_psk(&c.stealth_psk).is_none() {
-        return Err(ConfigError::Length);
-    }
-    let _ = c.tun_ip.parse::<std::net::IpAddr>().map_err(|e| ConfigError::Format(e.to_string()))?;
-    if c.allowed_ips.is_empty() {
-        return Err(ConfigError::Format("allowed_ips is empty".into()));
-    }
-    Ok(())
+    validate_common(&c.tun_ip, &c.stealth_psk, &c.allowed_ips)
 }
 
 pub fn validate_client(c: &ClientConfig) -> Result<(), ConfigError> {
@@ -233,14 +237,7 @@ pub fn validate_client(c: &ClientConfig) -> Result<(), ConfigError> {
     if decode_ek(&c.server_ek_b64).map(|v| v.len()) != Some(1184) {
         return Err(ConfigError::Length);
     }
-    if decode_psk(&c.stealth_psk).is_none() {
-        return Err(ConfigError::Length);
-    }
-    let _ = c.tun_ip.parse::<std::net::IpAddr>().map_err(|e| ConfigError::Format(e.to_string()))?;
-    if c.allowed_ips.is_empty() {
-        return Err(ConfigError::Format("allowed_ips is empty".into()));
-    }
-    Ok(())
+    validate_common(&c.tun_ip, &c.stealth_psk, &c.allowed_ips)
 }
 
 fn check_config_mode(path: &str) -> Result<(), ConfigError> {
@@ -255,21 +252,16 @@ fn check_config_mode(path: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
-pub fn load_server(path: &str) -> Result<ServerConfig, ConfigError> {
+fn load<T: serde::de::DeserializeOwned>(path: &str, validate: fn(&T) -> Result<(), ConfigError>) -> Result<T, ConfigError> {
     check_config_mode(path)?;
     let s = std::fs::read_to_string(path).map_err(|e| ConfigError::Format(e.to_string()))?;
-    let c: ServerConfig = toml::from_str(&s).map_err(|e| ConfigError::Format(e.to_string()))?;
-    validate_server(&c)?;
+    let c: T = toml::from_str(&s).map_err(|e| ConfigError::Format(e.to_string()))?;
+    validate(&c)?;
     Ok(c)
 }
 
-pub fn load_client(path: &str) -> Result<ClientConfig, ConfigError> {
-    check_config_mode(path)?;
-    let s = std::fs::read_to_string(path).map_err(|e| ConfigError::Format(e.to_string()))?;
-    let c: ClientConfig = toml::from_str(&s).map_err(|e| ConfigError::Format(e.to_string()))?;
-    validate_client(&c)?;
-    Ok(c)
-}
+pub fn load_server(path: &str) -> Result<ServerConfig, ConfigError> { load(path, validate_server) }
+pub fn load_client(path: &str) -> Result<ClientConfig, ConfigError> { load(path, validate_client) }
 
 pub struct KeyMaterial {
     pub seed_hex: String,
@@ -535,6 +527,17 @@ pub struct RouteGuard {
 fn sysctl_set(k: &str, v: &str) -> Vec<String> { vec!["sysctl".into(), "-qw".into(), format!("{k}={v}")] }
 fn nft_del(t: &str) -> Vec<String> { vec!["nft".into(), "delete".into(), "table".into(), "inet".into(), t.into()] }
 
+pub fn nft_apply(cfg: &str) -> Result<(), String> {
+    let mut child = Command::new("nft").args(["-f", "-"]).stdin(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(cfg.as_bytes());
+    }
+    if !child.wait().map_err(|e| e.to_string())?.success() {
+        return Err("nft -f failed".into());
+    }
+    Ok(())
+}
+
 fn undo_args(args: &[&str]) -> Vec<String> {
     let mut out: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     if let Some(i) = out.iter().position(|s| s == "replace") {
@@ -601,13 +604,7 @@ impl RouteGuard {
         let cfg = format!(
             "table inet kestrel_kill {{\n  chain output {{\n    type filter hook output priority -10 ; policy drop ;\n    oifname \"lo\" accept\n    oifname \"{tun}\" accept\n    ip daddr {server_ip} accept\n  }}\n}}\n"
         );
-        let mut child = Command::new("nft").args(["-f", "-"]).stdin(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(cfg.as_bytes());
-        }
-        if !child.wait().map_err(|e| e.to_string())?.success() {
-            return Err("nft kestrel_kill failed".into());
-        }
+        nft_apply(&cfg).map_err(|_| "nft kestrel_kill failed".to_string())?;
         register_panic_undo(&nft_del("kestrel_kill"));
         self.nft_kill = true;
         if Self::run(&["resolvectl", "--version"]).is_ok() {
@@ -629,13 +626,7 @@ impl RouteGuard {
         }
         let dev = Self::default_dev().ok_or("no default device")?;
         let cfg = format!("table inet kestrel_nat {{\n  chain postrouting {{\n    type nat hook postrouting priority 100 ;\n    oifname \"{}\" masquerade\n  }}\n}}\n", dev);
-        let mut child = Command::new("nft").args(["-f", "-"]).stdin(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(cfg.as_bytes());
-        }
-        if !child.wait().map_err(|e| e.to_string())?.success() {
-            return Err("nft kestrel_nat failed".into());
-        }
+        nft_apply(&cfg).map_err(|_| "nft kestrel_nat failed".to_string())?;
         if !Command::new("nft").args(["list", "table", "inet", "kestrel_nat"]).status().map(|s| s.success()).unwrap_or(false) {
             return Err("nft table not created".into());
         }

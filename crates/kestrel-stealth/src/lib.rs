@@ -641,15 +641,13 @@ pub fn build_server_hello(server_x_pk: &[u8; 32], confirm: &[u8; 16], session_id
 pub fn wrap_app_data(frame: &[u8]) -> Vec<u8> {
     let mut target = 900usize + (frame.len() % 481);
     target = target.max(frame.len() + 2);
-    let mut body = Vec::with_capacity(target);
-    body.extend_from_slice(&u16::try_from(frame.len()).unwrap_or(u16::MAX).to_be_bytes());
-    body.extend_from_slice(frame);
-    body.resize(target, 0);
-    let mut out = Vec::with_capacity(5 + body.len());
+    let mut out = Vec::with_capacity(5 + target);
     out.push(APP_DATA_TYPE);
     out.extend_from_slice(&0x0303u16.to_be_bytes());
-    out.extend_from_slice(&u16::try_from(body.len()).unwrap_or(u16::MAX).to_be_bytes());
-    out.extend_from_slice(&body);
+    out.extend_from_slice(&u16::try_from(target).unwrap_or(u16::MAX).to_be_bytes());
+    out.extend_from_slice(&u16::try_from(frame.len()).unwrap_or(u16::MAX).to_be_bytes());
+    out.extend_from_slice(frame);
+    out.resize(5 + target, 0);
     out
 }
 
@@ -845,7 +843,8 @@ impl StealthServer {
             }
         }
         Self::phase_jitter().await;
-        match inspect_first_bytes_for_server(&first, &self.secret, now_secs()) {
+        let now = now_secs();
+        match inspect_first_bytes_for_server(&first, &self.secret, now) {
             Verdict::Authentic(info) => {
                 // Cheap checks before the expensive X25519 + ML-KEM decap:
                 // per-IP handshake budget and a read-only replay membership test.
@@ -861,7 +860,7 @@ impl StealthServer {
                 let accepted = match server_accept(
                     srv,
                     &self.keys,
-                    HandshakeInput { ek_id: info.ek_id, client_x_pk: &info.x_pk, kem_ct: &info.kem_ct, client_hello: &first, server_hello: &reply, now: now_secs() },
+                    HandshakeInput { ek_id: info.ek_id, client_x_pk: &info.x_pk, kem_ct: &info.kem_ct, client_hello: &first, server_hello: &reply, now },
                 ) {
                     Ok(v) => v,
                     Err(_) => return self.fallback(stream, first).await,
@@ -869,7 +868,7 @@ impl StealthServer {
                 // Only a fully accepted handshake consumes the replay slot:
                 // a probe with a captured valid tag cannot burn it by forcing
                 // a decapsulation failure.
-                if !self.cache.insert_if_new(session_id_hash(&info)) {
+                if !self.cache.insert_if_new(hash) {
                     return self.fallback(stream, first).await;
                 }
                 stream.write_all(&reply).await?;

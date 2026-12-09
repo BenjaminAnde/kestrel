@@ -1,9 +1,8 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
-use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,14 +26,7 @@ struct NftGuard {
 }
 impl NftGuard {
     fn apply(table: &'static str, config: &str) -> Result<Self, String> {
-        let mut child = Command::new("nft").args(["-f", "-"]).stdin(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(config.as_bytes());
-        }
-        let status = child.wait().map_err(|e| e.to_string())?;
-        if !status.success() {
-            return Err(format!("nft -f failed for {table}"));
-        }
+        kestrel_cli::nft_apply(config).map_err(|e| format!("nft -f failed for {table}: {e}"))?;
         register_panic_undo(&["nft".to_string(), "delete".to_string(), "table".to_string(), "inet".to_string(), table.to_string()]);
         Ok(Self { table })
     }
@@ -167,9 +159,9 @@ async fn main() {
     let assigned_udp = assigned.clone();
     let writers_udp = tcp_writers.clone();
     tokio::spawn(async move {
+        let mut b = BytesMut::with_capacity(2048);
+        b.resize(2048, 0);
         loop {
-            let mut b = BytesMut::with_capacity(2048);
-            b.resize(2048, 0);
             let sock = t_udp.lock().await.socket();
             if let Ok((n, from)) = sock.recv_from(&mut b).await {
                 let raw = match b.get(..n).map(|v| v.to_vec()) {
@@ -437,9 +429,10 @@ async fn main() {
                 return;
             }
 
-            eprintln!("peer {} connected", cid_tag(cid));
+            let tag = cid_tag(cid);
+            eprintln!("peer {tag} connected");
             if verbose {
-                eprintln!("peer {} assigned {ip}", cid_tag(cid));
+                eprintln!("peer {tag} assigned {ip}");
             }
 
             let shared = match t.lock().await.session(cid) {

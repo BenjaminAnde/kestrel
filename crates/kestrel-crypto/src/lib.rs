@@ -149,7 +149,13 @@ pub fn open0(cipher: &Cipher, salt: &[u8; 16], seq: u64, aad: &[u8], buf: &mut B
     if buf.len() < TAG_LEN {
         return Err(CryptoError::Length);
     }
-    let tag_bytes = buf.split_off(buf.len() - TAG_LEN);
+    let split = buf.len() - TAG_LEN;
+    let mut tag_bytes = [0u8; TAG_LEN];
+    match buf.get(split..) {
+        Some(v) => tag_bytes.copy_from_slice(v),
+        None => return Err(CryptoError::Length),
+    }
+    buf.truncate(split);
     let ok = match &cipher.alg {
         CipherAlg::Aes(c) => {
             let n = aes_nonce(salt, seq);
@@ -398,14 +404,14 @@ pub fn make_rekey_frame(session: &mut Session, conn_id: u64) -> Result<(Vec<u8>,
         let aad = rekey_aad(conn_id, session.tx_seq());
         session.seal(&aad, &mut b)?
     };
-    let ct = b.get(HEADROOM..).ok_or(CryptoError::Length)?.to_vec();
+    let ct = b.get(HEADROOM..).ok_or(CryptoError::Length)?;
     let len = u16::try_from(ct.len()).map_err(|_| CryptoError::Length)?;
     let mut out = Vec::with_capacity(19 + ct.len());
     out.push(REKEY_MAGIC);
     out.extend_from_slice(&conn_id.to_be_bytes());
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(&seq.to_be_bytes());
-    out.extend_from_slice(&ct);
+    out.extend_from_slice(ct);
     Ok((out, input))
 }
 
