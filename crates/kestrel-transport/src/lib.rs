@@ -806,6 +806,10 @@ pub struct ClientTransport {
     tcp_since: Option<Instant>,
     buffer: BytesMut,
     udp_blocked: bool,
+    /// Suppress UDP sends until the kernel has cleared its cached ICMP/EPERM
+    /// route state after a transport switch.
+    udp_quiet_until: Instant,
+    last_eperm: Option<Instant>,
     udp_conn_id: u64,
     hop_base: SocketAddr,
     hdr_key: [u8; 32],
@@ -838,6 +842,8 @@ impl ClientTransport {
             tcp_since: None,
             buffer,
             udp_blocked: false,
+            udp_quiet_until: Instant::now(),
+            last_eperm: None,
             udp_conn_id: conn_id,
             hop_base: server_udp,
             hdr_key,
@@ -917,6 +923,7 @@ impl ClientTransport {
         // a half-built FEC group across the failover boundary.
         self.fec_enc = FecEncoder::default();
         self.fec_dec = FecDecoder::default();
+        self.udp_quiet_until = Instant::now() + Duration::from_secs(3);
         self.last_data_sent = Instant::now();
         self.quality.reset();
     }
@@ -1011,34 +1018,44 @@ impl ClientTransport {
     /// a later unblock does not clear it. Rebind to a fresh local port and retry
     /// once instead of bouncing between transports forever.
     async fn send_udp_rebind(&mut self, wire: &[u8], dest: SocketAddr) -> Result<(), TransportError> {
-        let first = {
-            let sock = self.hopper.load(0).ok_or(TransportError::Length)?;
-            sock.send_to(wire, dest).await
-        };
-        match first {
-            Ok(_) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+        // After a transport switch give the kernel time to drop the cached
+        // ICMP/EPERM route entry before touching UDP again.
+        let quiet = self.udp_quiet_until.saturating_duration_since(Instant::now());
+        if !quiet.is_zero() {
+            tokio::time::sleep(quiet).await;
+        }
+        let mut delay = Duration::from_millis(200);
+        for attempt in 0..5 {
+            if attempt > 0 {
+                tokio::time::sleep(delay).await;
+                delay = delay.saturating_mul(2).min(Duration::from_secs(2));
                 if self.verbose {
-                    eprintln!("[CLI] UDP EPERM: rebinding primary socket");
+                    eprintln!("[CLI] UDP EPERM backoff {attempt}/5: rebinding primary socket");
                 }
                 self.rebind_primary_socket();
-                let retry = {
-                    let sock = self.hopper.load(0).ok_or(TransportError::Length)?;
-                    sock.send_to(wire, dest).await
-                };
-                match retry {
-                    Ok(_) => Ok(()),
-                    Err(e) => {
-                        self.udp_blocked = true;
-                        Err(TransportError::Io(e))
-                    }
+            }
+            let res = {
+                let sock = self.hopper.load(0).ok_or(TransportError::Length)?;
+                sock.send_to(wire, dest).await
+            };
+            match res {
+                Ok(_) => {
+                    self.last_eperm = None;
+                    self.udp_quiet_until = Instant::now() + Duration::from_secs(3);
+                    return Ok(());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    self.last_eperm = Some(Instant::now());
+                    continue;
+                }
+                Err(e) => {
+                    self.udp_blocked = true;
+                    return Err(TransportError::Io(e));
                 }
             }
-            Err(e) => {
-                self.udp_blocked = true;
-                Err(TransportError::Io(e))
-            }
         }
+        self.udp_blocked = true;
+        Err(TransportError::Io(std::io::Error::other("UDP EPERM after backoff")))
     }
 
     pub async fn send(&mut self, plain: &[u8]) -> Result<(), TransportError> {

@@ -318,6 +318,10 @@ else
   log "PORT_HOP_REDIRECT FAIL: server-side redirect was lost"
   FAIL_COUNT=$((FAIL_COUNT + 1))
 fi
+# Give the kernel a fixed grace period to flush the cached ICMP/EPERM route
+# state before any liveness probe touches UDP again.
+log "Waiting 5s for kernel EPERM/route cache to settle after unblock"
+sleep 5
 ip netns exec "$CNS" nft list ruleset > /tmp/cli_nft.txt 2>&1 || true
 ip netns exec "$SNS" nft list ruleset > /tmp/srv_nft.txt 2>&1 || true
 ip netns exec "$CNS" ip route > /tmp/cli_route.txt 2>&1 || true
