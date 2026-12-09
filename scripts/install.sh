@@ -84,16 +84,9 @@ if curl -fsSL --retry 3 --max-time 120 "$URL" -o "$TMP/$ASSET"; then
     BIN_CLIENT="$(find "$TMP" -type f -name kestrel -perm -u+x | head -n1)"
     BIN_SERVER="$(find "$TMP" -type f -name kestreld -perm -u+x | head -n1)"
 else
-    log "no release binary found — building from source"
-    command -v git >/dev/null 2>&1 || die "git is required for source build"
-    command -v cargo >/dev/null 2>&1 || die "cargo is required for source build (or fix KESTREL_REPO/KESTREL_VERSION)"
-    git clone --depth 1 --branch "$VERSION" "https://github.com/${REPO}.git" "$TMP/src" \
-        || git clone --depth 1 "https://github.com/${REPO}.git" "$TMP/src"
-    SOURCE_COMMIT="$(git -C "$TMP/src" rev-parse HEAD)"
-    log "source build pinned at ${SOURCE_COMMIT}"
-    cargo build --release --manifest-path "$TMP/src/Cargo.toml" -p kestrel-cli --bins
-    BIN_CLIENT="$TMP/src/target/release/kestrel"
-    BIN_SERVER="$TMP/src/target/release/kestreld"
+    # An unpinned source fallback can execute arbitrary code as root when a
+    # tag is missing or a proxy returns 404. Refuse it; use a pinned tag only.
+    die "release tarball for $VERSION unavailable; refusing unpinned source build"
 fi
 [[ -x "$BIN_CLIENT" && -x "$BIN_SERVER" ]] || die "release archive is missing kestrel/kestreld binaries"
 
