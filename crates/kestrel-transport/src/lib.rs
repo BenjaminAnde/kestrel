@@ -987,6 +987,40 @@ impl ClientTransport {
         Ok(())
     }
 
+    /// Linux caches an EPERM/ICMP-port-unreachable failure on the socket itself;
+    /// a later unblock does not clear it. Rebind to a fresh local port and retry
+    /// once instead of bouncing between transports forever.
+    async fn send_udp_rebind(&mut self, wire: &[u8], dest: SocketAddr) -> Result<(), TransportError> {
+        let first = {
+            let sock = self.hopper.load(0).ok_or(TransportError::Length)?;
+            sock.send_to(wire, dest).await
+        };
+        match first {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                if self.verbose {
+                    eprintln!("[CLI] UDP EPERM: rebinding primary socket");
+                }
+                self.rebind_primary_socket();
+                let retry = {
+                    let sock = self.hopper.load(0).ok_or(TransportError::Length)?;
+                    sock.send_to(wire, dest).await
+                };
+                match retry {
+                    Ok(_) => Ok(()),
+                    Err(e) => {
+                        self.udp_blocked = true;
+                        Err(TransportError::Io(e))
+                    }
+                }
+            }
+            Err(e) => {
+                self.udp_blocked = true;
+                Err(TransportError::Io(e))
+            }
+        }
+    }
+
     pub async fn send(&mut self, plain: &[u8]) -> Result<(), TransportError> {
         self.maybe_rekey_send().await?;
         self.last_data_sent = Instant::now();
@@ -1022,10 +1056,8 @@ impl ClientTransport {
             }
         }
 
-        // Same socket as send_probes()/recv_once(): one stable source port for
-        // the whole session, otherwise the server's Pong lands on a port we
-        // are not reading from.
-        let sock = self.hopper.load(0).ok_or(TransportError::Length)?;
+        // The primary socket is resolved inside send_udp_rebind() so an EPERM
+        // can trigger a fresh local port instead of a transport oscillation.
         let (seq, mut buf) = {
             let mut s = match self.session.lock() {
                 Ok(v) => v,
@@ -1067,14 +1099,7 @@ impl ClientTransport {
             }
             prepend_hint(&mut sealed, &self.hdr_key);
             self.pacer.wait(sealed.len()).await;
-            let res = sock.send_to(&sealed, self.server_udp).await;
-            if let Err(e) = res {
-                self.udp_blocked = true;
-                if e.kind() == std::io::ErrorKind::PermissionDenied {
-                    self.quality.note_blocked();
-                }
-                return Err(TransportError::Io(e));
-            }
+            self.send_udp_rebind(&sealed, self.server_udp).await?;
         }
         self.pacer.wait(buf.len()).await;
         self.quality.on_sent();
@@ -1083,14 +1108,7 @@ impl ClientTransport {
         let mut wire = Vec::with_capacity(KEY_HINT_LEN + buf.len());
         wire.extend_from_slice(&key_hint(&self.hdr_key));
         wire.extend_from_slice(buf.as_ref());
-        let res = sock.send_to(&wire, self.server_udp).await;
-        if let Err(e) = res {
-            self.udp_blocked = true;
-            if e.kind() == std::io::ErrorKind::PermissionDenied {
-                self.quality.note_blocked();
-            }
-            return Err(TransportError::Io(e));
-        }
+        self.send_udp_rebind(&wire, self.server_udp).await?;
         Ok(())
     }
 
@@ -1120,13 +1138,9 @@ impl ClientTransport {
                     if let Some(w) = self.tcp_write.as_mut() {
                         let _ = w.shutdown().await;
                     }
-                    self.tcp_write = None;
-                    self.tcp_rx = None;
-                    self.tcp_since = None;
-                    self.udp_blocked = false;
-                    self.fec_enc = FecEncoder::default();
-                    self.fec_dec = FecDecoder::default();
-                    self.quality.reset();
+                    // Single authoritative exit: restores session, clears TCP
+                    // state, FEC groups and quality counters.
+                    self.leave_tcp_fallback();
                 }
             }
             return Ok(None);
@@ -1424,10 +1438,9 @@ impl ClientTransport {
             // Diagnostic only: state changes exclusively on a valid Pong.
             let mut probe = b.to_vec();
             prepend_hint(&mut probe, &self.hdr_key);
-            if let Err(e) = sock.send_to(&probe, self.server_udp).await {
+            if let Err(e) = self.send_udp_rebind(&probe, self.server_udp).await {
                 eprintln!("[CLI] probe send_to error: {:?}", e);
-                self.udp_blocked = true;
-                return Err(TransportError::Io(e));
+                return Err(e);
             }
         }
         Ok(())

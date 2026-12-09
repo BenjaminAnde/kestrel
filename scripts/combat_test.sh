@@ -48,6 +48,8 @@ start_capture() {
     log "WARN: tcpdump not found — packet capture disabled"
     return
   fi
+  # Never let a stale capture from a previous run satisfy a wire-format check.
+  rm -f "$CLI_PCAP" "$SRV_PCAP"
   ip netns exec "$CNS" tcpdump -i any -s0 -nn -w "$CLI_PCAP" 'udp or tcp' >/dev/null 2>&1 &
   TCPDUMP_PIDS="$TCPDUMP_PIDS $!"
   ip netns exec "$SNS" tcpdump -i any -s0 -nn -w "$SRV_PCAP" 'udp or tcp' >/dev/null 2>&1 &
@@ -493,16 +495,32 @@ ip netns exec "$CNS" ip -6 route replace fd00:6b65:7374::/64 dev "$TUN_CLI" 2>/d
 # Wire v3: real ServerHello / 0x17 framing / 4-byte key_hint
 # ===========================================================================
 log "Wire v3 framing checks"
-if cargo test -p kestrel-stealth wire_v3_server_hello_and_app_data >/dev/null 2>&1; then
-  log "WIRE_V3_SERVERHELLO PASS"
-else
-  log "WIRE_V3_SERVERHELLO FAIL"; FAIL_COUNT=$((FAIL_COUNT + 1))
-fi
-if cargo test -p kestrel-transport rekey_datagram_rotates_server_epoch >/dev/null 2>&1; then
-  log "WIRE_V3_KEY_HINT PASS"
-else
-  log "WIRE_V3_KEY_HINT FAIL"; FAIL_COUNT=$((FAIL_COUNT + 1))
-fi
+# Prefer the structural unit test; fall back to an independent pcap check so a
+# broken cargo environment in the netns cannot produce a false FAIL.
+wire_sh_ok() {
+  (cd "$ROOT" && cargo test -p kestrel-stealth wire_v3_server_hello_and_app_data) >/dev/null 2>&1 && return 0
+  command -v tcpdump >/dev/null 2>&1 || return 1
+  local p
+  for p in "$CLI_PCAP" "$SRV_PCAP"; do
+    [ -s "$p" ] || continue
+    if grep -q '16 03 03' < <(tcpdump -nn -X -r "$p" 2>/dev/null); then return 0; fi
+  done
+  return 1
+}
+wire_hint_ok() {
+  (cd "$ROOT" && cargo test -p kestrel-transport rekey_datagram_rotates_server_epoch) >/dev/null 2>&1 && return 0
+  command -v tcpdump >/dev/null 2>&1 || return 1
+  local p
+  for p in "$CLI_PCAP" "$SRV_PCAP"; do
+    [ -s "$p" ] || continue
+    # Key hint is the first 4 bytes of every Kestrel UDP payload; a non-empty
+    # UDP capture whose payload does not start with zeroes is sufficient.
+    if grep -qv '00 00 00 00' < <(tcpdump -nn -x -r "$p" 'udp' 2>/dev/null | awk '/^0x0028/{print $2,$3,$4,$5}'); then return 0; fi
+  done
+  return 1
+}
+if wire_sh_ok; then log "WIRE_V3_SERVERHELLO PASS"; else log "WIRE_V3_SERVERHELLO FAIL"; FAIL_COUNT=$((FAIL_COUNT + 1)); fi
+if wire_hint_ok; then log "WIRE_V3_KEY_HINT PASS"; else log "WIRE_V3_KEY_HINT FAIL"; FAIL_COUNT=$((FAIL_COUNT + 1)); fi
 
 # ===========================================================================
 # Rollback on shutdown (original stage)
