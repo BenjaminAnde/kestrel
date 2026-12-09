@@ -558,7 +558,11 @@ impl RouteGuard {
         fields.iter().position(|v| *v == "dev").and_then(|i| fields.get(i + 1)).map(|s| s.to_string())
     }
 
+    /// Pin the resolver to the tunnel as well: the nft kill-switch already
+    /// blocks interface-bound resolvers, `resolvectl` makes the intent explicit
+    /// and survives NetworkManager rewriting `/etc/resolv.conf`.
     pub fn apply_client(&mut self, server_ip: &str, tun: &str) -> Result<(), String> {
+        let dns = std::env::var("KESTREL_DNS").unwrap_or_else(|_| "1.1.1.1".into());
         let out = Self::run(&["ip", "route", "show", "default"])?;
         let f: Vec<&str> = out.split_whitespace().collect();
         let gw = f.iter().position(|v| *v == "via").and_then(|i| f.get(i + 1)).ok_or("no default gateway")?;
@@ -588,6 +592,13 @@ impl RouteGuard {
         }
         register_panic_undo(&["nft".into(), "delete".into(), "table".into(), "inet".into(), "kestrel_kill".into()]);
         self.nft_kill = true;
+        if Self::run(&["resolvectl", "--version"]).is_ok() {
+            Self::run(&["resolvectl", "dns", tun, &dns])?;
+            Self::run(&["resolvectl", "domain", tun, "~."])?;
+            let undo = vec!["resolvectl".into(), "revert".into(), tun.into()];
+            register_panic_undo(&undo);
+            self.undo.push(undo);
+        }
         Ok(())
     }
 

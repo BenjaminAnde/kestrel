@@ -286,9 +286,13 @@ IPv4 host part). Dynamic host routes are added on connect and removed after
 With `auto_route = true`, the client installs split routes (`0.0.0.0/1`,
 `128.0.0.0/1`, `::/1`, `8000::/1`) plus an explicit exception for the server's
 address through the original gateway, and enables forwarding plus an `nftables`
-`kestrel_nat` masquerade on the server. `RouteGuard`, `NftGuard`, and the sysctl
-rollback restore the previous state on any exit path, including `SIGINT` and `SIGTERM`
-(the service unit uses `KillSignal=SIGINT`).
+`kestrel_nat` masquerade on the server. An `inet kestrel_kill` output rule drops
+every egress interface except loopback, the TUN and the server address, so
+interface-bound resolvers cannot leak queries; when `resolvectl` is available
+the client additionally pins the tunnel resolver (`KESTREL_DNS`, default
+`1.1.1.1`) and `~.` routing domain to the TUN. `RouteGuard`, `NftGuard`, and the
+sysctl rollback restore the previous state on any exit path, including `SIGINT`
+and `SIGTERM` (the service unit uses `KillSignal=SIGINT`).
 
 ## 12. Security Considerations
 

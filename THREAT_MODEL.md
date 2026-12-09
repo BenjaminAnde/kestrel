@@ -32,6 +32,10 @@ relay, and tries to exhaust relay slots.
   timestamp window, two-generation Bloom replay filter (45/90 s), constant-time
   comparison, transparent relay to `<sni>:443` with DNS-rebinding guard,
   64 concurrent relays and per-IP 8/10 s limit, no protocol errors emitted.
+- *DNS (MED-02):* the client-side `inet kestrel_kill` output rule drops every
+  egress interface except loopback, the TUN and the server address. Therefore
+  interface-bound resolvers (`systemd-resolved`, NetworkManager) cannot leak
+  queries; only the tunnel-provided resolver may be used.
 - *v2 additions:* `confirm` tag verified by the client before key derivation;
   full ClientHello/ServerHello bytes bound into the transcript, so any
   modification of SNI/ALPN/extension order destroys the session key.
