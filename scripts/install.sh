@@ -101,13 +101,8 @@ SEED="$(printf '%s\n' "$KEY_OUTPUT" | awk -F' = ' '/^server_seed_hex = /{print $
 EK="$(printf '%s\n' "$KEY_OUTPUT" | awk -F' = ' '/^server_ek_b64 = /{print $2; exit}')"
 PSK="$(printf '%s\n' "$KEY_OUTPUT" | awk -F' = ' '/^server_stealth_psk_hex = /{print $2; exit}')"
 URI="$(printf '%s\n' "$KEY_OUTPUT" | awk -F' = ' '/^uri = /{print $2; exit}')"
-if [[ -z "${KESTREL_STEALTH_PSK:-}" ]]; then
-    KESTREL_STEALTH_PSK="$PSK"
-fi
-if [[ -n "$KESTREL_STEALTH_PSK" ]]; then
+if [[ -n "${KESTREL_STEALTH_PSK:-}" ]]; then
     PSK="$KESTREL_STEALTH_PSK"
-else
-    PSK="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
     URI="$(printf '%s' "$URI" | sed "s#^kestrel://\([^@]*\)@#kestrel://\1:${PSK}@#")"
 fi
 [[ "$SEED" =~ ^[0-9a-fA-F]{128}$ ]] || die "failed to generate server_seed_hex"

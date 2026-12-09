@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Regression tests for unauthenticated UDP forgery (A-003/A-004 in v1.1).
+//! Regression tests for unauthenticated UDP forgery.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -15,6 +15,10 @@ fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
         Ok(v) => v,
         Err(e) => panic!("unexpected error: {e:?}"),
     }
+}
+
+fn take_raw(buf: &BytesMut, n: usize) -> Vec<u8> {
+    buf.get(..n).map(|v| v.to_vec()).unwrap_or_default()
 }
 
 fn pair() -> (Session, Session) {
@@ -55,10 +59,7 @@ async fn forged_replay_seq_does_not_poison_the_session() {
     ok(client.send(b"legit").await);
     let mut buf = BytesMut::with_capacity(2048);
     let (n, from) = ok(srv.recv_from(&mut buf).await);
-    let raw = match buf.get(..n).map(|v| v.to_vec()) {
-        Some(v) => v,
-        None => panic!("short"),
-    };
+    let raw = take_raw(&buf, n);
     assert!(ok(srv.handle_datagram(&raw, from)).is_some());
 
     // Unauthenticated seq=u64::MAX with a garbage tag must fail AEAD and leave
@@ -68,10 +69,7 @@ async fn forged_replay_seq_does_not_poison_the_session() {
 
     ok(client.send(b"after").await);
     let (n, from) = ok(srv.recv_from(&mut buf).await);
-    let raw = match buf.get(..n).map(|v| v.to_vec()) {
-        Some(v) => v,
-        None => panic!("short"),
-    };
+    let raw = take_raw(&buf, n);
     let out = ok(srv.handle_datagram(&raw, from));
     assert_eq!(out.map(|v| v.2), Some(b"after".to_vec()));
 }
@@ -102,10 +100,7 @@ async fn pong_in_tcp_fallback_restores_udp_without_blocking() {
     let mut buf = BytesMut::with_capacity(2048);
     let (n, from) = ok(srv.recv_from(&mut buf).await);
     assert_eq!(from.port(), c.probe_source_port(), "probe source port differs from client log");
-    let raw = match buf.get(..n).map(|v| v.to_vec()) {
-        Some(v) => v,
-        None => panic!("short"),
-    };
+    let raw = take_raw(&buf, n);
     let hdr = match srv.check_probe(&raw) {
         Some(v) => v,
         None => panic!("probe rejected"),
@@ -149,10 +144,7 @@ async fn forged_probe_is_never_answered() {
 
         let mut buf = BytesMut::with_capacity(2048);
         let (n, _) = ok(srv.recv_from(&mut buf).await);
-        let raw = match buf.get(..n).map(|v| v.to_vec()) {
-            Some(v) => v,
-            None => panic!("short"),
-        };
+        let raw = take_raw(&buf, n);
         // Same responder path as kestreld: check first, then reply.
         let mut replied = false;
         if let Some(h) = srv.check_probe(&raw) {

@@ -17,7 +17,7 @@ use ml_kem::{
 };
 use subtle::ConstantTimeEq;
 use x25519_dalek::{EphemeralSecret, PublicKey, SharedSecret};
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 pub const HEADROOM: usize = 64;
 pub const TAG_LEN: usize = 16;
@@ -75,6 +75,8 @@ enum CipherAlg {
 /// AEAD key material is owned by a `Zeroizing` field, so it is wiped on drop.
 #[derive(Debug, Clone)]
 pub struct Cipher {
+    // Zeroizing copy of the AEAD key; not read after construction.
+    #[allow(dead_code)]
     key: Zeroizing<[u8; 32]>,
     alg: CipherAlg,
 }
@@ -91,28 +93,16 @@ impl Cipher {
     }
 }
 
-impl Drop for Cipher {
-    fn drop(&mut self) {
-        self.key.zeroize();
-    }
-}
+// `key` is a Zeroizing<[u8;32]>: it already wipes itself on drop.
 impl ZeroizeOnDrop for Cipher {}
 
 /// BytesMut with 64 bytes of reserved headroom; payload starts at HEADROOM.
 pub fn alloc(len: usize) -> BytesMut {
-    let body = match len.checked_add(HEADROOM) {
-        Some(v) => v,
-        None => return BytesMut::new(),
-    };
-    let total = match body.checked_add(TAG_LEN) {
-        Some(v) => v,
-        None => return BytesMut::new(),
-    };
-    if total > isize::MAX as usize {
+    let Some(total) = len.checked_add(HEADROOM).and_then(|v| v.checked_add(TAG_LEN)).filter(|&v| v <= isize::MAX as usize) else {
         return BytesMut::new();
-    }
+    };
     let mut b = BytesMut::with_capacity(total);
-    b.resize(body, 0);
+    b.resize(total - TAG_LEN, 0);
     b
 }
 
@@ -318,7 +308,7 @@ impl Session {
         }
         let seq = self.tx_seq;
         seal(&self.tx, &self.salt_tx, seq, aad, buf)?;
-        self.tx_seq = self.tx_seq.checked_add(1).ok_or(CryptoError::Nonce)?;
+        self.tx_seq = seq + 1;
         Ok(seq)
     }
 
@@ -626,15 +616,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn hybrid_exchange_both_directions() {
+    fn pair() -> (Session, Session) {
         let kp = KemKeypair::generate();
         let offer = ok(client_offer(&kp.ek));
-        let ct = offer.kem_ct.clone();
-        let xc = offer.x_pk;
-        let accepted = ok(server_accept(server_offer(), &KemKeySet::new(kp), HandshakeInput { ek_id: None, client_x_pk: &xc, kem_ct: &ct, client_hello: &[], server_hello: &[], now: 0 }));
-        let mut client = ok(client_finish(offer, &accepted.x_pk, &[], &[]));
-        let mut server = accepted.session;
+        let acc = ok(server_accept(server_offer(), &KemKeySet::new(kp), HandshakeInput { ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct, client_hello: &[], server_hello: &[], now: 0 }));
+        (ok(client_finish(offer, &acc.x_pk, &[], &[])), acc.session)
+    }
+
+    #[test]
+    fn hybrid_exchange_both_directions() {
+        let (mut client, mut server) = pair();
         let mut b = alloc(24);
         b[HEADROOM..].copy_from_slice(b"client-to-server payload");
         let seq = ok(client.seal(b"aad", &mut b));
@@ -649,11 +640,7 @@ mod tests {
 
     #[test]
     fn tamper_and_truncation_rejected() {
-        let kp = KemKeypair::generate();
-        let offer = ok(client_offer(&kp.ek));
-        let accepted =
-            ok(server_accept(server_offer(), &KemKeySet::new(kp), HandshakeInput { ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct, client_hello: &[], server_hello: &[], now: 0 }));
-        let mut client = ok(client_finish(offer, &accepted.x_pk, &[], &[]));
+        let (mut client, _) = pair();
         let mut b = alloc(8);
         b[HEADROOM..].copy_from_slice(b"12345678");
         ok(client.seal(b"hdr", &mut b));
@@ -668,24 +655,20 @@ mod tests {
 
     #[test]
     fn replay_window() {
-        let mut w = ReplayWindow::default();
-        assert!(w.accept_unchecked_for_tests(1));
-        assert!(!w.accept_unchecked_for_tests(1));
-        assert!(w.accept_unchecked_for_tests(2));
-        assert!(w.accept_unchecked_for_tests(1000));
-        assert!(w.accept_unchecked_for_tests(500));
-        assert!(!w.accept_unchecked_for_tests(500));
-        assert!(w.accept_unchecked_for_tests(3000));
-        assert!(!w.accept_unchecked_for_tests(2));
+        for cases in [
+            &[(1, true), (1, false), (2, true), (1000, true), (500, true), (500, false), (3000, true), (2, false)][..],
+            &[(0, true), (0, false), (8191, true), (1000, true), (1000, false), (8192, true), (0, false), (8193, true), (1000, false)][..],
+        ] {
+            let mut w = ReplayWindow::default();
+            for &(seq, want) in cases {
+                assert_eq!(w.accept_unchecked_for_tests(seq), want, "seq={seq}");
+            }
+        }
     }
 
     #[test]
     fn replay_window_rejects_forged_seq() {
-        let kp = KemKeypair::generate();
-        let offer = ok(client_offer(&kp.ek));
-        let acc = ok(server_accept(server_offer(), &KemKeySet::new(kp), HandshakeInput { ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct, client_hello: &[], server_hello: &[], now: 0 }));
-        let mut client = ok(client_finish(offer, &acc.x_pk, &[], &[]));
-        let mut server = acc.session;
+        let (mut client, mut server) = pair();
         let mut b = alloc(8);
         if let Some(p) = b.get_mut(HEADROOM..) {
             p.copy_from_slice(b"legit123");
@@ -699,20 +682,6 @@ mod tests {
         assert!(server.open(u64::MAX, b"aad", &mut forged).is_err());
         assert!(server.open(seq, b"aad", &mut b).is_ok());
         assert_eq!(&b[HEADROOM..], b"legit123");
-    }
-
-    #[test]
-    fn replay_window_boundaries() {
-        let mut w = ReplayWindow::default();
-        assert!(w.accept_unchecked_for_tests(0));
-        assert!(!w.accept_unchecked_for_tests(0));
-        assert!(w.accept_unchecked_for_tests(8191));
-        assert!(w.accept_unchecked_for_tests(1000));
-        assert!(!w.accept_unchecked_for_tests(1000));
-        assert!(w.accept_unchecked_for_tests(8192));
-        assert!(!w.accept_unchecked_for_tests(0));
-        assert!(w.accept_unchecked_for_tests(8193));
-        assert!(!w.accept_unchecked_for_tests(1000));
     }
 
     #[test]
@@ -738,10 +707,7 @@ mod tests {
 
     #[test]
     fn nonce_exhaustion_is_an_error() {
-        let kp = KemKeypair::generate();
-        let offer = ok(client_offer(&kp.ek));
-        let acc = ok(server_accept(server_offer(), &KemKeySet::new(kp), HandshakeInput { ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct, client_hello: &[], server_hello: &[], now: 0 }));
-        let mut s = ok(client_finish(offer, &acc.x_pk, &[], &[]));
+        let (mut s, _) = pair();
         s.tx_seq = u64::MAX - 1;
         let mut b = alloc(4);
         if let Some(p) = b.get_mut(HEADROOM..) {
@@ -755,36 +721,30 @@ mod tests {
         assert_eq!(s.seal(b"aad", &mut b2), Err(CryptoError::Nonce));
     }
 
-    #[test]
-    fn open0_decrypts_without_headroom() {
+    fn open0_roundtrip(plain: &[u8], aad: &[u8], seq: u64) {
         let salt = [7u8; 16];
         let cipher = ok(Cipher::new(&[9u8; 32]));
-        let mut b = alloc(4);
+        let mut b = alloc(plain.len());
         if let Some(p) = b.get_mut(HEADROOM..) {
-            p.copy_from_slice(b"ping");
+            p.copy_from_slice(plain);
         }
-        let _ = seal(&cipher, &salt, 3, b"aad", &mut b);
+        let _ = seal(&cipher, &salt, seq, aad, &mut b);
         let raw = b.get(HEADROOM..).unwrap_or_default().to_vec();
         let mut buf = BytesMut::from(raw.as_slice());
-        ok(open0(&cipher, &salt, 3, b"aad", &mut buf));
-        assert_eq!(buf.as_ref(), b"ping");
+        ok(open0(&cipher, &salt, seq, aad, &mut buf));
+        assert_eq!(buf.as_ref(), plain);
+    }
+
+    #[test]
+    fn open0_decrypts_without_headroom() {
+        open0_roundtrip(b"ping", b"aad", 3);
     }
 
     #[test]
     fn open0_20byte_17byte_aad() {
-        let salt = [7u8; 16];
-        let cipher = ok(Cipher::new(&[9u8; 32]));
         let plain = [0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 1, 10, 0, 0, 2, 10, 0, 0, 1, 0, 0];
         let aad = [0u8, 17, 34, 51, 68, 85, 102, 119, 136, 0, 0, 0, 0, 0, 0, 0, 0];
-        let mut b = alloc(plain.len());
-        if let Some(p) = b.get_mut(HEADROOM..) {
-            p.copy_from_slice(&plain);
-        }
-        let _ = seal(&cipher, &salt, 0, &aad, &mut b);
-        let raw = b.get(HEADROOM..).unwrap_or_default().to_vec();
-        let mut buf = BytesMut::from(raw.as_slice());
-        ok(open0(&cipher, &salt, 0, &aad, &mut buf));
-        assert_eq!(buf.as_ref(), &plain);
+        open0_roundtrip(&plain, &aad, 0);
     }
 
     #[test]
@@ -851,7 +811,6 @@ mod tests {
             HandshakeInput { ek_id, client_x_pk: &offer.x_pk, kem_ct: ct, client_hello: &[], server_hello: &[], now }
         }
         let good = ok(server_accept(server_offer(), &keys, hi(&offer, Some(id), &offer.kem_ct, 150)));
-        // Expired or unknown key ids are rejected outright.
         assert!(server_accept(server_offer(), &keys, hi(&offer, Some(id), &offer.kem_ct, 250)).is_err());
         assert!(server_accept(server_offer(), &keys, hi(&offer, Some([0u8; 4]), &offer.kem_ct, 150)).is_err());
         // A key id pointing at the primary key yields a different session key

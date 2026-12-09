@@ -239,11 +239,7 @@ pub fn build_client_hello(server_ek: &[u8], cfg: &StealthConfig, now: u64) -> Re
     key_share.extend_from_slice(&offer.x_pk);
     key_share.extend_from_slice(&offer.kem_ct);
     let sid = make_session_id(&stealth_key(&cfg.stealth_psk), now, &key_share)?;
-    let g1 = grease()?;
-    let g2 = grease()?;
-    let g3 = grease()?;
-    let g4 = grease()?;
-    let g5 = grease()?;
+    let [g1, g2, g3, g4, g5] = [grease()?, grease()?, grease()?, grease()?, grease()?];
 
     let mut exts = Vec::new();
     push_ext(&mut exts, g1, &[]); // leading GREASE extension
@@ -427,30 +423,18 @@ pub fn make_session_id(secret: &[u8; 32], now: u64, key_share: &[u8]) -> Result<
 }
 
 pub fn verify_session_id(secret: &[u8; 32], sid: &[u8; 32], key_share: &[u8], now: u64) -> bool {
-    let ts_bytes = match sid.get(..8) {
-        Some(v) => v,
-        None => return false,
-    };
+    let Some(ts_bytes) = sid.get(..8) else { return false; };
     let ts = be_u64(ts_bytes);
     if ts.abs_diff(now) > WINDOW {
         return false;
     }
     let mut h = Hasher::new_keyed(secret);
-    let prefix = match sid.get(..16) {
-        Some(v) => v,
-        None => return false,
-    };
+    let Some(prefix) = sid.get(..16) else { return false; };
     h.update(prefix);
     h.update(key_share);
     let tag = h.finalize();
-    let expected = match tag.as_bytes().get(..16) {
-        Some(v) => v,
-        None => return false,
-    };
-    let got = match sid.get(16..) {
-        Some(v) => v,
-        None => return false,
-    };
+    let Some(expected) = tag.as_bytes().get(..16) else { return false; };
+    let Some(got) = sid.get(16..) else { return false; };
     kestrel_crypto::ct_eq(expected, got)
 }
 
@@ -582,12 +566,7 @@ pub fn inspect_first_bytes_for_server(bytes: &[u8], secret: &[u8; 32], now: u64)
 
 /// Hash used by the two-generation replay filter.
 pub fn session_id_hash(info: &ClientHelloInfo) -> [u8; 32] {
-    let h = blake3::hash(&info.session_id);
-    let mut out = [0u8; 32];
-    if let Some(v) = h.as_bytes().get(..32) {
-        out.copy_from_slice(v);
-    }
-    out
+    *blake3::hash(&info.session_id).as_bytes()
 }
 
 /// Legacy/helper path used by tests: authenticate and immediately commit the
@@ -1090,19 +1069,11 @@ mod tests {
         assert!("127.0.0.1".parse::<IpAddr>().is_ok());
         assert!(!valid_dns_name("a_b.example.com"));
         assert!(valid_dns_name("cloudflare.com"));
-        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
-        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
-        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
-        assert!(!is_public_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
-        assert!(is_public_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
-    }
-
-    #[test]
-    fn fallback_allowlist_rejects_mapped_ipv4() {
-        for s in ["::ffff:127.0.0.1", "::ffff:169.254.169.254", "2001:db8::1", "2001:2::1", "2002::1"] {
+        for s in ["127.0.0.1", "169.254.169.254", "10.0.0.1", "::1", "::ffff:127.0.0.1", "::ffff:169.254.169.254", "2001:db8::1", "2001:2::1", "2002::1"] {
             let ip: IpAddr = s.parse().unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED));
             assert!(!is_public_ip(ip), "{s} must not be a fallback target");
         }
+        assert!(is_public_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
     }
 
     #[test]
@@ -1209,28 +1180,10 @@ mod tests {
                 }
                 _ => valid.clone(),
             };
-            if case == 2 {
-                let server = StealthServer::new(KemKeySet::new(kp), c);
-                let _ = inspect_first_bytes(&valid, &server.secret, &server.cache, now);
-                let sid = ok(TcpListener::bind("127.0.0.1:0").await);
-                let addr = ok(sid.local_addr());
-                let h = tokio::spawn(async move {
-                    let (s, _) = ok(sid.accept().await);
-                    server.handle(s).await.map(|(v, _)| v.is_some())
-                });
-                let mut client = ok(tokio::net::TcpStream::connect(addr).await);
-                ok(client.write_all(&first).await);
-                let mut rb = [0u8; 64];
-                let n = ok(client.read(&mut rb).await);
-                assert_eq!(&rb[..n], b"MOCK-TLS-RESPONSE");
-                drop(client);
-                let got = ok(ok(h.await));
-                assert!(!got);
-                let _ = mock.await;
-                continue;
-            }
-
             let server = StealthServer::new(KemKeySet::new(kp), c);
+            if case == 2 {
+                let _ = inspect_first_bytes(&valid, &server.secret, &server.cache, now);
+            }
             let sid = ok(TcpListener::bind("127.0.0.1:0").await);
             let addr = ok(sid.local_addr());
             let h = tokio::spawn(async move {
@@ -1245,8 +1198,11 @@ mod tests {
             drop(client);
             let got = ok(ok(h.await));
             assert!(!got);
-            let got_len = ok(mock.await);
-            assert!(got_len > 0);
+            if case == 2 {
+                let _ = mock.await;
+            } else {
+                assert!(ok(mock.await) > 0);
+            }
         }
     }
 

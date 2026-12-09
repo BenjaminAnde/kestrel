@@ -113,10 +113,7 @@ async fn reconnect(
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
-    std::panic::set_hook(Box::new(|info| {
-        eprintln!("kestrel panic: {info}");
-        run_panic_undo();
-    }));
+    kestrel_cli::install_panic_hook("kestrel");
     let args = Args::parse();
     if let Some(tun) = args.cleanup_tun.as_deref() {
         kestrel_cli::cleanup_kill_switch(tun);

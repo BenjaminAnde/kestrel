@@ -14,7 +14,6 @@ CNS=kestrel-combat-cli
 WORK="$ROOT/.combat"
 PORT=58321
 DECOY_PORT=9443
-# Interface, TUN and address names are variables: nothing below hardcodes them.
 VETH_SRV=kc0
 VETH_CLI=kc1
 TUN_SRV=kestrel-srv0
@@ -64,15 +63,15 @@ stop_capture() {
 }
 
 collect_diagnostics() {
+  local files=(/tmp/cli.log /tmp/srv.log /tmp/cli2.log /tmp/cli_nft.txt /tmp/srv_nft.txt \
+               /tmp/cli_route.txt "$CLI_PCAP" "$SRV_PCAP" "$KEEP_PCAP")
   local found=0
-  for f in /tmp/cli.log /tmp/srv.log /tmp/cli2.log /tmp/cli_nft.txt /tmp/srv_nft.txt \
-           /tmp/cli_route.txt "$CLI_PCAP" "$SRV_PCAP" "$KEEP_PCAP"; do
+  for f in "${files[@]}"; do
     if [ -f "$f" ]; then found=1; fi
   done
   if [ "$found" -eq 0 ]; then return; fi
   mkdir -p "$DIAG"
-  for f in /tmp/cli.log /tmp/srv.log /tmp/cli2.log /tmp/cli_nft.txt /tmp/srv_nft.txt \
-           /tmp/cli_route.txt "$CLI_PCAP" "$SRV_PCAP" "$KEEP_PCAP"; do
+  for f in "${files[@]}"; do
     if [ -f "$f" ]; then cp "$f" "$DIAG/" 2>/dev/null || true; fi
   done
   log "diagnostics collected in $DIAG"
@@ -206,8 +205,6 @@ tun_ip6 = "fd00:6b65:7374::2"
 assign_ip_from_server = true
 allowed_ips = ["0.0.0.0/0", "::/0"]
 brutal_mbps = 50
-# port hopping disabled in combat: ICMP port-unreachable from hop ports
-# poisons the kernel EPERM cache and breaks the failover scenarios.
 auto_route = false
 fallback_addr = "$SRV_IP:$DECOY_PORT"
 EOF
@@ -286,7 +283,6 @@ ip netns exec "$CNS" env RUST_BACKTRACE=1 "$CLI" --config "$WORK/client.toml" --
   > /tmp/cli.log 2>&1 &
 CLI_PID=$!
 sleep 3
-log "TUN stage: server should have printed 'peer <cid> -> 10.0.0.2'"
 log "kestrel client PID in $CNS: $(ip netns pids "$CNS" 2>/dev/null | tr '\n' ' ')"
 ping_check "netem_loss15_reorder10"
 
@@ -327,7 +323,6 @@ fi
 ip netns exec "$CNS" ip route flush cache || true
 ip netns exec "$CNS" sysctl -w net.ipv4.route.flush=1 2>/dev/null || true
 ip netns exec "$CNS" sysctl -w net.ipv6.route.flush=1 2>/dev/null || true
-log "PORT_HOP_REDIRECT SKIP (hopping disabled in combat config)"
 # Give the kernel a fixed grace period to flush the cached ICMP/EPERM route
 # state before any liveness probe touches UDP again.
 log "Waiting 10s for kernel EPERM/route cache to settle after unblock"

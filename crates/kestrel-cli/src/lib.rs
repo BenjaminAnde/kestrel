@@ -516,6 +516,13 @@ pub fn run_panic_undo() {
     }
 }
 
+pub fn install_panic_hook(bin: &'static str) {
+    std::panic::set_hook(Box::new(move |info| {
+        eprintln!("{bin} panic: {info}");
+        run_panic_undo();
+    }));
+}
+
 /// Route/sysctl/nft changes with automatic rollback on drop (kill-switch).
 pub struct RouteGuard {
     undo: Vec<Vec<String>>,
@@ -524,6 +531,9 @@ pub struct RouteGuard {
     nft_kill: bool,
     stamp: Option<String>,
 }
+
+fn sysctl_set(k: &str, v: &str) -> Vec<String> { vec!["sysctl".into(), "-qw".into(), format!("{k}={v}")] }
+fn nft_del(t: &str) -> Vec<String> { vec!["nft".into(), "delete".into(), "table".into(), "inet".into(), t.into()] }
 
 fn undo_args(args: &[&str]) -> Vec<String> {
     let mut out: Vec<String> = args.iter().map(|s| s.to_string()).collect();
@@ -579,7 +589,7 @@ impl RouteGuard {
         let key = format!("net.ipv6.conf.{dev}.accept_ra");
         let old = Self::run(&["sysctl", "-q", &key]).unwrap_or_else(|_| "1".into());
         Self::run(&["sysctl", "-qw", &format!("{key}=0")])?;
-        register_panic_undo(&["sysctl".into(), "-qw".into(), format!("{key}={old}")]);
+        register_panic_undo(&sysctl_set(&key, &old));
         // SIGKILL/OOM cannot run Drop or a panic hook: an external watchdog
         // reads this snapshot back with `kestrel --cleanup-tun`.
         let _ = std::fs::create_dir_all("/run/kestrel");
@@ -598,7 +608,7 @@ impl RouteGuard {
         if !child.wait().map_err(|e| e.to_string())?.success() {
             return Err("nft kestrel_kill failed".into());
         }
-        register_panic_undo(&["nft".into(), "delete".into(), "table".into(), "inet".into(), "kestrel_kill".into()]);
+        register_panic_undo(&nft_del("kestrel_kill"));
         self.nft_kill = true;
         if Self::run(&["resolvectl", "--version"]).is_ok() {
             Self::run(&["resolvectl", "dns", tun, &dns])?;
@@ -614,7 +624,7 @@ impl RouteGuard {
         for key in ["net.ipv4.ip_forward", "net.ipv6.conf.all.forwarding"] {
             let old = Self::run(&["sysctl", "-q", key]).ok().and_then(|v| v.split('=').nth(1).map(|s| s.trim().to_string())).unwrap_or_else(|| "0".to_string());
             Self::run(&["sysctl", "-qw", &format!("{key}=1")])?;
-            register_panic_undo(&["sysctl".to_string(), "-qw".to_string(), format!("{key}={old}")]);
+            register_panic_undo(&sysctl_set(key, &old));
             self.sysctl.push((key.to_string(), old));
         }
         let dev = Self::default_dev().ok_or("no default device")?;
@@ -629,7 +639,7 @@ impl RouteGuard {
         if !Command::new("nft").args(["list", "table", "inet", "kestrel_nat"]).status().map(|s| s.success()).unwrap_or(false) {
             return Err("nft table not created".into());
         }
-        register_panic_undo(&["nft".to_string(), "delete".to_string(), "table".to_string(), "inet".to_string(), "kestrel_nat".to_string()]);
+        register_panic_undo(&nft_del("kestrel_nat"));
         self.nft = true;
         Ok(())
     }
@@ -703,7 +713,7 @@ mod tests {
     use super::*;
     use bytes::BytesMut;
     use kestrel_crypto::{HEADROOM, HandshakeInput, KemKeySet, Session, client_finish, server_accept, server_offer};
-    use kestrel_stealth::{build_client_hello, build_server_hello, parse_client_hello, parse_server_hello, server_confirm, stealth_key};
+    use kestrel_stealth::{ClientHelloInfo, build_client_hello, build_server_hello, parse_client_hello, parse_server_hello, server_confirm, stealth_key};
     use kestrel_transport::{ClientTransport, write_tcp_frame};
     use kestrel_tun::{MemoryIo, PacketIo, extract_addrs, recv_into};
     use tokio::io::{AsyncWriteExt, duplex};
@@ -717,13 +727,19 @@ mod tests {
 
     #[test]
     fn acl_blocks_loopback_metadata_and_lan_but_not_tun() {
-        assert!(is_forbidden_dst(IpAddr::V4(Ipv4Addr::LOCALHOST)));
-        assert!(is_forbidden_dst(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
-        assert!(is_forbidden_dst(IpAddr::V6(Ipv6Addr::LOCALHOST)) && is_forbidden_dst(IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200))) && is_forbidden_dst(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1))));
-        assert!(is_forbidden_dst(IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 254))));
-        assert!(is_forbidden_dst(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1))));
-        assert!(!is_forbidden_dst(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7))));
-        assert!(!is_forbidden_dst(IpAddr::V6(Ipv6Addr::new(0xfd00, 0x6b65, 0x7374, 0, 0, 0, 0, 1))));
+        for (ip, want) in [
+            (IpAddr::V4(Ipv4Addr::LOCALHOST), true),
+            (IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), true),
+            (IpAddr::V6(Ipv6Addr::LOCALHOST), true),
+            (IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)), true),
+            (IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)), true),
+            (IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 254)), true),
+            (IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)), true),
+            (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7)), false),
+            (IpAddr::V6(Ipv6Addr::new(0xfd00, 0x6b65, 0x7374, 0, 0, 0, 0, 1)), false),
+        ] {
+            assert_eq!(is_forbidden_dst(ip), want, "{ip}");
+        }
     }
 
     #[test]
@@ -750,31 +766,33 @@ mod tests {
     }
     #[test]
     fn route_guard_undo_uses_route_del() {
-        let undo = undo_args(&["ip", "route", "replace", "0.0.0.0/1", "dev", "tun0"]);
-        assert_eq!(undo, ["ip", "route", "del", "0.0.0.0/1", "dev", "tun0"]);
-        let undo6 = undo_args(&["ip", "-6", "route", "replace", "::/1", "dev", "tun0"]);
-        assert_eq!(undo6, ["ip", "-6", "route", "del", "::/1", "dev", "tun0"]);
+        for (args, want) in [
+            (vec!["ip", "route", "replace", "0.0.0.0/1", "dev", "tun0"], vec!["ip", "route", "del", "0.0.0.0/1", "dev", "tun0"]),
+            (vec!["ip", "-6", "route", "replace", "::/1", "dev", "tun0"], vec!["ip", "-6", "route", "del", "::/1", "dev", "tun0"]),
+        ] {
+            assert_eq!(undo_args(&args), want);
+        }
     }
 
-    #[tokio::test]
-    async fn assign_frame_survives_coalesced_tcp_write() {
+    fn setup_handshake() -> (Vec<u8>, kestrel_crypto::Offer, ClientHelloInfo, Vec<u8>, Session) {
         let kp = kestrel_crypto::KemKeypair::generate();
         let ek = kp.ek.clone();
-        let cfg = stealth_config("cloudflare.com", "1.1.1.1:443");
-        let cfg = StealthConfig { stealth_psk: TEST_PSK, ..cfg };
+        let cfg = StealthConfig { stealth_psk: TEST_PSK, ..stealth_config("cloudflare.com", "1.1.1.1:443") };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
         let (ch, offer) = err(build_client_hello(&ek, &cfg, now));
-        let info = match parse_client_hello(&ch) {
-            Some(v) => v,
-            None => panic!("CH parse"),
-        };
+        let info = parse_client_hello(&ch).expect("CH parse");
         let srv = server_offer();
         let conf = server_confirm(&stealth_key(&TEST_PSK), &info.session_id, &srv.x_pk);
         let sh = build_server_hello(&srv.x_pk, &conf, &info.session_id, &info.kem_ct);
         let acc = err(server_accept(srv, &KemKeySet::new(kp), HandshakeInput { ek_id: info.ek_id, client_x_pk: &info.x_pk, kem_ct: &info.kem_ct, client_hello: &ch, server_hello: &sh, now }));
+        (ch, offer, info, sh, acc.session)
+    }
+
+    #[tokio::test]
+    async fn assign_frame_survives_coalesced_tcp_write() {
+        let (ch, offer, info, sh, mut srv_session) = setup_handshake();
         let cid = 0x5A5A123456789ABCu64;
         let assigned = Ipv4Addr::new(10, 0, 0, 2);
-        let mut srv_session = acc.session;
         let frame = err(make_assign_frame(&mut srv_session, cid, assigned, Ipv6Addr::new(0xfd00, 0x6b65, 0x7374, 0, 0, 0, 0, 9)));
 
         let (mut tx, mut rx) = duplex(8192);
@@ -788,10 +806,7 @@ mod tests {
         });
 
         let record = err(read_tls_record(&mut rx).await);
-        let shi = match parse_server_hello(&record) {
-            Some(v) => v,
-            None => panic!("SH parse"),
-        };
+        let shi = parse_server_hello(&record).expect("SH parse");
         assert!(kestrel_stealth::verify_confirm(&stealth_key(&TEST_PSK), &info.session_id, &shi.x_pk, &shi.confirm));
         let mut client = err(client_finish(offer, &shi.x_pk, &ch, &record));
         let (got_cid, got_ip, _got_ip6) = err(read_assign_frame(&mut rx, &mut client).await);
@@ -809,10 +824,7 @@ mod tests {
         let cfg = StealthConfig { stealth_psk: TEST_PSK, ..cfg };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
         let (ch, offer) = err(build_client_hello(&ek, &cfg, now));
-        let info = match parse_client_hello(&ch) {
-            Some(v) => v,
-            None => panic!("CH parse"),
-        };
+        let info = parse_client_hello(&ch).expect("CH parse");
         let acc = err(server_accept(server_offer(), &keys, HandshakeInput { ek_id: info.ek_id, client_x_pk: &info.x_pk, kem_ct: &info.kem_ct, client_hello: &[], server_hello: &[], now }));
         let client_session = err(client_finish(offer, &acc.x_pk, &[], &[]));
 
@@ -925,27 +937,10 @@ mod tests {
     #[test]
     fn e2e_memory_full_stack() {
         let (mut client_io, mut server_io) = MemoryIo::pair();
-        let kp = kestrel_crypto::KemKeypair::generate();
-        let ek = kp.ek.clone();
-        let cfg = stealth_config("cloudflare.com", "1.1.1.1:443");
-        let cfg = StealthConfig { stealth_psk: TEST_PSK, ..cfg };
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-        let (ch, offer) = err(build_client_hello(&ek, &cfg, now));
-        let info = match parse_client_hello(&ch) {
-            Some(v) => v,
-            None => panic!("CH parse"),
-        };
-        let srv = server_offer();
-        let conf = server_confirm(&stealth_key(&TEST_PSK), &info.session_id, &srv.x_pk);
-        let sh = build_server_hello(&srv.x_pk, &conf, &info.session_id, &info.kem_ct);
-        let acc = err(server_accept(srv, &KemKeySet::new(kp), HandshakeInput { ek_id: info.ek_id, client_x_pk: &info.x_pk, kem_ct: &info.kem_ct, client_hello: &ch, server_hello: &sh, now }));
-        let shi = match parse_server_hello(&sh) {
-            Some(v) => v,
-            None => panic!("SH parse"),
-        };
+        let (ch, offer, info, sh, mut server) = setup_handshake();
+        let shi = parse_server_hello(&sh).expect("SH parse");
         assert!(kestrel_stealth::verify_confirm(&stealth_key(&TEST_PSK), &info.session_id, &shi.x_pk, &shi.confirm));
         let mut client: Session = err(client_finish(offer, &shi.x_pk, &ch, &sh));
-        let mut server: Session = acc.session;
         let allowed = err(build_allowed(&["10.0.0.0/8".into()], 7));
 
         // client -> server

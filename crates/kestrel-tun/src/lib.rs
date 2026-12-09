@@ -76,12 +76,7 @@ impl OsTun {
                 dev.set_netmask(IpAddr::V4(Ipv4Addr::new(255, 255, 255, 0)))?;
                 Self::apply_v4(name, v4)?;
             }
-            IpAddr::V6(v6) => {
-                let prefix = format!("{v6}/64");
-                Self::run_ip(&["-6", "addr", "replace", &prefix, "dev", name])?;
-                Self::run_ip(&["link", "set", "dev", name, "mtu", "1340", "up"])?;
-                Self::run_ip(&["-6", "route", "replace", &prefix, "dev", name])?;
-            }
+            IpAddr::V6(v6) => Self::configure_v6(name, v6)?,
         }
         let real_name = dev.tun_name()?;
         let async_dev = tun::AsyncDevice::new(dev)?;
@@ -106,10 +101,14 @@ impl OsTun {
     }
 
     pub fn reconfigure_v6(&self, ip: Ipv6Addr) -> Result<(), TunError> {
+        Self::configure_v6(&self.name, ip)
+    }
+
+    fn configure_v6(name: &str, ip: Ipv6Addr) -> Result<(), TunError> {
         let prefix = format!("{ip}/64");
-        Self::run_ip(&["-6", "addr", "replace", &prefix, "dev", &self.name])?;
-        Self::run_ip(&["link", "set", "dev", &self.name, "mtu", "1340", "up"])?;
-        Self::run_ip(&["-6", "route", "replace", &prefix, "dev", &self.name])
+        Self::run_ip(&["-6", "addr", "replace", &prefix, "dev", name])?;
+        Self::run_ip(&["link", "set", "dev", name, "mtu", "1340", "up"])?;
+        Self::run_ip(&["-6", "route", "replace", &prefix, "dev", name])
     }
 
     fn apply_v4(name: &str, v4: Ipv4Addr) -> Result<(), TunError> {
@@ -258,23 +257,20 @@ impl Trie {
     }
 }
 
-fn bits_v4(a: Ipv4Addr) -> Vec<bool> {
-    let mut out = Vec::with_capacity(32);
-    for o in a.octets() {
+fn bits_from(octets: &[u8]) -> Vec<bool> {
+    let mut out = Vec::with_capacity(octets.len() * 8);
+    for o in octets {
         for i in (0..8).rev() {
             out.push((o >> i) & 1 == 1);
         }
     }
     out
 }
-fn bits_v6(a: Ipv6Addr) -> Vec<bool> {
-    let mut out = Vec::with_capacity(128);
-    for o in a.octets() {
-        for i in (0..8).rev() {
-            out.push((o >> i) & 1 == 1);
-        }
+fn bits(ip: IpAddr) -> Vec<bool> {
+    match ip {
+        IpAddr::V4(a) => bits_from(&a.octets()),
+        IpAddr::V6(a) => bits_from(&a.octets()),
     }
-    out
 }
 
 /// Cryptokey routing table for IPv4 and IPv6.
@@ -329,13 +325,13 @@ impl AllowedIps {
         let ip: IpAddr = net.parse().map_err(|_| TunError::Format("bad address".into()))?;
         match ip {
             IpAddr::V4(a) if plen <= 32 => {
-                let mut b = bits_v4(a);
+                let mut b = bits(IpAddr::V4(a));
                 b.truncate(plen);
                 self.v4.insert(&b, conn_id);
                 Ok(())
             }
             IpAddr::V6(a) if plen <= 128 => {
-                let mut b = bits_v6(a);
+                let mut b = bits(IpAddr::V6(a));
                 b.truncate(plen);
                 self.v6.insert(&b, conn_id);
                 Ok(())
@@ -355,8 +351,8 @@ impl AllowedIps {
 
     fn static_match(&self, ip: IpAddr) -> Option<u64> {
         match ip {
-            IpAddr::V4(a) => self.v4.lookup(&bits_v4(a)),
-            IpAddr::V6(a) => self.v6.lookup(&bits_v6(a)),
+            IpAddr::V4(a) => self.v4.lookup(&bits(IpAddr::V4(a))),
+            IpAddr::V6(a) => self.v6.lookup(&bits(IpAddr::V6(a))),
         }
     }
     /// Outbound: route by destination address.

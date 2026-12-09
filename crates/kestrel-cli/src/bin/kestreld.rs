@@ -94,10 +94,7 @@ fn alloc_ip(base: Ipv4Addr, used: &HashMap<Ipv4Addr, u64>) -> Option<Ipv4Addr> {
 async fn main() {
     let args = Args::parse();
     let verbose = args.verbose;
-    std::panic::set_hook(Box::new(|info| {
-        eprintln!("kestreld panic: {info}");
-        run_panic_undo();
-    }));
+    kestrel_cli::install_panic_hook("kestreld");
 
     let mut cfg = match load_server(&args.config) {
         Ok(v) => v,
