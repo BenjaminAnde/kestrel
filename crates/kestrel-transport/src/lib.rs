@@ -37,11 +37,12 @@ pub enum TransportError {
     Io(std::io::Error),
     Crypto(kestrel_crypto::CryptoError),
     Stealth(kestrel_stealth::StealthError),
-    Length, Format, Lock, Timeout,
+    Length, Format, Lock, Timeout, Random,
 }
 impl From<std::io::Error> for TransportError { fn from(e: std::io::Error) -> Self { Self::Io(e) } }
 impl From<kestrel_crypto::CryptoError> for TransportError { fn from(e: kestrel_crypto::CryptoError) -> Self { Self::Crypto(e) } }
 impl From<kestrel_stealth::StealthError> for TransportError { fn from(e: kestrel_stealth::StealthError) -> Self { Self::Stealth(e) } }
+impl From<getrandom::Error> for TransportError { fn from(_: getrandom::Error) -> Self { Self::Random } }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UdpHeader { pub flags: u8, pub conn_id: u64, pub seq: u64 }
@@ -588,10 +589,10 @@ impl ClientTransport {
         let sock = self.hopper.load(0).ok_or(TransportError::Length)?;
         for _ in 0..3 {
             let mut b = [0u8; 2];
-            let _ = getrandom::fill(&mut b);
+            getrandom::fill(&mut b)?;
             let len = 64 + (u16::from_be_bytes(b) as usize % 449);
             let mut junk = vec![0u8; len];
-            let _ = getrandom::fill(&mut junk);
+            getrandom::fill(&mut junk)?;
             sock.send_to(&junk, self.server_udp).await?;
         }
         Ok(())

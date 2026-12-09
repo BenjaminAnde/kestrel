@@ -38,6 +38,24 @@ site for active probers.
 | Codebase size             | **3,054 production LoC** (+1,383 test)   | ~4,000 (C)     | Fork of WG           | Large (Go)            |
 | Memory safety             | **`#![forbid(unsafe_code)]`**            | C              | C                    | Go GC                 |
 
+## What's new in v2.0.0 (wire v2)
+
+- **Full-transcript binding:** `BLAKE3(full_ClientHello || full_ServerHello || kem_ct)`
+  feeds the KDF, so any change to SNI, ALPN or extension order breaks the session.
+- **Verified ServerHello:** the client checks the 16-byte `confirm` tag in
+  constant time before deriving keys — no silent accept of a forged reply.
+- **Rekey epochs:** after 2^20 packets a masked `0x52` frame rotates both
+  directional AEAD keys and resets sequence numbers; `Cipher` zeroizes on drop.
+- **KEM key rotation:** 2–3 active encapsulation keys with validity windows,
+  selected by a 4-byte id in ClientHello extension `0x4B45`; `kestrel rotate` prints
+  the new `[[rotation_keys]]` block and URI.
+- **Replay filter:** two 16,384-bit Bloom generations replace the HashMap ring —
+  O(1), allocation-free, no eviction aliasing.
+- **Supply chain:** keyless cosign verification in the installer, CycloneDX SBOM
+  and provenance in every release artifact, `THREAT_MODEL.md` + audit package.
+
+Wire v1.1.x peers are **not** interoperable with v2.0.0 peers.
+
 ## 5 Layers of DPI Defense
 
 1. **Browser-shaped handshake.** GREASE in cipher suites, groups, signature
@@ -68,7 +86,7 @@ site for active probers.
 ## One Command to Deploy a Server
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/BenjaminAnde/kestrel/v1.1.4/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/BenjaminAnde/kestrel/v2.0.0/scripts/install.sh | sudo bash
 ```
 
 > **Warning (root):** The one-liner runs as root via `sudo bash`. Since v2.0.0 it

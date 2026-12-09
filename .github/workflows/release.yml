@@ -32,6 +32,11 @@ jobs:
         run: cargo check --manifest-path fuzz/Cargo.toml --bins
       - uses: taiki-e/install-action@71d339ebf191fcbc3d49cd04b9484a4261f29975 # v2.62.9
         with:
+          tool: shellcheck
+      - name: shellcheck scripts
+        run: shellcheck scripts/*.sh
+      - uses: taiki-e/install-action@71d339ebf191fcbc3d49cd04b9484a4261f29975 # v2.62.9
+        with:
           tool: tokei
       - name: Split LoC budget (production <= 5000, tests <= 2000)
         shell: bash
