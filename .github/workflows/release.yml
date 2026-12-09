@@ -37,7 +37,7 @@ jobs:
         run: shellcheck scripts/*.sh
       - uses: taiki-e/install-action@71d339ebf191fcbc3d49cd04b9484a4261f29975 # v2.62.9
         with:
-          tool: cargo-fuzz,cargo-llvm-cov
+          tool: cargo-fuzz@0.13.2,cargo-llvm-cov
       - name: fuzz targets (60 s each)
         env:
           # install-action can leave CARGO_BUILD_TARGET=musl in the environment;
