@@ -185,16 +185,22 @@ pub fn open(cipher: &Cipher, salt: &[u8; 16], seq: u64, aad: &[u8], buf: &mut By
     Ok(())
 }
 
-/// Sliding anti-replay bitmap, 2048 packets.
-#[derive(Debug, Default)]
-pub struct ReplayWindow { last: u64, bits: [u64; 32] }
+/// Sliding anti-replay bitmap, 8192 packets with lazy word shifting.
+pub const REPLAY_WINDOW: usize = 8192;
+const REPLAY_WORDS: usize = REPLAY_WINDOW / 64;
+#[derive(Debug)]
+pub struct ReplayWindow { last: u64, bits: [u64; REPLAY_WORDS] }
+
+impl Default for ReplayWindow {
+    fn default() -> Self { Self { last: 0, bits: [0; REPLAY_WORDS] } }
+}
 
 impl ReplayWindow {
     /// Read-only membership test. Nothing here consumes a sequence number.
     pub fn check(&self, seq: u64) -> bool {
         if seq > self.last { return true; }
         let diff = self.last - seq;
-        if diff >= 2048 { return false; }
+        if diff >= REPLAY_WINDOW as u64 { return false; }
         let d = diff as usize;
         self.bits.get(d / 64).copied().unwrap_or(0) & (1u64 << (d % 64)) == 0
     }
@@ -203,16 +209,16 @@ impl ReplayWindow {
     pub fn commit(&mut self, seq: u64) {
         if seq > self.last {
             let diff = seq - self.last;
-            if diff >= 2048 {
+            if diff >= REPLAY_WINDOW as u64 {
                 self.bits.fill(0);
             } else {
                 let d = diff as usize;
                 let w = d / 64;
                 let b = d % 64;
                 if b == 0 {
-                    for i in (w..32).rev() { self.bits[i] = self.bits[i - w]; }
+                    for i in (w..REPLAY_WORDS).rev() { self.bits[i] = self.bits[i - w]; }
                 } else {
-                    for i in (w + 1..32).rev() {
+                    for i in (w + 1..REPLAY_WORDS).rev() {
                         self.bits[i] = (self.bits[i - w] << b) | (self.bits[i - w - 1] >> (64 - b));
                     }
                     self.bits[w] = self.bits[0] << b;
@@ -222,7 +228,7 @@ impl ReplayWindow {
             self.last = seq;
         }
         let diff = self.last - seq;
-        if diff >= 2048 { return; }
+        if diff >= REPLAY_WINDOW as u64 { return; }
         let d = diff as usize;
         if let Some(word) = self.bits.get_mut(d / 64) { *word |= 1u64 << (d % 64); }
     }
@@ -618,12 +624,12 @@ mod tests {
         let mut w = ReplayWindow::default();
         assert!(w.accept(0));
         assert!(!w.accept(0));
-        assert!(w.accept(2047));
+        assert!(w.accept(8191));
         assert!(w.accept(1000));
         assert!(!w.accept(1000));
-        assert!(w.accept(2048));
+        assert!(w.accept(8192));
         assert!(!w.accept(0));
-        assert!(w.accept(2049));
+        assert!(w.accept(8193));
         assert!(!w.accept(1000));
     }
 
@@ -635,13 +641,13 @@ mod tests {
         let mut st = 0x9E3779B97F4A7C15u64;
         for _ in 0..100_000 {
             st ^= st << 13; st ^= st >> 7; st ^= st << 17;
-            let seq = st % 4096;
-            let want = seq > max || (max - seq < 2048 && !seen.contains(&seq));
+            let seq = st % 16384;
+            let want = seq > max || (max - seq < 8192 && !seen.contains(&seq));
             assert_eq!(w.accept(seq), want, "seq={seq} max={max}");
             if want {
                 max = max.max(seq);
                 seen.insert(seq);
-                seen.retain(|s| max - *s < 2048);
+                seen.retain(|s| max - *s < 8192);
             }
         }
     }

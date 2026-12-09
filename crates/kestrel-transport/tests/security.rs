@@ -11,8 +11,8 @@ use kestrel_crypto::{
     KemKeypair, Session,
 };
 use kestrel_transport::{
-    apply_mask, header_key, header_mask, write_header, ClientTransport, RecvEvent, ServerTransport,
-    UdpHeader, FLAG_PROBE, HEADER_LEN,
+    apply_mask, header_key, header_mask, key_hint, write_header, ClientTransport, RecvEvent,
+    ServerTransport, UdpHeader, FLAG_PROBE, HEADER_LEN,
 };
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
@@ -40,7 +40,9 @@ fn forged(flags: u8, cid: u64, seq: u64, payload: &[u8], key: &[u8; 32]) -> Vec<
     out.extend_from_slice(payload);
     let mask = header_mask(key, out.get(HEADER_LEN..).unwrap_or_default());
     apply_mask(out.get_mut(..HEADER_LEN).unwrap_or_default(), &mask);
-    out
+    let mut wire = key_hint(key).to_vec();
+    wire.extend_from_slice(&out);
+    wire
 }
 
 #[tokio::test]
