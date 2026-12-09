@@ -946,6 +946,25 @@ mod tests {
     }
 
     #[test]
+    fn wire_v3_server_hello_and_app_data() {
+        let sid = [7u8; 32];
+        let ct = vec![0xAAu8; 1088];
+        let sh = build_server_hello(&[1u8; 32], &[2u8; 16], &sid, &ct);
+        let info = match parse_server_hello(&sh) {
+            Some(v) => v,
+            None => panic!("v3 ServerHello parse"),
+        };
+        assert_eq!(info.x_pk, [1u8; 32]);
+        assert_eq!(info.kem_ct, ct);
+        assert_eq!(info.confirm, [2u8; 16]);
+        assert!(sh.windows(32).any(|w| w == sid));
+        let frame = [0x18u8, 1, 2, 3];
+        let rec = wrap_app_data(&frame);
+        assert_eq!(rec.first().copied(), Some(APP_DATA_TYPE));
+        assert_eq!(unwrap_app_data(&rec), Some(frame.to_vec()));
+    }
+
+    #[test]
     fn client_hello_has_chrome_grease_and_extensions() {
         let kp = KemKeypair::generate();
         let cfg = StealthConfig { sni: "cloudflare.com".into(), target_ch_len: 1450, ..StealthConfig::default() };

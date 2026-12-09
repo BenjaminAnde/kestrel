@@ -1,4 +1,4 @@
-# Kestrel v2.0.0 — Protocol Specification
+# Kestrel v3.0.0 — Protocol Specification
 
 ## 1. Scope and Conventions
 
@@ -97,12 +97,13 @@ struct {
   1,300–1,600 bytes, matching a real hybrid-PQ browser ClientHello. JA3/JA4-relevant
   fields and extension order therefore match Chrome's structure.
 
-ServerHello (`handshake_type = 0x02`) is a **custom Kestrel structure**, not a
-byte-for-byte Chrome / RFC 8446 TLS 1.3 ServerHello: `key_share` carries
-`server_x_pk[32] || confirm[16]` (48 bytes, zero `random`/`session_id`), where
+**Wire v3 ServerHello** (`handshake_type = 0x02`) is structurally a real TLS 1.3
+ServerHello: 32-byte `random`, the client's 32-byte `session_id` echoed, cipher
+`0x1302`, `key_share` for group `0x11EC` carrying `server_x_pk[32] || kem_ct[1088]`
+(1,120 bytes), plus extension `0x4B46` with the 16-byte possession proof.
 `confirm = BLAKE3-keyed(stealth_secret, session_id || server_x_pk)[0..16]`.
-Active probing can distinguish it from a real hybrid-PQ ServerHello. The server
-proves possession of the long-term encapsulation key; the client MUST verify
+All post-handshake control/data records use TLS application_data (`0x17`) with
+900–1380 byte vision padding. The client MUST verify
 `confirm` in constant time against `BLAKE3-keyed(stealth_secret, session_id || server_x_pk)`
 **before** calling `client_finish`, and MUST bind both complete wire records into
 the transcript hash. A modified SNI, extension order or ALPN therefore changes
@@ -203,7 +204,10 @@ uniform-looking 17-byte prefix instead of a stable connection identifier.
 Before the first real datagram, the client emits three high-entropy junk UDP
 packets (64–512 bytes) to the server port.
 
-**Flags:** `0x00` data, `0x40` FEC, `0x20` probe, `0x21` probe reply, `0x08` v2 rekey.
+Every UDP datagram is prefixed with a 4-byte cleartext `key_hint = BLAKE3(hdr_key)[0..4]`,
+allowing O(1) peer lookup instead of an O(N) scan over all sessions.
+
+**Flags:** `0x00` data, `0x40` FEC, `0x20` probe, `0x21` probe reply, `0x08` rekey.
 The AEAD AAD is the *cleartext* header (`flags || conn_id || seq`) and deliberately
 excludes `SocketAddr`: a NATed or hopping client has a different observed local
 address. Replay-based address hijacking is prevented by the replay window — the
@@ -245,8 +249,10 @@ plus the FEC packet reconstructs the missing one as
 `XOR(received, padded) XOR xor_payload`, truncated to `lengths[missing]`, with no
 retransmission request. The decoder keeps at most 512 groups (LRU) and prunes
 groups older than `seq - 512 * 8` on each datagram. A completed group is immutable:
-late FEC cannot overwrite its lengths or payload. FEC packets carry no tag on the
-v1.1 wire, so a reconstructed packet is AEAD-verified before it is delivered.
+late FEC cannot overwrite its lengths or payload. Since Wire v3 every FEC packet
+carries an AEAD tag over `header || lens || xor`; the decoder verifies it before
+ingesting the recovery payload, so unauthenticated packets cannot poison a group.
+FEC is bidirectional: both client and server emit one recovery packet per group.
 
 ## 10. UDP ↔ TCP State Machine
 

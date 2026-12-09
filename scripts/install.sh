@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Kestrel v2.0.0 — one-liner VPS installer for Linux (x86_64 / aarch64).
+# Kestrel v3.0.0 — one-liner VPS installer for Linux (x86_64 / aarch64).
 #
-#   curl -fsSL https://raw.githubusercontent.com/BenjaminAnde/kestrel/v2.0.0/scripts/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/BenjaminAnde/kestrel/v3.0.0/scripts/install.sh | sudo bash
 #
-# Overrides: KESTREL_REPO=owner/repo KESTREL_VERSION=v2.0.0 KESTREL_HOST=1.2.3.4
+# Overrides: KESTREL_REPO=owner/repo KESTREL_VERSION=v3.0.0 KESTREL_HOST=1.2.3.4
 #            KESTREL_PORT=58321 KESTREL_SNI=cloudflare.com KESTREL_MBPS=200
 set -euo pipefail
 
 REPO="${KESTREL_REPO:-BenjaminAnde/kestrel}"
-VERSION="${KESTREL_VERSION:-v2.0.0}"
+VERSION="${KESTREL_VERSION:-v3.0.0}"
 SNI="${KESTREL_SNI:-cloudflare.com}"
 PORT="${KESTREL_PORT:-58321}"
 MBPS="${KESTREL_MBPS:-200}"

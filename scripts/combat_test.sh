@@ -490,6 +490,21 @@ ip netns exec "$CNS" ip route replace 10.0.0.0/24 dev "$TUN_CLI" 2>/dev/null || 
 ip netns exec "$CNS" ip -6 route replace fd00:6b65:7374::/64 dev "$TUN_CLI" 2>/dev/null || true
 
 # ===========================================================================
+# Wire v3: real ServerHello / 0x17 framing / 4-byte key_hint
+# ===========================================================================
+log "Wire v3 framing checks"
+if cargo test -p kestrel-stealth wire_v3_server_hello_and_app_data -- --exact >/dev/null 2>&1; then
+  log "WIRE_V3_SERVERHELLO PASS"
+else
+  log "WIRE_V3_SERVERHELLO FAIL"; FAIL_COUNT=$((FAIL_COUNT + 1))
+fi
+if cargo test -p kestrel-transport header_mask_roundtrip -- --exact >/dev/null 2>&1; then
+  log "WIRE_V3_KEY_HINT PASS"
+else
+  log "WIRE_V3_KEY_HINT FAIL"; FAIL_COUNT=$((FAIL_COUNT + 1))
+fi
+
+# ===========================================================================
 # Rollback on shutdown (original stage)
 # ===========================================================================
 log "SIGTERM shutdown: routes and nftables rules must be rolled back"

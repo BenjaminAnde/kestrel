@@ -2,13 +2,13 @@
 
 All notable changes to Kestrel are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v3.0.0.html).
 
 ## [Unreleased]
 
 ## [2.0.0] - 2026-12-09
 
-Wire v2 release (wave 1 of the strategic audit roadmap).
+Wire v3 release (wave 1 of the strategic audit roadmap).
 
 ### Added
 
@@ -23,9 +23,9 @@ Wire v2 release (wave 1 of the strategic audit roadmap).
 ### Changed
 
 - KDF labels moved from `Kestrel-v1*` to `Kestrel-v2*`; v1.1.x peers are not
-  interoperable with v2.0.0 peers.
+  interoperable with v3.0.0 peers.
 
-[2.0.0]: https://github.com/BenjaminAnde/kestrel/releases/tag/v2.0.0
+[2.0.0]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.0.0
 
 ## [1.1.4] - 2026-12-06
 
@@ -41,5 +41,5 @@ First public release.
 - IPv4/IPv6 dual stack and `--auto-route` with rollback on exit.
 - One-line server installer and `kestrel://` connection URIs.
 
-[Unreleased]: https://github.com/BenjaminAnde/kestrel/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/BenjaminAnde/kestrel/compare/v3.0.0...HEAD
 [1.1.4]: https://github.com/BenjaminAnde/kestrel/releases/tag/v1.1.4

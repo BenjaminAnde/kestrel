@@ -1,11 +1,11 @@
-# Kestrel v2.0.0 — wire v2: full transcript binding, rekey epochs, EK rotation.
+# Kestrel v3.0.0 — Wire v3: True TLS ServerHello, 0x17 frames, key hints.
 [workspace]
 resolver = "2"
 members = ["crates/kestrel-crypto", "crates/kestrel-stealth", "crates/kestrel-transport", "crates/kestrel-tun", "crates/kestrel-cli"]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "2.0.0"
+version = "3.0.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/BenjaminAnde/kestrel"

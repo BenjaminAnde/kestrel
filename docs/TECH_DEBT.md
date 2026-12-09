@@ -1,13 +1,13 @@
 # Kestrel — Technical Debt & Roadmap
 
-> **v2.0.0 update:** the Wire v2 line is current. Audit items 2, 3, 4, 5, 6, 24,
+> **v3.0.0 update:** the Wire v3 line is current. Audit items 2, 3, 4, 5, 6, 24,
 > 30, 33 and 35 are closed (see Appendix). The v1.1.x limitations below are
-> historical; where superseded by v2 they are marked as such and are not part
+> historical; where superseded by v3 they are marked as such and are not part
 > of the current plan.
 
 > **Note:** This project has undergone 4 independent AI-assisted security audits and extensive
 > combat testing. All `CRITICAL` and `HIGH` findings were resolved in `v1.1.4` and the
-> v2.0.0 Wave 1 closed the items listed in the Appendix. A formal third-party
+> v2.0.0 Wave 1, and v3.0.0 Waves 2–5, closed the items listed in the Appendix. A formal third-party
 > human audit is still recommended before enterprise deployment. The items below
 > are the remaining architectural trade-offs and deferred P2/P3 optimizations.
 
@@ -87,7 +87,7 @@ forward-looking plan only.
   The 5,000-line budget now measures production code only, so rustfmt is a
   documentation/CI-policy decision rather than a size constraint.
 - **Wire line separation:** wire v1.1.x is frozen and **not interoperable** with
-  v2.0.0; the v2 line is frozen for the `v2.0.x` series.
+  v3.0.0; the v2 line is frozen for the `v2.0.x` series.
 - **No external third-party certification:** no formal external audit has been performed.
 
 ---
@@ -130,6 +130,23 @@ a misconfiguration) and do not represent an open security issue.
 
 ## Appendix: Resolved History
 
+### Closed in `v3.0.0` (Waves 2–5)
+
+- **#8/#9/#10** — real TLS 1.3 ServerHello (1120-byte hybrid key share, echoed
+  session_id, fresh random), `0x17` application_data records with vision padding,
+  RFC 8701 GREASE and 40–80 ms phase jitter.
+- **#13/#14** — bidirectional FEC with AEAD-tagged recovery packets and a
+  BBR-lite pacer (min RTT / delivery rate / gain cycling).
+- **#15/#18** — 4-byte cleartext `key_hint` for O(1) unmask and an 8192-packet
+  replay window with lazy shifting.
+- **#25/#26/#27/#28** — enforced rustfmt with compact profile, fuzz + coverage
+  CI, benchmarks and release checklist, CODEOWNERS.
+- **#31/#32** — SIGINT handling, panic-safe undo registry, rollback only after
+  successful sysctl/nft application.
+- Deferred per `AUDIT.md` (`Нет`/`Требует рефакторинга`): **#11** sidecar relay,
+  **#12** WebSocket transport, **#16** actor model, **#17** adaptive MTU,
+  **#19** SOCKS5, **#20** GUI/FFI, **#22** Unix API, **#23** Prometheus.
+
 ### Closed in `v2.0.0` (Wave 1)
 
 From `AUDIT.md`, closed by commits `9e6d1b1` … `698dab3`:
@@ -148,7 +165,7 @@ From `AUDIT.md`, closed by commits `9e6d1b1` … `698dab3`:
 - **№33** — `kestrel://` URI SNI/mbps validation and replay commitment only
   after successful KEM decapsulation.
 - **№35** — `send_junk()` propagates RNG failures; `shellcheck` in CI;
-  `README.md` / `SPEC.md` updated to v2.0.0.
+  `README.md` / `SPEC.md` updated to v3.0.0.
 - Also documented for the auditor: `THREAT_MODEL.md`, `create_audit_package.sh`,
   cosign verification in `install.sh`, CycloneDX SBOM and provenance artifacts.
 
