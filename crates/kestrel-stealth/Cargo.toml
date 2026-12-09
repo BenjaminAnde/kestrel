@@ -11,5 +11,5 @@ description.workspace = true
 blake3 = "1"
 bytes = "1"
 getrandom = "0.4"
-kestrel-crypto = { path = "../kestrel-crypto" }
+kestrel-crypto = { version = "3.0.0", path = "../kestrel-crypto" }
 tokio = { version = "1.54", features = ["net", "io-util", "rt", "macros", "sync", "time"] }

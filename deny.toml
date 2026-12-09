@@ -3,8 +3,15 @@ version = 2
 yanked = "deny"
 
 [bans]
-multiple-versions = "allow"
-wildcards = "allow"
+multiple-versions = "deny"
+wildcards = "deny"
+# Transitive-only duplicates: proc-macro/bytecode tooling and Windows targets.
+skip = [
+    { name = "syn", version = "=2.0.119" },
+    { name = "windows-link", version = "=0.2.1" },
+    { name = "windows-sys", version = "=0.61.2" },
+    { name = "winnow", version = "=0.7.15" },
+]
 
 [licenses]
 version = 2
