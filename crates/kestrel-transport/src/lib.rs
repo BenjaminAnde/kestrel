@@ -1018,19 +1018,17 @@ impl ClientTransport {
     /// a later unblock does not clear it. Rebind to a fresh local port and retry
     /// once instead of bouncing between transports forever.
     async fn send_udp_rebind(&mut self, wire: &[u8], dest: SocketAddr) -> Result<(), TransportError> {
-        // After a transport switch give the kernel time to drop the cached
-        // ICMP/EPERM route entry before touching UDP again.
-        let quiet = self.udp_quiet_until.saturating_duration_since(Instant::now());
-        if !quiet.is_zero() {
-            tokio::time::sleep(quiet).await;
+        // The caller wraps send() in a 2 s timeout, so never sleep here: a
+        // blocking backoff can never complete and only produces `send: timed
+        // out` forever. Instead fail fast and gate the next attempt on a quiet
+        // deadline; the main loop naturally retries with the next packet.
+        if Instant::now() < self.udp_quiet_until {
+            return Err(TransportError::Timeout);
         }
-        let mut delay = Duration::from_millis(200);
-        for attempt in 0..5 {
+        for attempt in 0..2 {
             if attempt > 0 {
-                tokio::time::sleep(delay).await;
-                delay = delay.saturating_mul(2).min(Duration::from_secs(2));
                 if self.verbose {
-                    eprintln!("[CLI] UDP EPERM backoff {attempt}/5: rebinding primary socket");
+                    eprintln!("[CLI] UDP EPERM: rebind retry {attempt}/2");
                 }
                 self.rebind_primary_socket();
             }
@@ -1046,7 +1044,6 @@ impl ClientTransport {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                     self.last_eperm = Some(Instant::now());
-                    continue;
                 }
                 Err(e) => {
                     self.udp_blocked = true;
@@ -1054,10 +1051,10 @@ impl ClientTransport {
                 }
             }
         }
-        // Do not oscillate into TCP_FALLBACK while the kernel still caches the
-        // route error. Go silent for 10 s, then let the next send rebind again.
+        // Kernel still caches the ICMP error: go silent for 10 s and retry on
+        // a later packet instead of oscillating into TCP_FALLBACK.
         self.udp_quiet_until = Instant::now() + Duration::from_secs(10);
-        Err(TransportError::Io(std::io::Error::other("UDP EPERM after backoff")))
+        Err(TransportError::Io(std::io::Error::other("UDP EPERM, quiet 10s")))
     }
 
     pub async fn send(&mut self, plain: &[u8]) -> Result<(), TransportError> {
