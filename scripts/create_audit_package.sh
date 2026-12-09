@@ -34,7 +34,7 @@ if ! command -v cargo-sbom >/dev/null 2>&1; then
     echo "cargo-sbom is required (cargo install cargo-sbom --locked)" >&2
     exit 1
 fi
-cargo sbom --manifest-path Cargo.toml --output-format json \
+cargo sbom --output-format cyclone_dx_json_1_6 \
     > "$STAGE/kestrel-v2/sbom.cdx.json"
 
 # Reproducible evidence.

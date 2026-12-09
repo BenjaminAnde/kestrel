@@ -35,7 +35,7 @@ case "$ARCH" in
     *) die "unsupported architecture: $ARCH (need x86_64 or aarch64)" ;;
 esac
 [[ "$(uname -s)" == Linux ]] || die "Kestrel installer supports Linux only"
-[[ "$PORT" =~ ^[0-9]+$ ]] && (( PORT >= 1 && PORT <= 65535 )) || die "invalid KESTREL_PORT: $PORT"
+if [[ ! "$PORT" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then die "invalid KESTREL_PORT: $PORT"; fi
 command -v curl >/dev/null 2>&1 || die "curl is required"
 
 # 1. Public address used in the ready-to-use connection URI.

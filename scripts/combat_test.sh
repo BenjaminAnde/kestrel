@@ -494,7 +494,7 @@ ip netns exec "$CNS" ip -6 route replace fd00:6b65:7374::/64 dev "$TUN_CLI" 2>/d
 # ===========================================================================
 log "SIGTERM shutdown: routes and nftables rules must be rolled back"
 CLIENT_ROUTE_BEFORE=0
-if ip netns exec "$CNS" ip -4 route 2>/dev/null | grep -q '10.0.0.0/24'; then CLIENT_ROUTE_BEFORE=1; fi
+if grep -q '10.0.0.0/24' < <(ip netns exec "$CNS" ip -4 route 2>/dev/null); then CLIENT_ROUTE_BEFORE=1; fi
 HOP_NFT_BEFORE=0
 if ip netns exec "$SNS" nft list table inet kestrel_hop >/dev/null 2>&1; then HOP_NFT_BEFORE=1; fi
 log "before TERM: client_route=$CLIENT_ROUTE_BEFORE hop_nft=$HOP_NFT_BEFORE"
@@ -506,7 +506,7 @@ kill -TERM "$CLI_PID" 2>/dev/null || true
 wait "$CLI_PID" 2>/dev/null || true
 CLI_PID=""
 sleep 1
-if ip netns exec "$CNS" ip -4 route 2>/dev/null | grep -q '10.0.0.0/24'; then
+if grep -q '10.0.0.0/24' < <(ip netns exec "$CNS" ip -4 route 2>/dev/null); then
   log "SIGTERM_ROLLBACK FAIL: client route leaked"; FAIL_COUNT=$((FAIL_COUNT + 1))
 else
   log "SIGTERM_ROLLBACK PASS (client routes)"

@@ -81,7 +81,9 @@ jobs:
           key: ${{ matrix.target }}
       - uses: taiki-e/install-action@71d339ebf191fcbc3d49cd04b9484a4261f29975 # v2.62.9
         with:
-          tool: cross,cosign,cargo-sbom
+          tool: cross,cosign
+      - name: Install cargo-sbom
+        run: cargo install cargo-sbom --locked
       - name: Build release binaries
         run: cross build --release --locked --target ${{ matrix.target }} -p kestrel-cli --bins
       - name: Package
@@ -104,7 +106,7 @@ jobs:
           sha256sum "$out.tar.gz" > "$out.sha256"
 
           # CycloneDX SBOM for the locked workspace.
-          cargo sbom --manifest-path Cargo.toml --output-format json > "$out.sbom.json"
+          cargo sbom --output-format cyclone_dx_json_1_6 > "$out.sbom.json"
 
           # Keyless OIDC signature: install.sh verifies identity + issuer.
           cosign sign-blob --yes \
@@ -113,32 +115,32 @@ jobs:
             "$out.tar.gz"
 
           # Minimal SLSA-style provenance statement with artifact digests.
-          python3 - "$out" <<'PY'
-import hashlib, json, os, sys
-name = sys.argv[1]
-def digest(p):
-    if not os.path.exists(p): return None
-    return "sha256:" + hashlib.sha256(open(p, "rb").read()).hexdigest()
-prov = {
-    "buildDefinition": {
-        "buildType": "https://github.com/BenjaminAnde/kestrel/.github/workflows/release.yml@refs/tags/v2.0.0",
-        "externalParameters": {
-            "workflow": os.environ.get("GITHUB_WORKFLOW"),
-            "ref": os.environ.get("GITHUB_REF"),
-            "target": os.environ.get("TARGET"),
-        },
-    },
-    "runDetails": {
-        "builder": {"id": "https://github.com/actions/runner"},
-        "metadata": {"invocationId": os.environ.get("GITHUB_RUN_ID")},
-    },
-    "subject": [
-        {"name": f"{name}.tar.gz", "digest": {"sha256": digest(f"{name}.tar.gz").split(":")[1]}},
-        {"name": f"{name}.sbom.json", "digest": {"sha256": digest(f"{name}.sbom.json").split(":")[1]}},
-    ],
-}
-open("provenance.json", "w").write(json.dumps(prov, indent=2))
-PY
+          python3 -c '
+          import hashlib, json, os, sys
+          name = sys.argv[1]
+          def digest(p):
+              if not os.path.exists(p): return None
+              return "sha256:" + hashlib.sha256(open(p, "rb").read()).hexdigest()
+          prov = {
+              "buildDefinition": {
+                  "buildType": "https://github.com/BenjaminAnde/kestrel/.github/workflows/release.yml@refs/tags/v2.0.0",
+                  "externalParameters": {
+                      "workflow": os.environ.get("GITHUB_WORKFLOW"),
+                      "ref": os.environ.get("GITHUB_REF"),
+                      "target": os.environ.get("TARGET"),
+                  },
+              },
+              "runDetails": {
+                  "builder": {"id": "https://github.com/actions/runner"},
+                  "metadata": {"invocationId": os.environ.get("GITHUB_RUN_ID")},
+              },
+              "subject": [
+                  {"name": name + ".tar.gz", "digest": {"sha256": digest(name + ".tar.gz").split(":")[1]}},
+                  {"name": name + ".sbom.json", "digest": {"sha256": digest(name + ".sbom.json").split(":")[1]}},
+              ],
+          }
+          open("provenance.json", "w").write(json.dumps(prov, indent=2))
+          ' "$out"
           printf 'ARTIFACT=%s\n' "$out" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
