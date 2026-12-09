@@ -859,6 +859,12 @@ impl ClientTransport {
     pub fn udp_blocked(&self) -> bool {
         self.udp_blocked
     }
+
+    /// True while UDP is deliberately quiet after an EPERM storm. The
+    /// failover watchdog must not fire during this window.
+    pub fn in_epurm_quiet(&self) -> bool {
+        Instant::now() < self.udp_quiet_until
+    }
     pub fn set_verbose(&mut self, verbose: bool) {
         self.verbose = verbose;
     }
@@ -1050,7 +1056,9 @@ impl ClientTransport {
             }
         }
         // Kernel still caches the ICMP error: go silent for 10 s and retry on
-        // a later packet instead of oscillating into TCP_FALLBACK.
+        // a later packet instead of oscillating into TCP_FALLBACK. Reset the
+        // stale loss counters so the failover watchdog cannot fire meanwhile.
+        self.quality.reset();
         self.udp_quiet_until = Instant::now() + Duration::from_secs(10);
         Err(TransportError::Io(std::io::Error::other("UDP EPERM, quiet 10s")))
     }
