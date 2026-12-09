@@ -6,7 +6,10 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use bytes::BytesMut;
-use kestrel_crypto::{client_finish, client_offer, server_accept, KemKeypair, Session};
+use kestrel_crypto::{
+    client_finish, client_offer, server_accept, server_offer, HandshakeInput, KemKeySet,
+    KemKeypair, Session,
+};
 use kestrel_transport::{
     apply_mask, header_key, header_mask, write_header, ClientTransport, RecvEvent, ServerTransport,
     UdpHeader, FLAG_PROBE, HEADER_LEN,
@@ -20,8 +23,11 @@ fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
 fn pair() -> (Session, Session) {
     let kp = KemKeypair::generate();
     let offer = ok(client_offer(&kp.ek));
-    let acc = ok(server_accept(&kp, &offer.x_pk, &offer.kem_ct));
-    (ok(client_finish(offer, &acc.x_pk)), acc.session)
+    let acc = ok(server_accept(server_offer(), &KemKeySet::new(kp), HandshakeInput {
+        ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct,
+        client_hello: &[], server_hello: &[], now: 0,
+    }));
+    (ok(client_finish(offer, &acc.x_pk, &[], &[])), acc.session)
 }
 
 fn addr(s: &str) -> SocketAddr {

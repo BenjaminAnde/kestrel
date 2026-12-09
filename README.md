@@ -16,7 +16,8 @@ hybrid `X25519 + ML-KEM-768` key share; its data plane adds a masked header,
 BLAKE3 port hopping, XOR-FEC (8+1), and transparent fallback to a real decoy
 site for active probers.
 
-> **Status:** `v1.1.4` (prepared `2026-12-07`) — engineering release, **Level 2 test suite passing**.
+> **Status:** `v2.0.0` — wire v2: full-transcript binding, verified ServerHello confirm,
+> rekey epochs (`0x52`), time-bounded KEM key rotation. **Level 2 test suite passing**.
 > Known follow-ups for the next wire-format bump are tracked in
 > [docs/TECH_DEBT.md](docs/TECH_DEBT.md).
 > Wire format: [SPEC.md](SPEC.md) · License: [MIT](LICENSE).

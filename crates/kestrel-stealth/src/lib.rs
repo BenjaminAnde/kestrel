@@ -11,12 +11,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use blake3::Hasher;
 use kestrel_crypto::{
-    client_offer, server_accept, CryptoError, KemKeypair, Offer, Accepted,
+    client_offer, server_accept, server_offer, CryptoError, HandshakeInput, KemKeySet,
+    Offer, Accepted,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
 
 pub const KEY_SHARE_GROUP: u16 = 0x11EC; // X25519MLKEM768
+/// v2 extension carrying BLAKE3(EK)[0..4] so the server can pick the active KEM key.
+pub const KEY_ID_EXT: u16 = 0x4B45;
 const WINDOW: u64 = 60;
 const CACHE_CAP: usize = 16_384;
 const CACHE_TTL: Duration = Duration::from_secs(90);
@@ -177,6 +180,7 @@ pub struct ClientHelloInfo {
     pub kem_ct: Vec<u8>,
     pub session_id: [u8; 32],
     pub sni: String,
+    pub ek_id: Option<[u8; 4]>,
 }
 
 /// Build a binary-valid TLS 1.3 ClientHello with key_share 0x11EC.
@@ -206,6 +210,8 @@ pub fn build_client_hello(server_ek: &[u8], cfg: &StealthConfig, now: u64)
 
     let mut exts = Vec::new();
     push_ext(&mut exts, g1, &[]); // leading GREASE extension
+    // v2: short identifier of the KEM key this client encapsulated to.
+    push_ext(&mut exts, KEY_ID_EXT, &KemKeySet::id_of(server_ek));
 
     // 0x0000 server_name
     let host = cfg.sni.as_bytes();
@@ -320,6 +326,7 @@ pub fn parse_client_hello(bytes: &[u8]) -> Option<ClientHelloInfo> {
     let mut x_pk = None;
     let mut kem_ct = None;
     let mut sni = String::new();
+    let mut ek_id = None;
     while !e.rest().is_empty() {
         let typ = e.u16()?;
         let len = e.u16()? as usize;
@@ -338,6 +345,8 @@ pub fn parse_client_hello(bytes: &[u8]) -> Option<ClientHelloInfo> {
                 kem_ct = Some(kd.get(32..)?.to_vec());
                 break;
             }
+        } else if typ == KEY_ID_EXT {
+            ek_id = d.try_into().ok();
         } else if typ == 0x0000 {
             let mut s = Cur::new(d);
             let _ = s.u16()?;
@@ -348,7 +357,7 @@ pub fn parse_client_hello(bytes: &[u8]) -> Option<ClientHelloInfo> {
         }
     }
     Some(ClientHelloInfo {
-        x_pk: x_pk?, kem_ct: kem_ct?, session_id, sni,
+        x_pk: x_pk?, kem_ct: kem_ct?, session_id, sni, ek_id,
     })
 }
 
@@ -457,6 +466,13 @@ pub fn server_confirm(secret: &[u8; 32], session_id: &[u8; 32], server_x_pk: &[u
     tag
 }
 
+/// Client-side verification of the server's possession proof. Constant-time.
+pub fn verify_confirm(secret: &[u8; 32], session_id: &[u8; 32],
+                      server_x_pk: &[u8; 32], confirm: &[u8; 16]) -> bool {
+    let expected = server_confirm(secret, session_id, server_x_pk);
+    kestrel_crypto::ct_eq(&expected, confirm)
+}
+
 pub fn build_server_hello(server_x_pk: &[u8; 32], confirm: &[u8; 16]) -> Vec<u8> {
     let mut exts = Vec::new();
     push_ext(&mut exts, 0x002B, &[0x03, 0x04]);
@@ -522,7 +538,7 @@ pub fn parse_server_hello(bytes: &[u8]) -> Option<ServerHelloInfo> {
 pub struct AcceptedHandshake { pub info: ClientHelloInfo, pub accepted: Accepted }
 
 pub struct StealthServer {
-    kp: KemKeypair,
+    keys: KemKeySet,
     secret: [u8; 32],
     cache: ReplayCache,
     cfg: StealthConfig,
@@ -531,10 +547,10 @@ pub struct StealthServer {
 }
 
 impl StealthServer {
-    pub fn new(kp: KemKeypair, cfg: StealthConfig) -> Self {
+    pub fn new(keys: KemKeySet, cfg: StealthConfig) -> Self {
         let secret = stealth_key(&cfg.stealth_psk);
         Self {
-            kp, secret, cache: ReplayCache::default(), cfg,
+            keys, secret, cache: ReplayCache::default(), cfg,
             relay_permits: Arc::new(Semaphore::new(64)),
             clients: Mutex::new(HashMap::new()),
         }
@@ -597,12 +613,22 @@ impl StealthServer {
         }
         match inspect_first_bytes(&first, &self.secret, &self.cache, now_secs()) {
             Verdict::Authentic(info) => {
-                let accepted = match server_accept(&self.kp, &info.x_pk, &info.kem_ct) {
+                // The ServerHello must exist before the transcript hash, so the
+                // ephemeral share is generated first and reused for accept().
+                let srv = server_offer();
+                let confirm = server_confirm(&self.secret, &info.session_id, &srv.x_pk);
+                let reply = build_server_hello(&srv.x_pk, &confirm);
+                let accepted = match server_accept(srv, &self.keys, HandshakeInput {
+                    ek_id: info.ek_id,
+                    client_x_pk: &info.x_pk,
+                    kem_ct: &info.kem_ct,
+                    client_hello: &first,
+                    server_hello: &reply,
+                    now: now_secs(),
+                }) {
                     Ok(v) => v,
                     Err(_) => return self.fallback(stream, first).await,
                 };
-                let confirm = server_confirm(&self.secret, &info.session_id, &accepted.x_pk);
-                let reply = build_server_hello(&accepted.x_pk, &confirm);
                 stream.write_all(&reply).await?;
                 Ok((Some(AcceptedHandshake { info, accepted }), stream))
             }
@@ -655,7 +681,7 @@ mod tests {
     use std::sync::Arc;
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
-    use kestrel_crypto::{alloc, client_finish, HEADROOM};
+    use kestrel_crypto::{alloc, client_finish, KemKeypair, HEADROOM};
 
     fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
         match r { Ok(v) => v, Err(e) => panic!("unexpected error: {e:?}") }
@@ -711,13 +737,22 @@ mod tests {
         };
         assert!(matches!(inspect_first_bytes(&ch, &secret, &cache, now), Verdict::Fallback));
 
-        let srv = ok(server_accept(&kp, &accepted.x_pk, &accepted.kem_ct));
-        let conf = server_confirm(&secret, &accepted.session_id, &srv.x_pk);
-        let sh = build_server_hello(&srv.x_pk, &conf);
+        let srv_offer = server_offer();
+        let conf = server_confirm(&secret, &accepted.session_id, &srv_offer.x_pk);
+        let sh = build_server_hello(&srv_offer.x_pk, &conf);
+        let srv = ok(server_accept(srv_offer, &KemKeySet::new(kp), HandshakeInput {
+            ek_id: accepted.ek_id,
+            client_x_pk: &accepted.x_pk,
+            kem_ct: &accepted.kem_ct,
+            client_hello: &ch,
+            server_hello: &sh,
+            now,
+        }));
         let shi = match parse_server_hello(&sh) { Some(v) => v, None => panic!("SH parse failed") };
         assert_eq!(shi.x_pk, srv.x_pk);
         assert_eq!(shi.confirm, conf);
-        let mut client_session = ok(client_finish(offer, &shi.x_pk));
+        assert!(verify_confirm(&secret, &accepted.session_id, &shi.x_pk, &shi.confirm));
+        let mut client_session = ok(client_finish(offer, &shi.x_pk, &ch, &sh));
         let mut server_session = srv.session;
 
         for _ in 0..14u32 {
@@ -731,7 +766,7 @@ mod tests {
 
     #[test]
     fn relay_rate_limit_blocks_burst_from_one_ip() {
-        let server = StealthServer::new(KemKeypair::generate(), cfg(SocketAddr::from(([127, 0, 0, 1], 1))));
+        let server = StealthServer::new(KemKeySet::new(KemKeypair::generate()), cfg(SocketAddr::from(([127, 0, 0, 1], 1))));
         let ip = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)));
         for _ in 0..8 { assert!(server.allow_peer(ip)); }
         assert!(!server.allow_peer(ip));
@@ -780,7 +815,7 @@ mod tests {
             relay_timeout: Duration::from_millis(200),
             ..StealthConfig::default()
         };
-        let server = Arc::new(StealthServer::new(kp, cfg));
+        let server = Arc::new(StealthServer::new(KemKeySet::new(kp), cfg));
         let listener = ok(TcpListener::bind("127.0.0.1:0").await);
         let addr = ok(listener.local_addr());
         let h = tokio::spawn(async move {
@@ -845,7 +880,7 @@ mod tests {
                 _ => valid.clone(),
             };
             if case == 2 {
-                let server = StealthServer::new(kp, c);
+                let server = StealthServer::new(KemKeySet::new(kp), c);
                 let _ = inspect_first_bytes(&valid, &server.secret, &server.cache, now);
                 let sid = ok(TcpListener::bind("127.0.0.1:0").await);
                 let addr = ok(sid.local_addr());
@@ -865,7 +900,7 @@ mod tests {
                 continue;
             }
 
-            let server = StealthServer::new(kp, c);
+            let server = StealthServer::new(KemKeySet::new(kp), c);
             let sid = ok(TcpListener::bind("127.0.0.1:0").await);
             let addr = ok(sid.local_addr());
             let h = tokio::spawn(async move {
@@ -908,7 +943,7 @@ mod tests {
 
         let kp = KemKeypair::generate();
         let cfg = StealthConfig { fallback_addr: decoy_addr, ..StealthConfig::default() };
-        let server = Arc::new(StealthServer::new(kp, cfg));
+        let server = Arc::new(StealthServer::new(KemKeySet::new(kp), cfg));
         let listener = ok(TcpListener::bind("127.0.0.1:0").await);
         let addr = ok(listener.local_addr());
         let h = tokio::spawn(async move {

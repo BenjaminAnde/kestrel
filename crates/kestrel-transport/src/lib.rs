@@ -6,8 +6,11 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use bytes::{Buf, BytesMut};
-use kestrel_crypto::{alloc, HEADROOM, Session};
-use kestrel_stealth::{build_client_hello, parse_server_hello, StealthConfig};
+use kestrel_crypto::{alloc, make_rekey_frame, parse_rekey_frame, HEADROOM, Session};
+use kestrel_stealth::{
+    build_client_hello, parse_client_hello, parse_server_hello, stealth_key, verify_confirm,
+    StealthConfig,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
@@ -16,12 +19,16 @@ pub const HEADER_LEN: usize = 17;
 pub const FEC_GROUP: usize = 8;
 const FLAG_FEC: u8 = 0x40;
 pub const FLAG_PROBE: u8 = 0x20;
+/// Wire v2: masked datagram carrying an encrypted rekey seed (epoch change).
+pub const FLAG_REKEY: u8 = 0x08;
 const PROBE_REPLY: u8 = 0x01;
 const TCP_MAGIC: u8 = 0x18;
 const MIGRATE_MAGIC: u8 = 0x4D;
 const ASSIGN_MAGIC: u8 = 0x1A;
 const BUF_SIZE: usize = 2048;
 const SOCK_BUF: usize = 4 * 1024 * 1024;
+/// (socket, wire datagram, destination) triple returned by send preparation.
+type PreparedSend = (Arc<UdpSocket>, Vec<u8>, SocketAddr);
 const HOP_INTERVAL: Duration = Duration::from_secs(45);
 const SILENCE_LIMIT: Duration = Duration::from_millis(1500);
 
@@ -95,6 +102,29 @@ pub fn header_mask(key: &[u8; 32], ct: &[u8]) -> [u8; HEADER_LEN] {
 
 pub fn apply_mask(hdr: &mut [u8], mask: &[u8; HEADER_LEN]) {
     for (b, m) in hdr.iter_mut().zip(mask.iter()) { *b ^= *m; }
+}
+
+/// Build a masked `0x52` rekey datagram from the crypto-layer control frame.
+/// The wire header is masked exactly like a data datagram, so an observer
+/// cannot see the epoch change or the connection id.
+fn rekey_datagram(session: &mut Session, conn_id: u64, key: &[u8; 32])
+    -> Result<(Vec<u8>, [u8; 32]), TransportError>
+{
+    let (frame, input) = make_rekey_frame(session, conn_id)?;
+    let seq = frame.get(11..19)
+        .and_then(|v| v.try_into().ok()).map(u64::from_be_bytes)
+        .ok_or(TransportError::Length)?;
+    let ct = frame.get(19..).ok_or(TransportError::Length)?;
+    let mut b = alloc(ct.len());
+    if let Some(p) = b.get_mut(HEADROOM..HEADROOM + ct.len()) { p.copy_from_slice(ct); }
+    let off = HEADROOM - HEADER_LEN;
+    if let Some(h) = b.get_mut(off..off + HEADER_LEN) {
+        write_header(h, UdpHeader { flags: FLAG_REKEY, conn_id, seq })?;
+    }
+    b.advance(off);
+    let m = header_mask(key, b.get(HEADER_LEN..).unwrap_or_default());
+    if let Some(h) = b.get_mut(..HEADER_LEN) { apply_mask(h, &m); }
+    Ok((b.to_vec(), input))
 }
 
 fn unmask_header<'a>(raw: &'a [u8], key: &[u8; 32]) -> Option<(UdpHeader, &'a [u8])> {
@@ -573,7 +603,40 @@ impl ClientTransport {
         self.hopper.active().and_then(|s| s.local_addr().ok()).map(|a| a.port()).unwrap_or(0)
     }
 
+    /// Wire v2 epoch change: emit a `0x52` control frame before the next data
+    /// packet when the AEAD sequence counter reaches REKEY_THRESHOLD.
+    async fn maybe_rekey_send(&mut self) -> Result<(), TransportError> {
+        let needs = match self.session.lock() { Ok(s) => s.needs_rekey(), Err(_) => false };
+        if !needs { return Ok(()); }
+        let on_tcp = self.tcp_write.is_some();
+        let (wire, input) = if on_tcp {
+            let mut s = self.session.lock().map_err(|_| TransportError::Lock)?;
+            make_rekey_frame(&mut s, self.conn_id)?
+        } else {
+            let mut s = self.session.lock().map_err(|_| TransportError::Lock)?;
+            let r = rekey_datagram(&mut s, self.conn_id, &self.hdr_key)?;
+            self.hdr_key = header_key(s.master_secret());
+            r
+        };
+        if on_tcp {
+            let write = self.tcp_write.as_mut().ok_or(TransportError::Length)?;
+            tokio::time::timeout(Duration::from_secs(5), write.write_all(&wire)).await
+                .map_err(|_| TransportError::Timeout)?.map_err(TransportError::Io)?;
+        } else {
+            let sock = self.hopper.load(0).ok_or(TransportError::Length)?;
+            sock.send_to(&wire, self.server_udp).await?;
+        }
+        {
+            let mut s = self.session.lock().map_err(|_| TransportError::Lock)?;
+            s.rekey(&input)?;
+            self.hdr_key = header_key(s.master_secret());
+        }
+        if self.verbose { eprintln!("[CLI] rekey: new epoch (0x52)"); }
+        Ok(())
+    }
+
     pub async fn send(&mut self, plain: &[u8]) -> Result<(), TransportError> {
+        self.maybe_rekey_send().await?;
         self.last_data_sent = Instant::now();
         if self.tcp_write.is_some() {
             let (seq, ct) = {
@@ -672,6 +735,20 @@ impl ClientTransport {
                     self.quality.reset();
                 }
             }
+            return Ok(None);
+        }
+        if hdr.flags & FLAG_REKEY != 0 {
+            let input = {
+                let mut s = match self.session.lock() { Ok(v) => v, Err(_) => return Err(TransportError::Lock) };
+                parse_rekey_frame(hdr.conn_id, hdr.seq, payload, &mut s)?
+            };
+            {
+                let mut s = match self.session.lock() { Ok(v) => v, Err(_) => return Err(TransportError::Lock) };
+                s.rekey(&input)?;
+                self.hdr_key = header_key(s.master_secret());
+            }
+            self.quality.reset();
+            if self.verbose { eprintln!("[CLI] rekey: adopted peer epoch (0x52)"); }
             return Ok(None);
         }
         let (seq, ct) = if hdr.flags & FLAG_FEC != 0 {
@@ -789,7 +866,12 @@ impl ClientTransport {
         let mut sh = head;
         sh.extend_from_slice(&body);
         let hello = parse_server_hello(&sh).ok_or(TransportError::Format)?;
-        let mut sess = kestrel_crypto::client_finish(offer, &hello.x_pk)?;
+        let ch_info = parse_client_hello(&ch).ok_or(TransportError::Format)?;
+        if !verify_confirm(&stealth_key(&cfg.stealth_psk), &ch_info.session_id,
+                           &hello.x_pk, &hello.confirm) {
+            return Err(TransportError::Format);
+        }
+        let mut sess = kestrel_crypto::client_finish(offer, &hello.x_pk, &ch, &sh)?;
 
         let ah = read_exact_checked(&mut s, 11).await?;
         if ah.first().copied() != Some(ASSIGN_MAGIC) { return Err(TransportError::Format); }
@@ -950,6 +1032,22 @@ impl ServerTransport {
             Some(v) => v,
             None => {   return Ok(None); }
         };
+        if hdr.flags & FLAG_REKEY != 0 {
+            let shared = self.session(hdr.conn_id).ok_or(TransportError::Length)?;
+            let (input, new_key) = {
+                let mut s = match shared.lock() { Ok(v) => v, Err(_) => return Err(TransportError::Lock) };
+                let input = parse_rekey_frame(hdr.conn_id, hdr.seq, payload, &mut s)?;
+                s.rekey(&input)?;
+                (input, header_key(s.master_secret()))
+            };
+            let _ = input;
+            if let Ok(mut peers) = self.peers.write()
+                && let Some(p) = peers.get_mut(&hdr.conn_id) {
+                p.hdr_key = new_key;
+                p.last_seen = Instant::now();
+            }
+            return Ok(None);
+        }
         // Each peer owns its FEC groups: identical base seq from two clients must
         // never overwrite one another. Drop the lock before open_data() re-locks peers.
         let rec = {
@@ -1100,10 +1198,32 @@ impl ServerTransport {
         self.peers.read().ok()?.get(&conn_id).map(|v| v.addr)
     }
 
+    /// Wire v2: prepare a masked `0x52` epoch-change datagram when the
+    /// downlink AEAD counter is exhausted. Peers rekey on receipt.
+    fn prepare_rekey(&self, conn_id: u64) -> Result<Option<PreparedSend>, TransportError> {
+        let (shared, hdr_key, addr) = {
+            let peers = match self.peers.read() { Ok(v) => v, Err(_) => return Err(TransportError::Lock) };
+            let peer = peers.get(&conn_id).ok_or(TransportError::Length)?;
+            (peer.session.clone(), peer.hdr_key, peer.addr)
+        };
+        let needs = match shared.lock() { Ok(s) => s.needs_rekey(), Err(_) => false };
+        if !needs { return Ok(None); }
+        let (datagram, input, new_key) = {
+            let mut s = match shared.lock() { Ok(v) => v, Err(_) => return Err(TransportError::Lock) };
+            let (dg, input) = rekey_datagram(&mut s, conn_id, &hdr_key)?;
+            s.rekey(&input)?;
+            (dg, input, header_key(s.master_secret()))
+        };
+        let _ = input;
+        if let Ok(mut peers) = self.peers.write()
+            && let Some(p) = peers.get_mut(&conn_id) { p.hdr_key = new_key; }
+        Ok(Some((self.socket.clone(), datagram, addr)))
+    }
+
     /// Prepare a sealed datagram; returns the socket clone so callers can drop
     /// the transport lock before the async send (B-006).
     pub fn prepare_send(&self, conn_id: u64, plain: &[u8])
-        -> Result<(Arc<UdpSocket>, Vec<u8>, SocketAddr), TransportError> {
+        -> Result<PreparedSend, TransportError> {
         let (addr, shared, hdr_key) = {
             let peers = match self.peers.read() { Ok(v) => v, Err(_) => return Err(TransportError::Lock) };
             let peer = peers.get(&conn_id).ok_or(TransportError::Length)?;
@@ -1127,6 +1247,9 @@ impl ServerTransport {
 
     /// Seal and send one datagram to the peer's active UDP address.
     pub async fn send(&self, conn_id: u64, plain: &[u8]) -> Result<(), TransportError> {
+        if let Some((sock, rekey, addr)) = self.prepare_rekey(conn_id)? {
+            sock.send_to(&rekey, addr).await?;
+        }
         let (sock, datagram, addr) = self.prepare_send(conn_id, plain)?;
         sock.send_to(&datagram, addr).await?;
         Ok(())
@@ -1143,17 +1266,24 @@ impl ServerTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kestrel_crypto::{client_finish, server_accept, KemKeypair};
+    use kestrel_crypto::{
+        client_finish, server_accept, server_offer, HandshakeInput, KemKeySet, KemKeypair,
+        REKEY_THRESHOLD,
+    };
     use kestrel_stealth::{build_server_hello, parse_client_hello, server_confirm, stealth_key};
 
     const TEST_PSK: [u8; 32] = [5u8; 32];
 
     fn pair() -> (Session, Session, Vec<u8>) {
         let kp = KemKeypair::generate();
+        let ek = kp.ek.clone();
         let offer = kestrel_crypto::client_offer(&kp.ek).unwrap_or_else(|_| panic!("offer"));
-        let acc = server_accept(&kp, &offer.x_pk, &offer.kem_ct).unwrap_or_else(|_| panic!("accept"));
-        let c = client_finish(offer, &acc.x_pk).unwrap_or_else(|_| panic!("finish"));
-        (c, acc.session, kp.ek)
+        let acc = server_accept(server_offer(), &KemKeySet::new(kp), HandshakeInput {
+            ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct,
+            client_hello: &[], server_hello: &[], now: 0,
+        }).unwrap_or_else(|_| panic!("accept"));
+        let c = client_finish(offer, &acc.x_pk, &[], &[]).unwrap_or_else(|_| panic!("finish"));
+        (c, acc.session, ek)
     }
     fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T { match r { Ok(v) => v, Err(e) => panic!("{e:?}") } }
 
@@ -1361,11 +1491,16 @@ mod tests {
             let (mut s, _) = match listener.accept().await { Ok(v) => v, Err(_) => return };
             let mut hello = [0u8; 8192];
             let n = match s.read(&mut hello).await { Ok(v) => v, Err(_) => return };
-            let info = match parse_client_hello(hello.get(..n).unwrap_or_default()) { Some(v) => v, None => return };
+            let ch = hello.get(..n).unwrap_or_default();
+            let info = match parse_client_hello(ch) { Some(v) => v, None => return };
             let secret = stealth_key(&TEST_PSK);
-            let acc = match server_accept(&kp, &info.x_pk, &info.kem_ct) { Ok(v) => v, Err(_) => return };
-            let conf = server_confirm(&secret, &info.session_id, &acc.x_pk);
-            let sh = build_server_hello(&acc.x_pk, &conf);
+            let srv = server_offer();
+            let conf = server_confirm(&secret, &info.session_id, &srv.x_pk);
+            let sh = build_server_hello(&srv.x_pk, &conf);
+            let acc = match server_accept(srv, &KemKeySet::new(kp), HandshakeInput {
+                ek_id: info.ek_id, client_x_pk: &info.x_pk, kem_ct: &info.kem_ct,
+                client_hello: ch, server_hello: &sh, now: 0,
+            }) { Ok(v) => v, Err(_) => return };
             if s.write_all(&sh).await.is_err() { return; }
             let mut sess = acc.session;
             let assign = mock_assign(&mut sess, cid);
@@ -1573,10 +1708,16 @@ mod tests {
             let (mut s, _) = match listener.accept().await { Ok(v) => v, Err(_) => return };
             let mut hello = [0u8; 8192];
             let n = match s.read(&mut hello).await { Ok(v) => v, Err(_) => return };
-            let info = match parse_client_hello(hello.get(..n).unwrap_or_default()) { Some(v) => v, None => return };
-            let acc = match server_accept(&kp, &info.x_pk, &info.kem_ct) { Ok(v) => v, Err(_) => return };
-            let conf = server_confirm(&stealth_key(&TEST_PSK), &info.session_id, &acc.x_pk);
-            if s.write_all(&build_server_hello(&acc.x_pk, &conf)).await.is_err() { return; }
+            let ch = hello.get(..n).unwrap_or_default();
+            let info = match parse_client_hello(ch) { Some(v) => v, None => return };
+            let srv = server_offer();
+            let conf = server_confirm(&stealth_key(&TEST_PSK), &info.session_id, &srv.x_pk);
+            let sh = build_server_hello(&srv.x_pk, &conf);
+            let acc = match server_accept(srv, &KemKeySet::new(kp), HandshakeInput {
+                ek_id: info.ek_id, client_x_pk: &info.x_pk, kem_ct: &info.kem_ct,
+                client_hello: ch, server_hello: &sh, now: 0,
+            }) { Ok(v) => v, Err(_) => return };
+            if s.write_all(&sh).await.is_err() { return; }
             let mut sess = acc.session;
             let assign = mock_assign(&mut sess, ca);
             if s.write_all(&assign).await.is_err() { return; }
@@ -1654,6 +1795,27 @@ mod tests {
         let out = match out { Some(v) => v, None => panic!("no plaintext") };
         assert_eq!(out.get(..2), Some(&[0x45, 0x00][..]));
         assert_eq!(out.as_slice(), &payload);
+    }
+
+    #[tokio::test]
+    async fn rekey_datagram_rotates_server_epoch() {
+        let (mut client, server, _ek) = pair();
+        let cid = 0xABCDEFu64;
+        let addr: SocketAddr = "127.0.0.1:4242".parse().unwrap_or_else(|_| SocketAddr::from(([127,0,0,1], 4242)));
+        let st = ServerTransport::new(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .unwrap_or_else(|_| panic!("server transport"));
+        st.register(cid, addr, server);
+        let old_key = st.peers.read().map(|p| p.get(&cid).map(|v| v.hdr_key).unwrap_or([0; 32]))
+            .unwrap_or([0; 32]);
+        client.set_tx_seq(REKEY_THRESHOLD);
+        let (dg, input) = rekey_datagram(&mut client, cid, &old_key)
+            .unwrap_or_else(|_| panic!("rekey datagram"));
+        ok(client.rekey(&input));
+        assert_eq!(client.tx_seq(), 0);
+        assert!(ok(st.handle_datagram(&dg, addr)).is_none());
+        let new_key = st.peers.read().map(|p| p.get(&cid).map(|v| v.hdr_key).unwrap_or([0; 32]))
+            .unwrap_or([0; 32]);
+        assert_ne!(new_key, old_key);
     }
 
     #[test]

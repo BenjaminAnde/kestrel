@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 use bytes::BytesMut;
 use clap::Parser;
 use kestrel_cli::{
-    blocked_packet, build_allowed, cid_tag, decode_psk, load_server, make_assign_frame,
-    IpReservation, seed_from_hex, stealth_config, terminated, RouteGuard,
+    blocked_packet, build_allowed, build_key_set, cid_tag, decode_psk, load_server,
+    make_assign_frame, IpReservation, stealth_config, terminated, RouteGuard,
 };
-use kestrel_crypto::{alloc, KemKeypair};
+use kestrel_crypto::alloc;
 use kestrel_tun::OsTun;
 use kestrel_transport::{
     migrate_aad, spawn_tcp_reader, write_tcp_frame, ServerTransport, TcpMsg,
@@ -87,13 +87,12 @@ async fn main() {
     if args.auto_route { cfg.auto_route = true; }
     let bind: std::net::SocketAddr = match cfg.listen.parse() { Ok(v) => v, Err(e) => die(e) };
 
-    let seed = match seed_from_hex(&cfg.server_seed_hex) { Ok(v) => v, Err(e) => die(e) };
-    let kp = match KemKeypair::from_seed(seed) { Ok(v) => v, Err(e) => die(e) };
+    let keys = match build_key_set(&cfg) { Ok(v) => v, Err(e) => die(e) };
     let base_ip = match cfg.tun_ip.parse::<Ipv4Addr>() { Ok(v) => v, Err(e) => die(e) };
     let base_ip6 = match cfg.tun_ip6.parse::<Ipv6Addr>() { Ok(v) => v, Err(e) => die(e) };
     let mut stealth_cfg = stealth_config(&cfg.sni, &cfg.fallback_addr);
     stealth_cfg.stealth_psk = match decode_psk(&cfg.stealth_psk) { Some(v) => v, None => die("bad stealth_psk") };
-    let stealth = Arc::new(kestrel_stealth::StealthServer::new(kp, stealth_cfg));
+    let stealth = Arc::new(kestrel_stealth::StealthServer::new(keys, stealth_cfg));
     let server_transport = match ServerTransport::new(bind) { Ok(v) => v, Err(e) => die(e) };
     let transport = Arc::new(tokio::sync::Mutex::new(server_transport));
     let _hop_nft = match cfg.udp_port_range {

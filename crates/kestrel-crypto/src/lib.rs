@@ -14,11 +14,16 @@ use ml_kem::{
 };
 use subtle::ConstantTimeEq;
 use x25519_dalek::{EphemeralSecret, PublicKey, SharedSecret};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const HEADROOM: usize = 64;
 pub const TAG_LEN: usize = 16;
-const KDF_CTX: &str = "Kestrel-v1";
+/// Wire format version 2.0.0 — full-transcript binding, rekey epochs and EK rotation.
+pub const WIRE_VERSION: u8 = 2;
+/// Rekey after 2^20 packets on one directional key.
+pub const REKEY_THRESHOLD: u64 = 1 << 20;
+pub const REKEY_MAGIC: u8 = 0x52;
+const KDF_CTX: &str = "Kestrel-v2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CryptoError { Length, Aead, Kem, Nonce, Replay }
@@ -36,17 +41,28 @@ fn hw_aes() -> bool {
 }
 
 #[derive(Debug)]
-pub enum Cipher { Aes(Box<Aes256Gcm>), ChaCha(XChaCha20Poly1305) }
+enum CipherAlg { Aes(Box<Aes256Gcm>), ChaCha(XChaCha20Poly1305) }
+
+/// AEAD key material is owned by a `Zeroizing` field, so it is wiped on drop.
+#[derive(Debug)]
+pub struct Cipher { key: Zeroizing<[u8; 32]>, alg: CipherAlg }
 
 impl Cipher {
     pub fn new(key: &[u8; 32]) -> Result<Self, CryptoError> {
-        if hw_aes() {
-            Ok(Self::Aes(Box::new(Aes256Gcm::new_from_slice(key).map_err(|_| CryptoError::Aead)?)))
+        let key = Zeroizing::new(*key);
+        let alg = if hw_aes() {
+            CipherAlg::Aes(Box::new(Aes256Gcm::new_from_slice(&key[..]).map_err(|_| CryptoError::Aead)?))
         } else {
-            Ok(Self::ChaCha(XChaCha20Poly1305::new_from_slice(key).map_err(|_| CryptoError::Aead)?))
-        }
+            CipherAlg::ChaCha(XChaCha20Poly1305::new_from_slice(&key[..]).map_err(|_| CryptoError::Aead)?)
+        };
+        Ok(Self { key, alg })
     }
 }
+
+impl Drop for Cipher {
+    fn drop(&mut self) { self.key.zeroize(); }
+}
+impl ZeroizeOnDrop for Cipher {}
 
 /// BytesMut with 64 bytes of reserved headroom; payload starts at HEADROOM.
 pub fn alloc(len: usize) -> BytesMut {
@@ -76,14 +92,14 @@ pub fn seal(cipher: &Cipher, salt: &[u8; 16], seq: u64, aad: &[u8], buf: &mut By
     if buf.len() < HEADROOM || buf.capacity() < buf.len() + TAG_LEN { return Err(CryptoError::Length); }
     let tag = {
         let (_, body) = buf.split_at_mut(HEADROOM);
-        match cipher {
-            Cipher::Aes(c) => {
+        match &cipher.alg {
+            CipherAlg::Aes(c) => {
                 let n = aes_nonce(salt, seq);
                 let nonce = aes_gcm::Nonce::try_from(&n[..]).map_err(|_| CryptoError::Aead)?;
                 c.encrypt_inout_detached(&nonce, aad, InOutBuf::from(body))
                     .map_err(|_| CryptoError::Aead)?
             }
-            Cipher::ChaCha(c) => {
+            CipherAlg::ChaCha(c) => {
                 let n = chacha_nonce(salt, seq);
                 let nonce = XNonce::try_from(&n[..]).map_err(|_| CryptoError::Aead)?;
                 c.encrypt_inout_detached(&nonce, aad, InOutBuf::from(body))
@@ -101,14 +117,14 @@ pub fn open0(cipher: &Cipher, salt: &[u8; 16], seq: u64, aad: &[u8], buf: &mut B
 {
     if buf.len() < TAG_LEN { return Err(CryptoError::Length); }
     let tag_bytes = buf.split_off(buf.len() - TAG_LEN);
-    let ok = match cipher {
-        Cipher::Aes(c) => {
+    let ok = match &cipher.alg {
+        CipherAlg::Aes(c) => {
             let n = aes_nonce(salt, seq);
             let nonce = aes_gcm::Nonce::try_from(&n[..]).map_err(|_| CryptoError::Aead)?;
             let tag = aes_gcm::Tag::try_from(&tag_bytes[..]).map_err(|_| CryptoError::Aead)?;
             c.decrypt_inout_detached(&nonce, aad, InOutBuf::from(buf.as_mut()), &tag).is_ok()
         }
-        Cipher::ChaCha(c) => {
+        CipherAlg::ChaCha(c) => {
             let n = chacha_nonce(salt, seq);
             let nonce = XNonce::try_from(&n[..]).map_err(|_| CryptoError::Aead)?;
             let tag = chacha20poly1305::Tag::try_from(&tag_bytes[..]).map_err(|_| CryptoError::Aead)?;
@@ -136,15 +152,15 @@ pub fn open(cipher: &Cipher, salt: &[u8; 16], seq: u64, aad: &[u8], buf: &mut By
             Some(v) => v,
             None => return Err(CryptoError::Length),
         };
-        match cipher {
-            Cipher::Aes(c) => {
+        match &cipher.alg {
+            CipherAlg::Aes(c) => {
                 let n = aes_nonce(salt, seq);
                 let nonce = aes_gcm::Nonce::try_from(&n[..]).map_err(|_| CryptoError::Aead)?;
                 let tag = aes_gcm::Tag::try_from(&tag_bytes[..]).map_err(|_| CryptoError::Aead)?;
                 c.decrypt_inout_detached(&nonce, aad, InOutBuf::from(ct), &tag)
                     .map_err(|_| CryptoError::Aead)?;
             }
-            Cipher::ChaCha(c) => {
+            CipherAlg::ChaCha(c) => {
                 let n = chacha_nonce(salt, seq);
                 let nonce = XNonce::try_from(&n[..]).map_err(|_| CryptoError::Aead)?;
                 let tag = chacha20poly1305::Tag::try_from(&tag_bytes[..]).map_err(|_| CryptoError::Aead)?;
@@ -206,7 +222,7 @@ impl ReplayWindow {
     }
 }
 
-/// Established session with directional keys/salts and replay protection.
+/// Established session with directional keys/salts, replay protection and epochs.
 #[derive(Debug)]
 pub struct Session {
     master: Zeroizing<[u8; 32]>,
@@ -216,6 +232,7 @@ pub struct Session {
     salt_rx: Zeroizing<[u8; 16]>,
     tx_seq: u64,
     rx: ReplayWindow,
+    initiator: bool,
 }
 
 impl Session {
@@ -243,8 +260,128 @@ impl Session {
     }
 
     pub fn tx_seq(&self) -> u64 { self.tx_seq }
-    /// Session master secret: source of the v1.1 header-mask and hop keys.
+    /// Advance the counter (used by rekey testing and by sequence pre-allocation).
+    pub fn set_tx_seq(&mut self, seq: u64) { self.tx_seq = self.tx_seq.max(seq); }
     pub fn master_secret(&self) -> &[u8; 32] { &self.master }
+    pub fn needs_rekey(&self) -> bool { self.tx_seq >= REKEY_THRESHOLD }
+
+    /// Enter the next epoch. `input` is the output of `rekey_input(old_master, seed)`.
+    /// Old keys (including the AEAD key schedules) are dropped and zeroized.
+    pub fn rekey(&mut self, input: &[u8; 32]) -> Result<(), CryptoError> {
+        let master = Zeroizing::new(derive_key("Kestrel-v2/rekey", input));
+        let (k_tx, k_rx, s_tx, s_rx) = directional_keys(&master, self.initiator);
+        self.master = master;
+        self.tx = Cipher::new(&k_tx)?;
+        self.cipher_rx = Cipher::new(&k_rx)?;
+        self.salt_tx = Zeroizing::new(s_tx);
+        self.salt_rx = Zeroizing::new(s_rx);
+        self.tx_seq = 0;
+        self.rx = ReplayWindow::default();
+        Ok(())
+    }
+}
+
+/// AAD for a v2 `0x52` rekey frame: conn_id || seq.
+pub fn rekey_aad(conn_id: u64, seq: u64) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&conn_id.to_be_bytes());
+    out[8..].copy_from_slice(&seq.to_be_bytes());
+    out
+}
+
+/// Fresh random epoch seed (32 bytes).
+pub fn rekey_seed() -> Result<[u8; 32], CryptoError> {
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).map_err(|_| CryptoError::Nonce)?;
+    Ok(seed)
+}
+
+/// Mix a fresh seed into the current master to obtain the next epoch input.
+pub fn rekey_input(old_master: &[u8; 32], seed: &[u8; 32]) -> [u8; 32] {
+    let mut input = Zeroizing::new(Vec::with_capacity(64));
+    input.extend_from_slice(old_master);
+    input.extend_from_slice(seed);
+    derive_key("Kestrel-v2/rekey-seed", &input)
+}
+
+/// Build `0x52 | conn_id(8) | len(2) | seq(8) | AEAD(seed)`.
+/// Returns the frame and the new epoch input; apply `Session::rekey` after the
+/// frame has been written to the peer.
+pub fn make_rekey_frame(session: &mut Session, conn_id: u64)
+    -> Result<(Vec<u8>, [u8; 32]), CryptoError>
+{
+    let seed = rekey_seed()?;
+    let input = rekey_input(session.master_secret(), &seed);
+    let mut b = alloc(32);
+    if let Some(p) = b.get_mut(HEADROOM..HEADROOM + 32) { p.copy_from_slice(&seed); }
+    let seq = {
+        let aad = rekey_aad(conn_id, session.tx_seq());
+        session.seal(&aad, &mut b)?
+    };
+    let ct = b.get(HEADROOM..).ok_or(CryptoError::Length)?.to_vec();
+    let mut out = Vec::with_capacity(19 + ct.len());
+    out.push(REKEY_MAGIC);
+    out.extend_from_slice(&conn_id.to_be_bytes());
+    out.extend_from_slice(&(ct.len() as u16).to_be_bytes());
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(&ct);
+    Ok((out, input))
+}
+
+/// Recover the new epoch input from a rekey frame ciphertext.
+pub fn parse_rekey_frame(conn_id: u64, seq: u64, ct: &[u8], session: &mut Session)
+    -> Result<[u8; 32], CryptoError>
+{
+    if ct.len() != 32 + TAG_LEN { return Err(CryptoError::Length); }
+    let mut b = BytesMut::from(ct);
+    let aad = rekey_aad(conn_id, seq);
+    session.open_raw(seq, &aad, &mut b)?;
+    let seed: [u8; 32] = b.as_ref().try_into().map_err(|_| CryptoError::Length)?;
+    Ok(rekey_input(session.master_secret(), &seed))
+}
+
+/// Time-bounded KEM key set: primary key plus 2–3 rotated encapsulation keys.
+pub struct KemKeySet { keys: Vec<KeyEntry> }
+
+struct KeyEntry {
+    ek: Vec<u8>,
+    dk: DecapsulationKey<MlKem768>,
+    valid_from: u64,
+    valid_until: u64,
+}
+
+impl KemKeySet {
+    pub fn new(primary: KemKeypair) -> Self {
+        Self { keys: vec![KeyEntry { ek: primary.ek, dk: primary.dk, valid_from: 0, valid_until: u64::MAX }] }
+    }
+    pub fn add(&mut self, seed: [u8; 64], valid_from: u64, valid_until: u64) -> Result<(), CryptoError> {
+        if valid_from >= valid_until { return Err(CryptoError::Length); }
+        let kp = KemKeypair::from_seed(seed)?;
+        self.keys.push(KeyEntry { ek: kp.ek, dk: kp.dk, valid_from, valid_until });
+        Ok(())
+    }
+    /// Short key identifier sent in the v2 ClientHello so the server knows
+    /// which KEM key the client used (ML-KEM implicit rejection makes trial
+    /// decapsulation impossible).
+    pub fn id_of(ek: &[u8]) -> [u8; 4] {
+        let h = blake3::hash(ek);
+        let mut id = [0u8; 4];
+        if let Some(v) = h.as_bytes().get(..4) { id.copy_from_slice(v); }
+        id
+    }
+    pub fn active_eks(&self, now: u64) -> Vec<Vec<u8>> {
+        self.keys.iter()
+            .filter(|k| now >= k.valid_from && now < k.valid_until)
+            .map(|k| k.ek.clone()).collect()
+    }
+    fn entry(&self, id: Option<[u8; 4]>, now: u64) -> Result<&KeyEntry, CryptoError> {
+        match id {
+            Some(id) => self.keys.iter()
+                .find(|k| Self::id_of(&k.ek) == id && now >= k.valid_from && now < k.valid_until)
+                .ok_or(CryptoError::Kem),
+            None => self.keys.first().ok_or(CryptoError::Kem),
+        }
+    }
 }
 
 pub struct KemKeypair {
@@ -286,38 +423,77 @@ pub fn client_offer(server_ek: &[u8]) -> Result<Offer, CryptoError> {
 
 pub struct Accepted { pub x_pk: [u8; 32], pub session: Session }
 
-pub fn server_accept(kp: &KemKeypair, client_x_pk: &[u8], kem_ct: &[u8])
+/// Everything the server needs to run a v2 hybrid handshake. The full wire
+/// records are bound into the KDF, so any tampering with extension order,
+/// ALPN or SNI changes the session key and breaks the assign frame.
+pub struct HandshakeInput<'a> {
+    pub ek_id: Option<[u8; 4]>,
+    pub client_x_pk: &'a [u8],
+    pub kem_ct: &'a [u8],
+    pub client_hello: &'a [u8],
+    pub server_hello: &'a [u8],
+    pub now: u64,
+}
+
+/// Wire-v2 transcript: BLAKE3(full_client_hello || full_server_hello || kem_ct).
+pub fn transcript_hash(client_hello: &[u8], server_hello: &[u8], kem_ct: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(client_hello);
+    h.update(server_hello);
+    h.update(kem_ct);
+    *h.finalize().as_bytes()
+}
+
+/// Server ephemeral share. Created before the ServerHello so the full record
+/// can be fed into the transcript hash.
+pub struct ServerOffer { secret: EphemeralSecret, pub x_pk: [u8; 32] }
+
+pub fn server_offer() -> ServerOffer {
+    let secret = EphemeralSecret::random();
+    let x_pk = PublicKey::from(&secret).to_bytes();
+    ServerOffer { secret, x_pk }
+}
+
+pub fn server_accept(offer: ServerOffer, kp: &KemKeySet, input: HandshakeInput<'_>)
     -> Result<Accepted, CryptoError>
 {
-    if client_x_pk.len() != 32 || kem_ct.is_empty() { return Err(CryptoError::Length); }
+    if input.client_x_pk.len() != 32 || input.kem_ct.len() != 1088 { return Err(CryptoError::Length); }
     let mut cx = [0u8; 32];
-    cx.copy_from_slice(client_x_pk);
-    let es = EphemeralSecret::random();
-    let x_pk = PublicKey::from(&es).to_bytes();
-    let ss_x = es.diffie_hellman(&PublicKey::from(cx));
-    let ss_pq = kp.dk.decapsulate_slice(kem_ct).map_err(|_| CryptoError::Kem)?;
+    cx.copy_from_slice(input.client_x_pk);
+    let ss_x = offer.secret.diffie_hellman(&PublicKey::from(cx));
+    let x_pk = offer.x_pk;
+    let entry = kp.entry(input.ek_id, input.now)?;
+    let ss_pq = entry.dk.decapsulate_slice(input.kem_ct).map_err(|_| CryptoError::Kem)?;
     let mut pq = [0u8; 32];
     pq.copy_from_slice(ss_pq.as_slice());
-    let mut transcript = Vec::with_capacity(32 + 32 + kem_ct.len());
-    transcript.extend_from_slice(client_x_pk);
-    transcript.extend_from_slice(&x_pk);
-    transcript.extend_from_slice(kem_ct);
-    let th = blake3::hash(&transcript);
-    let session = derive(ss_x, &Zeroizing::new(pq), th.as_bytes(), false)?;
+    let th = transcript_hash(input.client_hello, input.server_hello, input.kem_ct);
+    let session = derive(ss_x, &Zeroizing::new(pq), &th, false)?;
     Ok(Accepted { x_pk, session })
 }
 
-pub fn client_finish(offer: Offer, server_x_pk: &[u8]) -> Result<Session, CryptoError> {
+pub fn client_finish(offer: Offer, server_x_pk: &[u8], client_hello: &[u8], server_hello: &[u8])
+    -> Result<Session, CryptoError>
+{
     if server_x_pk.len() != 32 { return Err(CryptoError::Length); }
     let mut sx = [0u8; 32];
     sx.copy_from_slice(server_x_pk);
     let ss_x = offer.secret.diffie_hellman(&PublicKey::from(sx));
-    let mut transcript = Vec::with_capacity(32 + 32 + offer.kem_ct.len());
-    transcript.extend_from_slice(&offer.x_pk);
-    transcript.extend_from_slice(server_x_pk);
-    transcript.extend_from_slice(&offer.kem_ct);
-    let th = blake3::hash(&transcript);
-    derive(ss_x, &offer.pqss, th.as_bytes(), true)
+    let th = transcript_hash(client_hello, server_hello, &offer.kem_ct);
+    derive(ss_x, &offer.pqss, &th, true)
+}
+
+fn directional_keys(master: &[u8; 32], initiator: bool)
+    -> ([u8; 32], [u8; 32], [u8; 16], [u8; 16])
+{
+    let k_c2s = derive_key("Kestrel-v2/c2s", master);
+    let k_s2c = derive_key("Kestrel-v2/s2c", master);
+    let s_c2s = derive_key("Kestrel-v2/salt-c2s", master);
+    let s_s2c = derive_key("Kestrel-v2/salt-s2c", master);
+    let mut st = [0u8; 16];
+    let mut sr = [0u8; 16];
+    st.copy_from_slice(&s_c2s[..16]);
+    sr.copy_from_slice(&s_s2c[..16]);
+    if initiator { (k_c2s, k_s2c, st, sr) } else { (k_s2c, k_c2s, sr, st) }
 }
 
 fn derive(ss_x: SharedSecret, pqss: &Zeroizing<[u8; 32]>, transcript: &[u8], initiator: bool)
@@ -328,25 +504,13 @@ fn derive(ss_x: SharedSecret, pqss: &Zeroizing<[u8; 32]>, transcript: &[u8], ini
     input.extend_from_slice(&pqss[..]);
     input.extend_from_slice(transcript);
     let master = Zeroizing::new(derive_key(KDF_CTX, &input));
-    let k_c2s = derive_key("Kestrel-v1/c2s", &master[..]);
-    let k_s2c = derive_key("Kestrel-v1/s2c", &master[..]);
-    let s_c2s = derive_key("Kestrel-v1/salt-c2s", &master[..]);
-    let s_s2c = derive_key("Kestrel-v1/salt-s2c", &master[..]);
-    let (tx_key, rx_key, st, sr) = if initiator {
-        (k_c2s, k_s2c, s_c2s, s_s2c)
-    } else {
-        (k_s2c, k_c2s, s_s2c, s_c2s)
-    };
-    let mut salt_tx = [0u8; 16];
-    let mut salt_rx = [0u8; 16];
-    salt_tx.copy_from_slice(&st[..16]);
-    salt_rx.copy_from_slice(&sr[..16]);
+    let (tx_key, rx_key, salt_tx, salt_rx) = directional_keys(&master, initiator);
     Ok(Session {
-        master: Zeroizing::new(*master),
+        master,
         tx: Cipher::new(&tx_key)?,
         cipher_rx: Cipher::new(&rx_key)?,
         salt_tx: Zeroizing::new(salt_tx), salt_rx: Zeroizing::new(salt_rx),
-        tx_seq: 0, rx: ReplayWindow::default(),
+        tx_seq: 0, rx: ReplayWindow::default(), initiator,
     })
 }
 
@@ -364,8 +528,11 @@ mod tests {
         let offer = ok(client_offer(&kp.ek));
         let ct = offer.kem_ct.clone();
         let xc = offer.x_pk;
-        let accepted = ok(server_accept(&kp, &xc, &ct));
-        let mut client = ok(client_finish(offer, &accepted.x_pk));
+        let accepted = ok(server_accept(server_offer(), &KemKeySet::new(kp), HandshakeInput {
+            ek_id: None, client_x_pk: &xc, kem_ct: &ct,
+            client_hello: &[], server_hello: &[], now: 0,
+        }));
+        let mut client = ok(client_finish(offer, &accepted.x_pk, &[], &[]));
         let mut server = accepted.session;
         let mut b = alloc(24);
         b[HEADROOM..].copy_from_slice(b"client-to-server payload");
@@ -383,8 +550,11 @@ mod tests {
     fn tamper_and_truncation_rejected() {
         let kp = KemKeypair::generate();
         let offer = ok(client_offer(&kp.ek));
-        let accepted = ok(server_accept(&kp, &offer.x_pk, &offer.kem_ct));
-        let mut client = ok(client_finish(offer, &accepted.x_pk));
+        let accepted = ok(server_accept(server_offer(), &KemKeySet::new(kp), HandshakeInput {
+            ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct,
+            client_hello: &[], server_hello: &[], now: 0,
+        }));
+        let mut client = ok(client_finish(offer, &accepted.x_pk, &[], &[]));
         let mut b = alloc(8);
         b[HEADROOM..].copy_from_slice(b"12345678");
         ok(client.seal(b"hdr", &mut b));
@@ -412,8 +582,11 @@ mod tests {
     fn replay_window_rejects_forged_seq() {
         let kp = KemKeypair::generate();
         let offer = ok(client_offer(&kp.ek));
-        let acc = ok(server_accept(&kp, &offer.x_pk, &offer.kem_ct));
-        let mut client = ok(client_finish(offer, &acc.x_pk));
+        let acc = ok(server_accept(server_offer(), &KemKeySet::new(kp), HandshakeInput {
+            ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct,
+            client_hello: &[], server_hello: &[], now: 0,
+        }));
+        let mut client = ok(client_finish(offer, &acc.x_pk, &[], &[]));
         let mut server = acc.session;
         let mut b = alloc(8);
         if let Some(p) = b.get_mut(HEADROOM..) { p.copy_from_slice(b"legit123"); }
@@ -463,8 +636,11 @@ mod tests {
     fn nonce_exhaustion_is_an_error() {
         let kp = KemKeypair::generate();
         let offer = ok(client_offer(&kp.ek));
-        let acc = ok(server_accept(&kp, &offer.x_pk, &offer.kem_ct));
-        let mut s = ok(client_finish(offer, &acc.x_pk));
+        let acc = ok(server_accept(server_offer(), &KemKeySet::new(kp), HandshakeInput {
+            ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct,
+            client_hello: &[], server_hello: &[], now: 0,
+        }));
+        let mut s = ok(client_finish(offer, &acc.x_pk, &[], &[]));
         s.tx_seq = u64::MAX - 1;
         let mut b = alloc(4);
         if let Some(p) = b.get_mut(HEADROOM..) { p.copy_from_slice(b"last"); }
@@ -503,6 +679,80 @@ mod tests {
     }
 
     #[test]
+    fn wire_v2_transcript_binds_full_handshake_records() {
+        let keys = KemKeySet::new(KemKeypair::generate());
+        let ek = keys.active_eks(0).first().cloned().unwrap_or_default();
+        let offer = ok(client_offer(&ek));
+        let ch = b"full client hello v2";
+        let sh = b"full server hello v2";
+        let acc = ok(server_accept(server_offer(), &keys, HandshakeInput {
+            ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct,
+            client_hello: ch, server_hello: sh, now: 0,
+        }));
+        let mut client = ok(client_finish(offer, &acc.x_pk, ch, sh));
+        let mut server = acc.session;
+        let mut b = alloc(8);
+        if let Some(p) = b.get_mut(HEADROOM..) { p.copy_from_slice(b"bound123"); }
+        let seq = ok(client.seal(b"aad", &mut b));
+        ok(server.open(seq, b"aad", &mut b));
+
+        // Any mutation of either wire record changes the transcript, hence the KDF.
+        let mut bad_ch = ch.to_vec();
+        if let Some(v) = bad_ch.first_mut() { *v ^= 1; }
+        let mut bad_sh = sh.to_vec();
+        if let Some(v) = bad_sh.first_mut() { *v ^= 1; }
+        assert_ne!(transcript_hash(ch, sh, b"ct"), transcript_hash(&bad_ch, sh, b"ct"));
+        assert_ne!(transcript_hash(ch, sh, b"ct"), transcript_hash(ch, &bad_sh, b"ct"));
+    }
+
+    #[test]
+    fn wire_v2_rekey_resets_epoch_and_wipes_old_keys() {
+        let keys = KemKeySet::new(KemKeypair::generate());
+        let offer = ok(client_offer(&keys.active_eks(0).first().cloned().unwrap_or_default()));
+        let acc = ok(server_accept(server_offer(), &keys, HandshakeInput {
+            ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct,
+            client_hello: &[], server_hello: &[], now: 0,
+        }));
+        let mut client = ok(client_finish(offer, &acc.x_pk, &[], &[]));
+        let mut server = acc.session;
+        let mut old = alloc(8);
+        if let Some(p) = old.get_mut(HEADROOM..) { p.copy_from_slice(b"prerekey"); }
+        let old_seq = ok(server.seal(b"aad", &mut old));
+        let old_master = *server.master_secret();
+        let seed = ok(rekey_seed());
+        let input = rekey_input(&old_master, &seed);
+        ok(client.rekey(&input));
+        ok(server.rekey(&input));
+        assert_eq!(server.tx_seq(), 0);
+        assert!(client.open(old_seq, b"aad", &mut old).is_err());
+        assert_ne!(*client.master_secret(), old_master);
+    }
+
+    #[test]
+    fn wire_v2_key_rotation_selects_active_ek() {
+        let mut keys = KemKeySet::new(KemKeypair::generate());
+        let rotated_seed = [7u8; 64];
+        ok(keys.add(rotated_seed, 100, 200));
+        let rotated_ek = keys.active_eks(150).last().cloned().unwrap_or_default();
+        let offer = ok(client_offer(&rotated_ek));
+        let id = KemKeySet::id_of(&rotated_ek);
+        fn hi<'a>(offer: &'a Offer, ek_id: Option<[u8; 4]>, ct: &'a [u8], now: u64) -> HandshakeInput<'a> {
+            HandshakeInput { ek_id, client_x_pk: &offer.x_pk, kem_ct: ct,
+                client_hello: &[], server_hello: &[], now }
+        }
+        let good = ok(server_accept(server_offer(), &keys, hi(&offer, Some(id), &offer.kem_ct, 150)));
+        // Expired or unknown key ids are rejected outright.
+        assert!(server_accept(server_offer(), &keys, hi(&offer, Some(id), &offer.kem_ct, 250)).is_err());
+        assert!(server_accept(server_offer(), &keys, hi(&offer, Some([0u8; 4]), &offer.kem_ct, 150)).is_err());
+        // A key id pointing at the primary key yields a different session key
+        // (ML-KEM implicit rejection means decapsulation itself does not fail).
+        let primary = keys.active_eks(0).first().cloned().unwrap_or_default();
+        let primary_id = KemKeySet::id_of(&primary);
+        let wrong = ok(server_accept(server_offer(), &keys, hi(&offer, Some(primary_id), &offer.kem_ct, 150)));
+        assert_ne!(*good.session.master_secret(), *wrong.session.master_secret());
+    }
+
+    #[test]
     fn constant_time_eq() {
         assert!(ct_eq(b"abc", b"abc"));
         assert!(!ct_eq(b"abc", b"abd"));
@@ -511,12 +761,15 @@ mod tests {
 
     #[test]
     fn untrusted_input_never_panics() {
-        let kp = KemKeypair::generate();
+        let keys = KemKeySet::new(KemKeypair::generate());
         let cipher = ok(Cipher::new(&[7u8; 32]));
         for n in 0..40usize {
             let junk = vec![0xA5u8; n];
             let _ = client_offer(&junk);
-            let _ = server_accept(&kp, &junk, &junk);
+            let _ = server_accept(server_offer(), &keys, HandshakeInput {
+                ek_id: None, client_x_pk: &junk, kem_ct: &junk,
+                client_hello: &junk, server_hello: &junk, now: 0,
+            });
             let mut b = BytesMut::from(&junk[..]);
             let mut sess = ReplayWindow::default();
             let _ = sess.accept(n as u64);

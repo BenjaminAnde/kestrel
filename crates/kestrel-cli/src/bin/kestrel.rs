@@ -7,11 +7,14 @@ use std::time::Duration;
 use bytes::BytesMut;
 use clap::Parser;
 use kestrel_cli::{
-    cid_tag, decode_ek, decode_psk, genkey, load_client, read_assign_frame, read_tls_record,
-    stealth_config, terminated, validate_client, ConnectionUri, RouteGuard,
+    cid_tag, decode_ek, decode_psk, genkey, load_client, load_server, read_assign_frame,
+    read_tls_record, rotate_key, stealth_config, terminated, validate_client, ConnectionUri,
+    RouteGuard,
 };
 use kestrel_crypto::client_finish;
-use kestrel_stealth::{build_client_hello, parse_server_hello};
+use kestrel_stealth::{
+    build_client_hello, parse_client_hello, parse_server_hello, stealth_key, verify_confirm,
+};
 use kestrel_tun::OsTun;
 use kestrel_transport::{ClientTransport, RecvEvent};
 use tokio::io::AsyncWriteExt;
@@ -23,6 +26,9 @@ struct Args {
     #[arg(long)] config: Option<String>,
     #[arg(long)] uri: Option<String>,
     #[arg(long)] genkey: bool,
+    /// Wire v2: generate a new KEM key and print a rotation_keys TOML block.
+    #[arg(long)] rotate: bool,
+    #[arg(long, default_value_t = 30)] rotate_days: u64,
     #[arg(long, default_value = "127.0.0.1")] host: String,
     #[arg(long, default_value_t = 58321)] port: u16,
     #[arg(long, default_value = "cloudflare.com")] sni: String,
@@ -35,6 +41,24 @@ fn die<E: std::fmt::Debug>(e: E) -> ! { eprintln!("kestrel: {e:?}"); std::proces
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
     let args = Args::parse();
+    if args.rotate {
+        let path = match args.config.as_ref() { Some(p) => p, None => die("--rotate needs --config server.toml") };
+        let cfg = match load_server(path) { Ok(v) => v, Err(e) => die(e) };
+        match rotate_key(&cfg, &args.host, args.rotate_days) {
+            Ok(k) => {
+                println!("# Append to {path}:");
+                println!("[[rotation_keys]]");
+                println!("seed_hex = \"{}\"", k.seed_hex);
+                println!("valid_from = {}", k.valid_from);
+                println!("valid_until = {}", k.valid_until);
+                println!("# Distribute this URI to clients:");
+                println!("{}", k.uri);
+                println!("# key_id = {}", hex::encode(kestrel_crypto::KemKeySet::id_of(&decode_ek(&k.ek_b64).unwrap_or_default())));
+            }
+            Err(e) => die(e),
+        }
+        return;
+    }
     if args.genkey {
         match genkey(&args.host, args.port, &args.sni) {
             Ok(k) => {
@@ -70,7 +94,11 @@ async fn main() {
     if let Err(e) = stream.write_all(&ch).await { die(e); }
     let sh = match read_tls_record(&mut stream).await { Ok(v) => v, Err(e) => die(e) };
     let shi = match parse_server_hello(&sh) { Some(v) => v, None => die("bad ServerHello") };
-    let mut session = match client_finish(offer, &shi.x_pk) { Ok(v) => v, Err(e) => die(e) };
+    let ch_info = match parse_client_hello(&ch) { Some(v) => v, None => die("bad ClientHello") };
+    if !verify_confirm(&stealth_key(&scfg.stealth_psk), &ch_info.session_id, &shi.x_pk, &shi.confirm) {
+        die("ServerHello confirm tag mismatch");
+    }
+    let mut session = match client_finish(offer, &shi.x_pk, &ch, &sh) { Ok(v) => v, Err(e) => die(e) };
 
     // The 0x1A frame is read from the same TCP stream with exact reads: even if
     // the server coalesced ServerHello and assign into one write, no tail is lost.

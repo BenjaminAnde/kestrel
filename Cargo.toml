@@ -1,11 +1,11 @@
-# Kestrel v1.1.4 — security and stealth fixes.
+# Kestrel v2.0.0 — wire v2: full transcript binding, rekey epochs, EK rotation.
 [workspace]
 resolver = "2"
 members = ["crates/kestrel-crypto", "crates/kestrel-stealth", "crates/kestrel-transport", "crates/kestrel-tun", "crates/kestrel-cli"]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "1.1.4"
+version = "2.0.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/BenjaminAnde/kestrel"

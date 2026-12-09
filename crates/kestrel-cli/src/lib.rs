@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
+use kestrel_crypto::KemKeySet;
 use kestrel_stealth::StealthConfig;
 use kestrel_tun::{AllowedIps, TunError};
 use serde::{Deserialize, Serialize};
@@ -74,6 +75,28 @@ pub struct ServerConfig {
     pub brutal_mbps: Option<f64>,
     #[serde(default)] pub udp_port_range: Option<[u16; 2]>,
     #[serde(default)] pub auto_route: bool,
+    /// Wire-v2 KEM key rotations (2–3 overlapping keys are supported).
+    #[serde(default)] pub rotation_keys: Vec<RotationKeyConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RotationKeyConfig {
+    pub seed_hex: String,
+    pub valid_from: u64,
+    pub valid_until: u64,
+}
+
+/// Build the server's active KEM key set from the primary seed plus rotations.
+pub fn build_key_set(cfg: &ServerConfig) -> Result<KemKeySet, ConfigError> {
+    let mut keys = KemKeySet::new(kestrel_crypto::KemKeypair::from_seed(seed_from_hex(&cfg.server_seed_hex)?)?);
+    for r in &cfg.rotation_keys {
+        let seed = seed_from_hex(&r.seed_hex)?;
+        if r.valid_from >= r.valid_until {
+            return Err(ConfigError::Format("rotation validity window is empty".into()));
+        }
+        keys.add(seed, r.valid_from, r.valid_until)?;
+    }
+    Ok(keys)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -166,6 +189,36 @@ pub fn genkey(host: &str, port: u16, sni: &str) -> Result<KeyMaterial, ConfigErr
     let psk_hex = hex::encode(psk);
     let uri = format!("kestrel://{}:{}@{}:{}?sni={}#kestrel", ek, psk_hex, host, port, sni);
     Ok(KeyMaterial { seed_hex: hex::encode(seed), ek_b64: ek, psk_hex, uri })
+}
+
+pub struct RotationMaterial {
+    pub seed_hex: String,
+    pub ek_b64: String,
+    pub valid_from: u64,
+    pub valid_until: u64,
+    pub uri: String,
+}
+
+/// Generate the next KEM key for a running v2 server. The returned TOML block
+/// must be appended to server.toml and the URI distributed to clients.
+pub fn rotate_key(cfg: &ServerConfig, host: &str, days: u64)
+    -> Result<RotationMaterial, ConfigError>
+{
+    let mut seed = [0u8; 64];
+    getrandom::fill(&mut seed).map_err(|_| ConfigError::Format("RNG failed".into()))?;
+    let kp = kestrel_crypto::KemKeypair::from_seed(seed)?;
+    let ek_b64 = URL_SAFE_NO_PAD.encode(&kp.ek);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let valid_until = now.checked_add(days.checked_mul(86_400).ok_or(ConfigError::Length)?)
+        .ok_or(ConfigError::Length)?;
+    let port = cfg.listen.rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok()).unwrap_or(58_321);
+    let uri = format!("kestrel://{}:{}@{}:{}?sni={}#kestrel",
+        ek_b64, cfg.stealth_psk, host, port, cfg.sni);
+    Ok(RotationMaterial {
+        seed_hex: hex::encode(seed), ek_b64, valid_from: now, valid_until, uri,
+    })
 }
 
 pub struct ConnectionUri {
@@ -414,7 +467,9 @@ mod tests {
 
     use super::*;
     use bytes::BytesMut;
-    use kestrel_crypto::{client_finish, server_accept, Session, HEADROOM};
+    use kestrel_crypto::{
+        client_finish, server_accept, server_offer, HandshakeInput, KemKeySet, Session, HEADROOM,
+    };
     use kestrel_stealth::{
         build_client_hello, build_server_hello, parse_client_hello, parse_server_hello,
         server_confirm, stealth_key,
@@ -465,9 +520,13 @@ mod tests {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
         let (ch, offer) = err(build_client_hello(&ek, &cfg, now));
         let info = match parse_client_hello(&ch) { Some(v) => v, None => panic!("CH parse") };
-        let acc = err(server_accept(&kp, &info.x_pk, &info.kem_ct));
-        let conf = server_confirm(&stealth_key(&TEST_PSK), &info.session_id, &acc.x_pk);
-        let sh = build_server_hello(&acc.x_pk, &conf);
+        let srv = server_offer();
+        let conf = server_confirm(&stealth_key(&TEST_PSK), &info.session_id, &srv.x_pk);
+        let sh = build_server_hello(&srv.x_pk, &conf);
+        let acc = err(server_accept(srv, &KemKeySet::new(kp), HandshakeInput {
+            ek_id: info.ek_id, client_x_pk: &info.x_pk, kem_ct: &info.kem_ct,
+            client_hello: &ch, server_hello: &sh, now,
+        }));
         let cid = 0x5A5A123456789ABCu64;
         let assigned = Ipv4Addr::new(10, 0, 0, 2);
         let mut srv_session = acc.session;
@@ -485,7 +544,8 @@ mod tests {
 
         let record = err(read_tls_record(&mut rx).await);
         let shi = match parse_server_hello(&record) { Some(v) => v, None => panic!("SH parse") };
-        let mut client = err(client_finish(offer, &shi.x_pk));
+        assert!(kestrel_stealth::verify_confirm(&stealth_key(&TEST_PSK), &info.session_id, &shi.x_pk, &shi.confirm));
+        let mut client = err(client_finish(offer, &shi.x_pk, &ch, &record));
         let (got_cid, got_ip, _got_ip6) = err(read_assign_frame(&mut rx, &mut client).await);
         assert_eq!(got_cid, cid);
         assert_eq!(got_ip, assigned);
@@ -496,13 +556,17 @@ mod tests {
     async fn tcp_failover_data_roundtrip() {
         let kp = kestrel_crypto::KemKeypair::generate();
         let ek = kp.ek.clone();
+        let keys = KemKeySet::new(kp);
         let cfg = stealth_config("cloudflare.com", "1.1.1.1:443");
         let cfg = StealthConfig { stealth_psk: TEST_PSK, ..cfg };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
         let (ch, offer) = err(build_client_hello(&ek, &cfg, now));
         let info = match parse_client_hello(&ch) { Some(v) => v, None => panic!("CH parse") };
-        let acc = err(server_accept(&kp, &info.x_pk, &info.kem_ct));
-        let client_session = err(client_finish(offer, &acc.x_pk));
+        let acc = err(server_accept(server_offer(), &keys, HandshakeInput {
+            ek_id: info.ek_id, client_x_pk: &info.x_pk, kem_ct: &info.kem_ct,
+            client_hello: &[], server_hello: &[], now,
+        }));
+        let client_session = err(client_finish(offer, &acc.x_pk, &[], &[]));
 
         let listener = err(tokio::net::TcpListener::bind("127.0.0.1:0").await);
         let tcp_addr = err(listener.local_addr());
@@ -512,10 +576,16 @@ mod tests {
             let (mut s, _) = match listener.accept().await { Ok(v) => v, Err(_) => return };
             let mut hello = [0u8; 8192];
             let n = match s.read(&mut hello).await { Ok(v) => v, Err(_) => return };
-            let hi = match parse_client_hello(hello.get(..n).unwrap_or_default()) { Some(v) => v, None => return };
-            let a = match server_accept(&kp, &hi.x_pk, &hi.kem_ct) { Ok(v) => v, Err(_) => return };
-            let conf = server_confirm(&stealth_key(&TEST_PSK), &hi.session_id, &a.x_pk);
-            if s.write_all(&build_server_hello(&a.x_pk, &conf)).await.is_err() { return; }
+            let ch = hello.get(..n).unwrap_or_default();
+            let hi = match parse_client_hello(ch) { Some(v) => v, None => return };
+            let srv = server_offer();
+            let conf = server_confirm(&stealth_key(&TEST_PSK), &hi.session_id, &srv.x_pk);
+            let sh = build_server_hello(&srv.x_pk, &conf);
+            let a = match server_accept(srv, &keys, HandshakeInput {
+                ek_id: hi.ek_id, client_x_pk: &hi.x_pk, kem_ct: &hi.kem_ct,
+                client_hello: ch, server_hello: &sh, now: 0,
+            }) { Ok(v) => v, Err(_) => return };
+            if s.write_all(&sh).await.is_err() { return; }
             let mut server_session = a.session;
             let assign = match make_assign_frame(&mut server_session, new_cid, new_ip, Ipv6Addr::LOCALHOST) { Ok(v) => v, Err(_) => return };
             if s.write_all(&assign).await.is_err() { return; }
@@ -580,11 +650,16 @@ mod tests {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
         let (ch, offer) = err(build_client_hello(&ek, &cfg, now));
         let info = match parse_client_hello(&ch) { Some(v) => v, None => panic!("CH parse") };
-        let acc = err(server_accept(&kp, &info.x_pk, &info.kem_ct));
-        let conf = server_confirm(&stealth_key(&TEST_PSK), &info.session_id, &acc.x_pk);
-        let sh = build_server_hello(&acc.x_pk, &conf);
+        let srv = server_offer();
+        let conf = server_confirm(&stealth_key(&TEST_PSK), &info.session_id, &srv.x_pk);
+        let sh = build_server_hello(&srv.x_pk, &conf);
+        let acc = err(server_accept(srv, &KemKeySet::new(kp), HandshakeInput {
+            ek_id: info.ek_id, client_x_pk: &info.x_pk, kem_ct: &info.kem_ct,
+            client_hello: &ch, server_hello: &sh, now,
+        }));
         let shi = match parse_server_hello(&sh) { Some(v) => v, None => panic!("SH parse") };
-        let mut client: Session = err(client_finish(offer, &shi.x_pk));
+        assert!(kestrel_stealth::verify_confirm(&stealth_key(&TEST_PSK), &info.session_id, &shi.x_pk, &shi.confirm));
+        let mut client: Session = err(client_finish(offer, &shi.x_pk, &ch, &sh));
         let mut server: Session = acc.session;
         let allowed = err(build_allowed(&["10.0.0.0/8".into()], 7));
 

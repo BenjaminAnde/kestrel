@@ -1,9 +1,10 @@
-# Kestrel v1.1.4 — Protocol Specification
+# Kestrel v2.0.0 — Protocol Specification
 
 ## 1. Scope and Conventions
 
 Kestrel is a Layer-3 (L3) VPN that carries IP packets over a UDP data plane with a custom
-binary-framed TCP control plane. This document describes the v1 wire format. The key words **MUST**,
+binary-framed TCP control plane. This document describes the v2 wire format. v1.1.x peers are not interoperable
+with v2 peers: the KDF transcript, labels and handshake extensions changed. The key words **MUST**,
 **MUST NOT**, **SHOULD**, and **MAY** are to be interpreted as described in RFC 2119. All integers
 are big-endian. All KDF/MAC operations use BLAKE3; AEAD uses AES-256-GCM when the CPU
 exposes AES-NI/CLMUL (or ARMv8 AES), and XChaCha20-Poly1305 otherwise.
@@ -42,12 +43,23 @@ Every crate starts with `#![forbid(unsafe_code)]`.
 | Post-quantum KEM | ML-KEM-768 / FIPS 203 (`ml-kem`), TLS group `0x11EC`                   |
 | KDF / MAC        | BLAKE3 `derive_key` / keyed hash, constant-time compare via `subtle`   |
 | AEAD             | AES-256-GCM (hardware) or XChaCha20-Poly1305 (software fallback)       |
-| Transcript       | `BLAKE3(client_x_pk || server_x_pk || kem_ct)`                         |
+| Transcript (v2)  | `BLAKE3(full_client_hello || full_server_hello || kem_ct)`             |
 
-The master secret is derived with context `Kestrel-v1` from
+The master secret is derived with context `Kestrel-v2` from
 `X25519_ss || MLKEM_ss || transcript`. Directional keys and nonce salts use contexts
-`Kestrel-v1/c2s`, `Kestrel-v1/s2c`, `Kestrel-v1/salt-c2s`, and `Kestrel-v1/salt-s2c`.
-Nonces are counter-based; a `KEY + nonce` pair **MUST NOT** repeat.
+`Kestrel-v2/c2s`, `Kestrel-v2/s2c`, `Kestrel-v2/salt-c2s`, and `Kestrel-v2/salt-s2c`.
+Nonces are counter-based; a `KEY + nonce` pair **MUST NOT** repeat. After
+`REKEY_THRESHOLD = 2^20` packets the sender emits an authenticated `0x52` epoch
+change carrying a 32-byte seed; both peers derive the next master as
+`BLAKE3-derive_key("Kestrel-v2/rekey", old_master || seed)`, reset `tx_seq` to 0
+and clear their replay windows. Old `Cipher` instances are zeroized on drop.
+
+The server keeps a time-bounded KEM key set: the primary encapsulation key plus
+up to three rotations with `valid_from`/`valid_until`. The v2 ClientHello carries
+extension `0x4B45` with `BLAKE3(EK)[0..4]` so the server selects the correct
+decapsulation key (ML-KEM implicit rejection makes trial decapsulation impossible).
+`kestrel rotate --config server.toml --host <ip>` prints a `[[rotation_keys]]`
+block and the new `kestrel://` URI.
 
 ## 4. Handshake: Hybrid PQ Inside a Chrome-Shaped TLS 1.3 ClientHello
 
@@ -72,6 +84,8 @@ struct {
 } ClientHello;
 ```
 
+- **v2 key selection:** extension `0x4B45` carries `BLAKE3(server_ek)[0..4]`.
+  The server MUST reject an unknown or expired id and MUST relay to the decoy.
 - **Browser shape:** GREASE values are inserted into `cipher_suites`,
   `supported_groups`, `signature_algorithms`, `supported_versions`, and `key_share`,
   as well as at the edges of the extension list. Extensions are emitted in Chrome's order
@@ -88,9 +102,11 @@ byte-for-byte Chrome / RFC 8446 TLS 1.3 ServerHello: `key_share` carries
 `server_x_pk[32] || confirm[16]` (48 bytes, zero `random`/`session_id`), where
 `confirm = BLAKE3-keyed(stealth_secret, session_id || server_x_pk)[0..16]`.
 Active probing can distinguish it from a real hybrid-PQ ServerHello. The server
-proves possession of the long-term encapsulation key; the client finishes the
-hybrid exchange with its retained ephemeral X25519 secret and the ML-KEM shared
-secret.
+proves possession of the long-term encapsulation key; the client MUST verify
+`confirm` in constant time against `BLAKE3-keyed(stealth_secret, session_id || server_x_pk)`
+**before** calling `client_finish`, and MUST bind both complete wire records into
+the transcript hash. A modified SNI, extension order or ALPN therefore changes
+the session key and the following `0x1A` assign frame fails to authenticate.
 
 ## 5. Stealth Tag, Replay Cache, and REALITY Fallback
 
@@ -147,6 +163,22 @@ uint8  ciphertext[ciphertext_length];
 - **`0x4D` (migration):** AEAD-protected `old_conn_id[8]` with
   `aad = new_conn_id || seq`, used when a client falls back from UDP to TCP.
 
+## 6a. v2 Rekey Frame (`0x52`)
+
+```c
+uint8  magic = 0x52;      // TCP control plane; masked UDP flags 0x08 on the data plane
+uint64 conn_id;
+uint16 ciphertext_length; // 48
+uint64 seq;
+uint8  ciphertext[48];    // AEAD(seed[32]), aad = conn_id || seq
+```
+
+The wire header is masked with the current epoch's header key on UDP. The
+receiver authenticates with the *old* key, derives the new master, then rekeys
+both directional AEAD instances. In-flight packets from the previous epoch are
+rejected by AEAD; no cross-epoch replay is possible because keys and replay
+windows are both replaced.
+
 ## 7. UDP Datagram: Masked 17-Byte Header
 
 ```c
@@ -171,7 +203,7 @@ uniform-looking 17-byte prefix instead of a stable connection identifier.
 Before the first real datagram, the client emits three high-entropy junk UDP
 packets (64–512 bytes) to the server port.
 
-**Flags:** `0x00` data, `0x40` FEC, `0x20` probe, `0x21` probe reply.
+**Flags:** `0x00` data, `0x40` FEC, `0x20` probe, `0x21` probe reply, `0x08` v2 rekey.
 The AEAD AAD is the *cleartext* header (`flags || conn_id || seq`) and deliberately
 excludes `SocketAddr`: a NATed or hopping client has a different observed local
 address. Replay-based address hijacking is prevented by the replay window — the
