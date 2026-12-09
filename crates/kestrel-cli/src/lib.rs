@@ -10,7 +10,7 @@ use std::time::Duration;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use kestrel_crypto::KemKeySet;
-use kestrel_stealth::StealthConfig;
+use kestrel_stealth::{valid_dns_name, StealthConfig};
 use kestrel_tun::{AllowedIps, TunError};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
@@ -252,8 +252,19 @@ impl ConnectionUri {
         let mut mbps = None;
         for kv in query.split('&') {
             if let Some((k, v)) = kv.split_once('=') {
-                if k == "sni" { sni = v.to_string(); }
-                if k == "mbps" { mbps = v.parse::<f64>().ok(); }
+                if k == "sni" {
+                    if !valid_dns_name(v) {
+                        return Err(ConfigError::Format("URI sni must be a valid DNS name".into()));
+                    }
+                    sni = v.to_string();
+                }
+                if k == "mbps" {
+                    let m = v.parse::<f64>().map_err(|e| ConfigError::Format(e.to_string()))?;
+                    if !m.is_finite() || !(1.0..=100_000.0).contains(&m) {
+                        return Err(ConfigError::Format("URI mbps must be in 1..100000".into()));
+                    }
+                    mbps = Some(m);
+                }
             }
         }
         Ok(Self { ek_b64: ek.to_string(), psk_hex: psk_hex.to_string(), host: host.to_string(), port, sni, mbps, name })
@@ -494,6 +505,20 @@ mod tests {
         assert!(is_forbidden_dst(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1))));
         assert!(!is_forbidden_dst(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7))));
         assert!(!is_forbidden_dst(IpAddr::V6(Ipv6Addr::new(0xfd00, 0x6b65, 0x7374, 0, 0, 0, 0, 1))));
+    }
+
+    #[test]
+    fn uri_validates_sni_and_mbps() {
+        let k = err(genkey("1.2.3.4", 58_321, "cloudflare.com"));
+        assert!(ConnectionUri::parse(&k.uri).is_ok());
+        let bad_sni = k.uri.replace("sni=cloudflare.com", "sni=bad_host");
+        assert!(ConnectionUri::parse(&bad_sni).is_err());
+        let ok_mbps = k.uri.replace("#kestrel", "&mbps=50000#kestrel");
+        assert_eq!(err(ConnectionUri::parse(&ok_mbps)).mbps, Some(50_000.0));
+        for v in ["0", "100001", "abc", "NaN"] {
+            let bad = k.uri.replace("#kestrel", &format!("&mbps={v}#kestrel"));
+            assert!(ConnectionUri::parse(&bad).is_err(), "mbps={v} accepted");
+        }
     }
 
     #[test]

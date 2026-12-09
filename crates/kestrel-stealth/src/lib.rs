@@ -157,7 +157,7 @@ fn is_public_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn valid_dns_name(host: &str) -> bool {
+pub fn valid_dns_name(host: &str) -> bool {
     !host.is_empty() && host.len() <= 253 && host.split('.').all(|l| {
         !l.is_empty() && l.len() <= 63
             && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -492,7 +492,9 @@ impl ReplayFilter {
 
 pub enum Verdict { Authentic(ClientHelloInfo), Fallback }
 
-pub fn inspect_first_bytes(bytes: &[u8], secret: &[u8; 32], cache: &ReplayCache, now: u64) -> Verdict {
+/// Parse and authenticate the stealth tag. Does not consume the replay entry:
+/// the server must only commit it after KEM decapsulation succeeds.
+fn inspect_inner(bytes: &[u8], secret: &[u8; 32], now: u64) -> Verdict {
     let info = match parse_client_hello(bytes) {
         Some(v) => v,
         None => {  return Verdict::Fallback; }
@@ -503,14 +505,32 @@ pub fn inspect_first_bytes(bytes: &[u8], secret: &[u8; 32], cache: &ReplayCache,
     if !verify_session_id(secret, &info.session_id, &key_share, now) {
         return Verdict::Fallback;
     }
-    let hash = blake3::hash(&info.session_id);
-    let bytes = hash.as_bytes();
-    let mut h = [0u8; 32];
-    h.copy_from_slice(bytes);
-    if !cache.insert_if_new(h) {
-        return Verdict::Fallback;
-    }
     Verdict::Authentic(info)
+}
+
+/// Server path: authenticate the tag and defer replay commitment to the caller.
+pub fn inspect_first_bytes_for_server(bytes: &[u8], secret: &[u8; 32], now: u64) -> Verdict {
+    inspect_inner(bytes, secret, now)
+}
+
+/// Hash used by the two-generation replay filter.
+pub fn session_id_hash(info: &ClientHelloInfo) -> [u8; 32] {
+    let h = blake3::hash(&info.session_id);
+    let mut out = [0u8; 32];
+    if let Some(v) = h.as_bytes().get(..32) { out.copy_from_slice(v); }
+    out
+}
+
+/// Legacy/helper path used by tests: authenticate and immediately commit the
+/// replay entry. Production uses `inspect_first_bytes_for_server` instead.
+pub fn inspect_first_bytes(bytes: &[u8], secret: &[u8; 32], cache: &ReplayCache, now: u64) -> Verdict {
+    match inspect_inner(bytes, secret, now) {
+        Verdict::Authentic(info) => {
+            if cache.insert_if_new(session_id_hash(&info)) { Verdict::Authentic(info) }
+            else { Verdict::Fallback }
+        }
+        other => other,
+    }
 }
 
 pub fn server_confirm(secret: &[u8; 32], session_id: &[u8; 32], server_x_pk: &[u8; 32]) -> [u8; 16] {
@@ -668,7 +688,7 @@ impl StealthServer {
                 None => return Err(StealthError::Length),
             }
         }
-        match inspect_first_bytes(&first, &self.secret, &self.cache, now_secs()) {
+        match inspect_first_bytes_for_server(&first, &self.secret, now_secs()) {
             Verdict::Authentic(info) => {
                 // The ServerHello must exist before the transcript hash, so the
                 // ephemeral share is generated first and reused for accept().
@@ -686,6 +706,12 @@ impl StealthServer {
                     Ok(v) => v,
                     Err(_) => return self.fallback(stream, first).await,
                 };
+                // Only a fully accepted handshake consumes the replay slot:
+                // a probe with a captured valid tag cannot burn it by forcing
+                // a decapsulation failure.
+                if !self.cache.insert_if_new(session_id_hash(&info)) {
+                    return self.fallback(stream, first).await;
+                }
                 stream.write_all(&reply).await?;
                 Ok((Some(AcceptedHandshake { info, accepted }), stream))
             }
@@ -866,6 +892,24 @@ mod tests {
             let ip: IpAddr = s.parse().unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED));
             assert!(!is_public_ip(ip), "{s} must not be a fallback target");
         }
+    }
+
+    #[test]
+    fn server_inspection_defers_replay_commit() {
+        let kp = KemKeypair::generate();
+        let c = cfg(SocketAddr::from(([127, 0, 0, 1], 1)));
+        let now = now_secs();
+        let (ch, _) = ok(build_client_hello(&kp.ek, &c, now));
+        let secret = stealth_key(&TEST_PSK);
+        // Without a cache argument the server path is pure: two calls both pass.
+        assert!(matches!(inspect_first_bytes_for_server(&ch, &secret, now), Verdict::Authentic(_)));
+        assert!(matches!(inspect_first_bytes_for_server(&ch, &secret, now), Verdict::Authentic(_)));
+        let info = match inspect_first_bytes_for_server(&ch, &secret, now) {
+            Verdict::Authentic(v) => v, Verdict::Fallback => panic!("authentic"),
+        };
+        let cache = ReplayCache::default();
+        assert!(cache.insert_if_new(session_id_hash(&info)));
+        assert!(!cache.insert_if_new(session_id_hash(&info)));
     }
 
     #[test]

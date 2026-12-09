@@ -1,4 +1,10 @@
-# Kestrel v1.1.4 — Technical Debt & Roadmap
+# Kestrel — Technical Debt & Roadmap
+
+> **v2.0.0 update:** audit items 24 (split LoC budget), 2 (rekey), 3 (transcript
+> binding + confirm), 4 (EK rotation), 5 (crypto hardening), 6/30 (Bloom replay
+> filter), 1/7 (audit package, SBOM, cosign), 35 (RNG errors, shellcheck) and
+> 33 (URI validation, deferred replay commit) are implemented. The v1.1.4
+> limitations below are historical and no longer apply where superseded.
 
 > **Note:** This project has undergone 4 independent AI-assisted security audits and extensive
 > combat testing. All `CRITICAL` and `HIGH` findings have been resolved in `v1.1.4`. A formal
