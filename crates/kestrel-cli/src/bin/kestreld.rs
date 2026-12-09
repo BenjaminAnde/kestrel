@@ -483,8 +483,14 @@ async fn main() {
                             Err(_) => None,
                         };
                         if let Some(ip) = adopted {
-                            // Leave `assigned` on the UDP owner: the UDP loop
-                            // re-primes reply routing from it after failback.
+                            // Reuse the existing address instead of reserving a
+                            // fresh one: repeated failovers must not drain the pool.
+                            if let Ok(mut m) = assigned_c.lock()
+                                && let Some(old_ip) = m.iter().find(|(_, v)| **v == old_cid).map(|(k, _)| *k)
+                            {
+                                m.remove(&old_ip);
+                                m.insert(old_ip, cid);
+                            }
                             a.add_host(IpAddr::V4(ip), cid);
                             a.add_host(IpAddr::V6(assign_v6(ip)), cid);
                             if let Err(e) = tun_route.add_routes(&[format!("{ip}/32")]) {
