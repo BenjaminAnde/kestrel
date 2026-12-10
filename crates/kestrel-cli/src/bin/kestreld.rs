@@ -449,7 +449,8 @@ async fn main() {
             while let Ok(Some(msg)) = tokio::time::timeout(PEER_TTL, rx.recv()).await {
                 if let TcpMsg::Migration(mcid, mseq, mct) = msg {
                     let mut mbuf = BytesMut::from(mct.as_slice());
-                    let maad = migrate_aad(mcid, mseq);
+                    let claimed_old = mct.get(..8).and_then(|v| v.try_into().ok()).map(u64::from_be_bytes).unwrap_or(0);
+                    let maad = migrate_aad(claimed_old, mcid, mseq);
                     let ok = match shared.lock() {
                         Ok(mut s) => s.open_raw(mseq, &maad, &mut mbuf).is_ok(),
                         Err(_) => false,
@@ -470,7 +471,11 @@ async fn main() {
                             _ => false,
                         };
                         let fresh = !stale;
-                        if !bound || !fresh {
+                        let shared_ip_peers = match t.lock().await.peers.read() {
+                            Ok(g) => g.values().filter(|p| Some(p.addr.ip()) == bound_addr).count(),
+                            Err(_) => break,
+                        };
+                        if !bound || !fresh || shared_ip_peers > 1 {
                             break;
                         }
                         let adopted = match assigned_c.lock() {
