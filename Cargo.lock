@@ -676,7 +676,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-cli"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "base64",
  "blake3",
@@ -695,7 +695,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-crypto"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "aes-gcm",
  "blake3",
@@ -711,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-stealth"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "blake3",
  "getrandom",
@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-transport"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "blake3",
  "bytes",
@@ -735,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-tun"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "bytes",
  "kestrel-crypto",

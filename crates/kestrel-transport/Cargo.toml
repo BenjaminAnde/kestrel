@@ -8,13 +8,13 @@ repository.workspace = true
 description.workspace = true
 
 [dev-dependencies]
-kestrel-tun = { version = "3.0.1", path = "../kestrel-tun" }
+kestrel-tun = { version = "3.0.2", path = "../kestrel-tun" }
 
 [dependencies]
 blake3 = "1"
 bytes = "1"
 getrandom = "0.4"
-kestrel-crypto = { version = "3.0.1", path = "../kestrel-crypto" }
-kestrel-stealth = { version = "3.0.1", path = "../kestrel-stealth" }
+kestrel-crypto = { version = "3.0.2", path = "../kestrel-crypto" }
+kestrel-stealth = { version = "3.0.2", path = "../kestrel-stealth" }
 socket2 = "0.6"
 tokio = { version = "1.54", features = ["net", "io-util", "sync", "time", "macros", "rt"] }

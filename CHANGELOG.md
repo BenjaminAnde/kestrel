@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v3.0.0
 
 ## [3.0.2] - 2026-12-10
 
-Post-audit hardening and data-plane optimization (not yet tagged).
+Second AUDIT2026 pass: P0 blockers and P1 hardening, plus data-plane optimization.
 
 ### Fixed
 
@@ -18,6 +18,18 @@ Post-audit hardening and data-plane optimization (not yet tagged).
 - **HIGH-07 residual:** a 2 s grace epoch (`OldEpoch`) retains the previous
   session and FEC receive keys so in-flight packets sealed before a rekey
   can still be opened.
+- **CRIT-01:** server-initiated rekey now advertises the old `hdr_key` hint.
+- **HIGH-01:** downlink FEC recovery uses the reconstructed packet sequence for
+  AEAD.
+- **HIGH-02:** IPv4 packets with IHL != 5 are rejected by `extract_addrs`.
+- **HIGH-03:** `auto_route` defaults to true; opt-out requires `--no-auto-route`.
+- **HIGH-04:** `sysctl -q` values are parsed before being saved for rollback.
+- **HIGH-05:** migration cannot adopt a peer behind a shared source IP, and
+  `migrate_aad` binds `old_cid`.
+- **HIGH-06:** Bloom replay filter uses independent word/bit indices (16 384 bits).
+- **MED-01…MED-08:** address-change confirmation, handshake timeouts, server
+  cleanup hook, `/32` + DNS rollback, server-IP-safe allocation, stale hint
+  cleanup, reconnect triggers and TCP/FEC memory limits.
 
 ### Changed
 

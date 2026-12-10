@@ -1,4 +1,4 @@
-# Kestrel v3.0.0 — Protocol Specification
+# Kestrel v3.0.2 — Protocol Specification
 
 ## 1. Scope and Conventions
 

@@ -24,6 +24,8 @@ jobs:
           toolchain: 1.100.0
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@bc2d2e71bd35c5549942babaa51a89c586b981d1 # v2.8.1
+      - name: rustfmt
+        run: cargo fmt --all -- --check
       - name: cargo test --workspace
         run: cargo test --workspace --locked
       - name: cargo clippy --workspace --all-targets
