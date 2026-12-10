@@ -1986,7 +1986,8 @@ impl ServerTransport {
         if let Ok(mut idx) = self.key_index.write() {
             idx.entry(key_hint(&new_key)).or_default().push(conn_id);
         }
-        prepend_hint(&mut datagram, &new_key);
+        // The header was masked with `hdr_key` (old epoch); advertise that hint.
+        prepend_hint(&mut datagram, &hdr_key);
         Ok(Some(vec![(self.socket.clone(), datagram.clone(), addr); 3]))
     }
 
@@ -2930,6 +2931,22 @@ mod tests {
         let mut old_buf = BytesMut::from(ct);
         assert!(ok(old.session.lock()).open_raw(seq, &aad, &mut old_buf).is_ok());
         assert_eq!(old_buf.as_ref(), b"oldp");
+    }
+
+    #[tokio::test]
+    async fn server_rekey_reaches_client() {
+        let (client_s, mut server_s, _) = pair();
+        let cid = 0x52u64;
+        let srv = ok(ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())));
+        let sa = ok(srv.socket().local_addr());
+        server_s.set_tx_seq(REKEY_THRESHOLD);
+        let mut cli = ok(ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), sa, sa, cid, client_s, None));
+        let ca = SocketAddr::from(([127, 0, 0, 1], cli.active_port()));
+        let _ = srv.register(cid, ca, server_s);
+        ok(srv.send(cid, b"x").await);
+        let want = *ok(ok(srv.session(cid).ok_or(TransportError::Length)).lock()).master_secret();
+        for _ in 0..12 { let _ = cli.recv_once().await; }
+        assert_eq!(*ok(cli.session.lock()).master_secret(), want);
     }
 
 }
