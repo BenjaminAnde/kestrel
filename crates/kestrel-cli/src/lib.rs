@@ -551,6 +551,13 @@ impl RouteGuard {
         Self { undo: Vec::new(), sysctl: Vec::new(), nft: false, nft_kill: false, stamp: None }
     }
 
+    fn parse_sysctl(out: Option<String>, default: &str) -> String {
+        out.and_then(|v| v.rsplit_once('=').map(|(_, x)| x.trim().to_string())).unwrap_or_else(|| default.into())
+    }
+    fn sysctl_value(key: &str, default: &str) -> String {
+        Self::parse_sysctl(Self::run(&["sysctl", "-q", key]).ok(), default)
+    }
+
     fn run(args: &[&str]) -> Result<String, String> {
         let out = Command::new(args[0]).args(&args[1..]).output().map_err(|e| e.to_string())?;
         if !out.status.success() {
@@ -590,7 +597,7 @@ impl RouteGuard {
         // Freeze IPv6 autoconfiguration so a more-specific RA route cannot
         // bypass the tunnel. Restored by Drop / panic undo.
         let key = format!("net.ipv6.conf.{dev}.accept_ra");
-        let old = Self::run(&["sysctl", "-q", &key]).unwrap_or_else(|_| "1".into());
+        let old = Self::sysctl_value(&key, "1");
         Self::run(&["sysctl", "-qw", &format!("{key}=0")])?;
         register_panic_undo(&sysctl_set(&key, &old));
         // SIGKILL/OOM cannot run Drop or a panic hook: an external watchdog
@@ -619,7 +626,7 @@ impl RouteGuard {
 
     pub fn apply_server(&mut self) -> Result<(), String> {
         for key in ["net.ipv4.ip_forward", "net.ipv6.conf.all.forwarding"] {
-            let old = Self::run(&["sysctl", "-q", key]).ok().and_then(|v| v.split('=').nth(1).map(|s| s.trim().to_string())).unwrap_or_else(|| "0".to_string());
+            let old = Self::sysctl_value(key, "0");
             Self::run(&["sysctl", "-qw", &format!("{key}=1")])?;
             register_panic_undo(&sysctl_set(key, &old));
             self.sysctl.push((key.to_string(), old));
@@ -731,6 +738,12 @@ mod tests {
         ] {
             assert_eq!(is_forbidden_dst(ip), want, "{ip}");
         }
+    }
+
+    #[test]
+    fn sysctl_value_parses_assignment() {
+        assert_eq!(RouteGuard::parse_sysctl(Some("net.ipv6.conf.wlan0.accept_ra = 1".into()), "0"), "1");
+        assert_eq!(RouteGuard::parse_sysctl(None, "1"), "1");
     }
 
     #[test]
