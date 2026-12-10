@@ -2175,10 +2175,7 @@ mod tests {
         let mut b = BytesMut::with_capacity(2048);
         let (n, from) = ok(srv.recv_from(&mut b).await);
         let raw = b.get(..n).unwrap_or_default();
-        let primary = match c.hopper.load(0).and_then(|s| s.local_addr().ok()) {
-            Some(v) => v,
-            None => panic!("primary"),
-        };
+        let primary = c.hopper.load(0).and_then(|s| s.local_addr().ok()).expect("primary");
         assert_eq!(from.port(), primary.port());
         let server = srv;
         let out = ok(server.handle_datagram(raw, from));
@@ -2224,10 +2221,7 @@ mod tests {
             client_s,
             None,
         ));
-        let c_addr = match c.hopper.active().and_then(|s| s.local_addr().ok()) {
-            Some(v) => v,
-            None => panic!("local addr"),
-        };
+        let c_addr = c.hopper.active().and_then(|s| s.local_addr().ok()).expect("local addr");
         let _ = srv.register(cid, c_addr, server_s);
         assert!(c.recv_once().await.is_none());
         ok(srv.send(cid, b"once!").await);
@@ -2308,34 +2302,22 @@ mod tests {
         let mut c = ok(ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), srv_addr, srv_addr, cid, client_s, None));
         c.set_verbose(true);
         c.set_hop_schedule(range, secret);
-        let c_addr = match c.hopper.active().and_then(|s| s.local_addr().ok()) {
-            Some(v) => v,
-            None => panic!("local"),
-        };
+        let c_addr = c.hopper.active().and_then(|s| s.local_addr().ok()).expect("local");
         let _ = srv.register(cid, c_addr, server_s);
         // Simulate a 60 s TCP fallback: the cached slot is long expired.
         c.hopper.slot = 0;
         c.hopper.active = 2; // a hop changed the active index during fallback
         c.server_udp = SocketAddr::new(srv_addr.ip(), derive_hop_port(&secret, 0, range));
         c.udp_session = Some(c.session.clone());
-        let probe_src = match c.hopper.load(0).and_then(|s| s.local_addr().ok()) {
-            Some(v) => v,
-            None => panic!("probe socket"),
-        };
+        let probe_src = c.hopper.load(0).and_then(|s| s.local_addr().ok()).expect("probe socket");
 
         ok(c.send_probes().await);
         assert_eq!(c.server_udp.port(), port);
         let mut buf = BytesMut::with_capacity(2048);
         let (n, from) = ok(srv.recv_from(&mut buf).await);
         assert_eq!(from.port(), probe_src.port());
-        let raw = match buf.get(..n).map(|v| v.to_vec()) {
-            Some(v) => v,
-            None => panic!("short"),
-        };
-        let hdr = match srv.check_probe(&raw) {
-            Some(v) => v,
-            None => panic!("probe rejected"),
-        };
+        let raw = buf.get(..n).map(|v| v.to_vec()).expect("short");
+        let hdr = srv.check_probe(&raw).expect("probe rejected");
         ok(srv.reply_probe(hdr, from).await);
         for _ in 0..8 {
             if c.udp_session.is_none() {
@@ -2471,14 +2453,8 @@ mod tests {
                 fec = Some(f);
             }
         }
-        let f = match fec {
-            Some(v) => v,
-            None => panic!("no fec"),
-        };
-        let h = match parse_header(&f) {
-            Some(v) => v,
-            None => panic!("fec header"),
-        };
+        let f = fec.expect("no fec");
+        let h = parse_header(&f).expect("fec header");
         let body = f.get(HEADER_LEN..).unwrap_or_default();
         let mut lens = [0u16; FEC_GROUP];
         for (i, l) in lens.iter_mut().enumerate() {
@@ -2521,10 +2497,7 @@ mod tests {
         ok(c.send(b"legit").await);
         let mut buf = BytesMut::with_capacity(2048);
         let (n, from) = ok(srv.recv_from(&mut buf).await);
-        let raw = match buf.get(..n).map(|v| v.to_vec()) {
-            Some(v) => v,
-            None => panic!("short"),
-        };
+        let raw = buf.get(..n).map(|v| v.to_vec()).expect("short");
         assert!(ok(srv.handle_datagram(&raw, from)).is_some());
         let fake: SocketAddr = "127.0.0.1:54321".parse().unwrap_or_else(|_| unreachable!());
         let before = srv.addr_of(cid);
@@ -2600,10 +2573,7 @@ mod tests {
         ok(nat_sock.send_to(&wire, srv_addr).await);
         let mut buf = BytesMut::with_capacity(2048);
         let (n, from) = ok(srv.recv_from(&mut buf).await);
-        let raw = match buf.get(..n).map(|v| v.to_vec()) {
-            Some(v) => v,
-            None => panic!("short"),
-        };
+        let raw = buf.get(..n).map(|v| v.to_vec()).expect("short");
         let out = ok(srv.handle_datagram(&raw, from));
         match out {
             Some((id, addr, plain)) => {
@@ -2757,10 +2727,7 @@ mod tests {
         let mut buf = BytesMut::with_capacity(2048);
         let g = srv.lock().await;
         let (n, from) = ok(ok(tokio::time::timeout(Duration::from_secs(2), g.recv_from(&mut buf)).await));
-        let raw = match buf.get(..n).map(|v| v.to_vec()) {
-            Some(v) => v,
-            None => panic!("short"),
-        };
+        let raw = buf.get(..n).map(|v| v.to_vec()).expect("short");
         if let Some(out) = ok(g.handle_datagram(&raw, from)) {
             assert_eq!(out.2, b"after");
         }
@@ -2812,10 +2779,7 @@ mod tests {
             None => panic!("bad header"),
         };
         let out = ok(c.process_payload(hdr, p, false).await);
-        let out = match out {
-            Some(v) => v,
-            None => panic!("no plaintext"),
-        };
+        let out = out.expect("no plaintext");
         assert_eq!(out.get(..2), Some(&[0x45, 0x00][..]));
         assert_eq!(out.as_slice(), &payload);
     }
