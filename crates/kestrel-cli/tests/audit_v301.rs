@@ -80,3 +80,13 @@ fn acl_cgnat_canary_blocked() {
     assert!(is_forbidden_dst(IpAddr::V6(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1))));
     assert!(!is_forbidden_dst(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))));
 }
+
+#[test]
+fn ipv4_options_spoof_rejected() {
+    let mut p = vec![0x46, 0, 0, 24, 0, 0, 0, 0, 64, 1, 0, 0];
+    p.extend_from_slice(&[10, 0, 0, 2]); // fake source in options
+    p.extend_from_slice(&[10, 0, 0, 3]); // real source
+    p.extend_from_slice(&[169, 254, 169, 254]); // real forbidden dst
+    assert!(kestrel_tun::extract_addrs(&p).is_none());
+    assert!(!kestrel_cli::blocked_packet(&p)); // caller drops unparsable packets
+}

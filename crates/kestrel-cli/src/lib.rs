@@ -59,12 +59,7 @@ pub fn is_forbidden_dst(ip: IpAddr) -> bool {
 }
 
 pub fn blocked_packet(p: &[u8]) -> bool {
-    let dst = match p.first().copied().unwrap_or(0) >> 4 {
-        4 => p.get(16..20).and_then(|v| <[u8; 4]>::try_from(v).ok()).map(|v| IpAddr::V4(Ipv4Addr::from(v))),
-        6 => p.get(24..40).and_then(|v| <[u8; 16]>::try_from(v).ok()).map(|v| IpAddr::V6(Ipv6Addr::from(v))),
-        _ => None,
-    };
-    dst.map(is_forbidden_dst).unwrap_or(false)
+    kestrel_tun::extract_addrs(p).is_some_and(|(_, dst)| is_forbidden_dst(dst))
 }
 
 type UsedIps = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<Ipv4Addr, u64>>>;

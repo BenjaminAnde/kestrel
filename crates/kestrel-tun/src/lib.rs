@@ -389,19 +389,12 @@ fn read_v6(s: &[u8], at: usize) -> Option<Ipv6Addr> {
 
 /// Extract (src, dst) from an IPv4 or IPv6 packet, zero-panic.
 pub fn extract_addrs(packet: &[u8]) -> Option<(IpAddr, IpAddr)> {
-    let ver = packet.first().copied()? >> 4;
-    if ver == 4 {
-        if packet.len() < 20 {
-            return None;
-        }
-        Some((IpAddr::V4(read_v4(packet, 12)?), IpAddr::V4(read_v4(packet, 16)?)))
-    } else if ver == 6 {
-        if packet.len() < 40 {
-            return None;
-        }
-        Some((IpAddr::V6(read_v6(packet, 8)?), IpAddr::V6(read_v6(packet, 24)?)))
-    } else {
-        None
+    let first = *packet.first()?;
+    match first >> 4 {
+        // IPv4 options would shift source/destination past the ACL's fixed offsets.
+        4 if first & 0x0F == 5 && packet.len() >= 20 => Some((IpAddr::V4(read_v4(packet, 12)?), IpAddr::V4(read_v4(packet, 16)?))),
+        6 if packet.len() >= 40 => Some((IpAddr::V6(read_v6(packet, 8)?), IpAddr::V6(read_v6(packet, 24)?))),
+        _ => None,
     }
 }
 
