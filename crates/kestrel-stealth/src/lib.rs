@@ -476,23 +476,21 @@ impl ReplayFilter {
     fn positions(hash: &[u8; 32]) -> [usize; BLOOM_HASHES] {
         let mut out = [0usize; BLOOM_HASHES];
         for (i, p) in out.iter_mut().enumerate() {
-            let off = i * 4;
-            let word =
-                u32::from_be_bytes([hash.get(off).copied().unwrap_or(0), hash.get(off + 1).copied().unwrap_or(0), hash.get(off + 2).copied().unwrap_or(0), hash.get(off + 3).copied().unwrap_or(0)])
-                    as usize;
-            *p = word % BLOOM_WORDS;
+            let off = i * 8;
+            let word = u32::from_be_bytes(hash.get(off..off + 4).and_then(|v| v.try_into().ok()).unwrap_or([0; 4])) as usize % BLOOM_WORDS;
+            *p = word * 64 + (hash.get(off + 4).copied().unwrap_or(0) as usize & 63);
         }
         out
     }
 
     fn seen_in(&self, generation: usize, pos: &[usize; BLOOM_HASHES]) -> bool {
-        pos.iter().all(|p| self.words.get(generation * BLOOM_WORDS + p).map(|w| w.load(Ordering::Acquire) & (1u64 << (p & 63)) != 0).unwrap_or(false))
+        pos.iter().all(|p| self.words.get(generation * BLOOM_WORDS + p / 64).map(|w| w.load(Ordering::Acquire) & (1u64 << (p % 64)) != 0).unwrap_or(false))
     }
 
     fn insert_in(&self, generation: usize, pos: &[usize; BLOOM_HASHES]) {
         for p in pos {
-            if let Some(w) = self.words.get(generation * BLOOM_WORDS + p) {
-                w.fetch_or(1u64 << (p & 63), Ordering::AcqRel);
+            if let Some(w) = self.words.get(generation * BLOOM_WORDS + p / 64) {
+                w.fetch_or(1u64 << (p % 64), Ordering::AcqRel);
             }
         }
     }
@@ -1255,4 +1253,16 @@ mod tests {
         assert!(!got);
         assert_eq!(ok(mock.await), probe.len()); // the decoy really received all probe bytes
     }
+    #[test]
+    fn bloom_uses_full_bit_space() {
+        let seen: std::collections::HashSet<usize> = (0..16_384u32)
+            .flat_map(|i| ReplayFilter::positions(blake3::hash(&i.to_be_bytes()).as_bytes()))
+            .collect();
+        assert!(seen.len() > 16_000, "only {} bits reachable", seen.len());
+        let f = ReplayFilter::default();
+        for i in 0..1_000u32 { assert!(f.insert_if_new(*blake3::hash(&i.to_be_bytes()).as_bytes())); }
+        let fp = (1_000..2_000u32).filter(|i| f.seen(*blake3::hash(&i.to_be_bytes()).as_bytes())).count();
+        assert!(fp < 10, "fp={fp}");
+    }
+
 }
