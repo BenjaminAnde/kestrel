@@ -125,9 +125,11 @@ sudo kestrel --uri 'kestrel://<ek>:<psk>@<vps-ip>:58321?sni=cloudflare.com#kestr
 # or: sudo kestrel --config client.toml --auto-route
 ```
 
-`--auto-route` installs split routes (`0.0.0.0/1`, `128.0.0.0/1`, `::/1`,
-`8000::/1`) plus an exception for the server address, and rolls everything back
-on exit — including `SIGINT` and `SIGTERM`. See `server.toml.example` and `client.toml.example`.
+The kill-switch is **on by default**: config files without `auto_route` still
+install split routes (`0.0.0.0/1`, `128.0.0.0/1`, `::/1`, `8000::/1`), pin DNS and
+roll everything back on exit. `--auto-route` is accepted for CLI/URI users; the
+only opt-out is explicit `--no-auto-route`, which prints a leak warning. See
+`server.toml.example` and `client.toml.example`.
 
 ## Build and Verify
 

@@ -169,7 +169,7 @@ pub struct ClientConfig {
     pub assign_ip_from_server: bool,
     #[serde(default)]
     pub udp_port_range: Option<[u16; 2]>,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub auto_route: bool,
 }
 
@@ -225,6 +225,9 @@ pub fn validate_server(c: &ServerConfig) -> Result<(), ConfigError> {
 }
 
 pub fn validate_client(c: &ClientConfig) -> Result<(), ConfigError> {
+    if !c.auto_route {
+        return Err(ConfigError::Format("auto_route=false disables the kill-switch; use --no-auto-route".into()));
+    }
     if !c.assign_ip_from_server {
         return Err(ConfigError::Format("assign_ip_from_server=false is unsupported".into()));
     }
@@ -234,6 +237,8 @@ pub fn validate_client(c: &ClientConfig) -> Result<(), ConfigError> {
     }
     validate_common(&c.tun_ip, &c.stealth_psk, &c.allowed_ips)
 }
+
+fn default_true() -> bool { true }
 
 fn check_config_mode(path: &str) -> Result<(), ConfigError> {
     #[cfg(unix)]
@@ -726,6 +731,15 @@ mod tests {
         ] {
             assert_eq!(is_forbidden_dst(ip), want, "{ip}");
         }
+    }
+
+    #[test]
+    fn auto_route_default_and_opt_out() {
+        assert!(default_true());
+        let mut c = err(ConnectionUri::parse(&err(genkey("1.2.3.4", 58_321, "cloudflare.com")).uri)).into_client_config("1.1.1.1:443");
+        err(validate_client(&c));
+        c.auto_route = false;
+        assert!(validate_client(&c).is_err());
     }
 
     #[test]

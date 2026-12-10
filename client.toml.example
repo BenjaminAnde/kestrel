@@ -9,5 +9,5 @@ assign_ip_from_server = true
 allowed_ips = ["0.0.0.0/0", "::/0"]
 brutal_mbps = 200
 udp_port_range = [30000, 40000]        # must match server range
-auto_route = true                      # split routes + kill-switch rollback
+auto_route = true                      # mandatory by default; omit = kill-switch still on
 fallback_addr = "cloudflare.com:443"

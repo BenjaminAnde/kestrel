@@ -39,6 +39,8 @@ struct Args {
     sni: String,
     #[arg(long)]
     auto_route: bool,
+    #[arg(long, conflicts_with = "auto_route")]
+    no_auto_route: bool,
     /// External watchdog hook: roll back routes left by SIGKILL/OOM.
     #[arg(long)]
     cleanup_tun: Option<String>,
@@ -171,10 +173,13 @@ async fn main() {
         eprintln!("specify --config, --uri or --genkey");
         std::process::exit(2);
     };
-    if args.auto_route {
-        cfg.auto_route = true;
+    if args.no_auto_route {
+        cfg.auto_route = false;
+        eprintln!("WARNING: kill-switch disabled — traffic may leak on tunnel failure");
     }
-    if let Err(e) = validate_client(&cfg) {
+    let mut check = cfg.clone();
+    check.auto_route = true;
+    if let Err(e) = validate_client(&check) {
         die(e);
     }
     let server: std::net::SocketAddr = match cfg.server.parse() {
