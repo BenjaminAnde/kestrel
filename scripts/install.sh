@@ -142,6 +142,7 @@ Type=simple
 User=root
 Group=root
 ExecStart=${PREFIX}/bin/kestreld --config ${CONF_DIR}/server.toml
+ExecStopPost=${PREFIX}/bin/kestreld --cleanup
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
