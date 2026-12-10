@@ -1296,11 +1296,12 @@ impl ClientTransport {
                 Ok(v) => v,
                 Err(_) => return Ok(None),
             };
-            owned = match self.fec_dec.on_fec(hdr.seq, lens, &xor) {
-                Some((_, v)) => v,
+            let (recovered_seq, v) = match self.fec_dec.on_fec(hdr.seq, lens, &xor) {
+                Some(pair) => pair,
                 None => return Ok(None),
             };
-            (hdr.seq, owned.as_slice())
+            owned = v;
+            (recovered_seq, owned.as_slice())
         } else {
             match self.fec_dec.on_data(hdr.seq, payload) {
                 Some((s, v)) => {
@@ -2133,45 +2134,27 @@ mod tests {
         out
     }
 
-    #[test]
-    fn fec_recovers_one_lost_packet() {
+    #[tokio::test]
+    async fn fec_recovers_one_lost_packet() {
+        let (client_s, mut server_s, _) = pair();
+        let cid = 9u64;
+        let mut cli = ok(ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), "127.0.0.1:1".parse().unwrap_or_else(|_| unreachable!()), "127.0.0.1:1".parse().unwrap_or_else(|_| unreachable!()), cid, client_s, None));
         let mut enc = FecEncoder::default();
-        let mut dec = FecDecoder::default();
-        let mut fec = None;
-        let packets: Vec<Vec<u8>> = (0..8u64).map(|i| vec![i as u8; 200 + i as usize]).collect();
-        for (i, p) in packets.iter().enumerate() {
-            if let Some(f) = enc.push(i as u64, p) {
-                fec = Some(f);
-            }
+        let mut fec = Vec::new();
+        for i in 0..8u64 {
+            let mut b = alloc(4);
+            if let Some(p) = b.get_mut(HEADROOM..) { p.copy_from_slice(&[i as u8; 4]); }
+            let seq = ok(server_s.seal(&data_aad(UdpHeader { flags: 0, conn_id: cid, seq: i }), &mut b));
+            let ct = b.get(HEADROOM..).unwrap_or_default();
+            if i != 3 { let _ = cli.fec_dec.on_data(seq, ct); }
+            if let Some(f) = enc.push(seq, ct) { fec = f; }
         }
-        let f = match fec {
-            Some(v) => v,
-            None => panic!("no fec"),
-        };
-        let hdr = match parse_header(&f) {
-            Some(v) => v,
-            None => panic!("bad fec header"),
-        };
-        let body = f.get(HEADER_LEN..).unwrap_or_default();
-        let mut lens = [0u16; FEC_GROUP];
-        for (i, l) in lens.iter_mut().enumerate() {
-            *l = u16_at(body, i * 2).unwrap_or(0);
-        }
-        let xor = body.get(16..).unwrap_or_default();
-        for i in 0..8 {
-            if i == 3 {
-                continue;
-            }
-            let _ = dec.on_data(i as u64, packets.get(i).unwrap_or(&vec![]));
-        }
-        let rec = dec.on_fec(hdr.seq, lens, xor);
-        match rec {
-            Some((seq, p)) => {
-                assert_eq!(seq, 3);
-                assert_eq!(p, *packets.get(3).unwrap_or(&vec![]));
-            }
-            None => panic!("recovery failed"),
-        }
+        let hdr = UdpHeader { flags: FLAG_FEC, conn_id: cid, seq: 0 };
+        let km = ok(KeyMaterial::new(server_s.master_secret(), false));
+        let raw = fec.get(HEADER_LEN..).unwrap_or_default();
+        let lens = ok(parse_lens(raw, 0));
+        let sealed = ok(seal_fec(&km.fec_tx, &km.salt_tx, hdr, &lens, raw.get(16..).unwrap_or_default()));
+        assert_eq!(ok(cli.process_payload(hdr, sealed.get(HEADER_LEN..).unwrap_or_default(), false).await), Some(vec![3u8; 4]));
     }
 
     #[tokio::test]
