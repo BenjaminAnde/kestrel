@@ -238,7 +238,9 @@ pub fn validate_client(c: &ClientConfig) -> Result<(), ConfigError> {
     validate_common(&c.tun_ip, &c.stealth_psk, &c.allowed_ips)
 }
 
-fn default_true() -> bool { true }
+fn default_true() -> bool {
+    true
+}
 
 fn check_config_mode(path: &str) -> Result<(), ConfigError> {
     #[cfg(unix)]
@@ -260,8 +262,12 @@ fn load<T: serde::de::DeserializeOwned>(path: &str, validate: fn(&T) -> Result<(
     Ok(c)
 }
 
-pub fn load_server(path: &str) -> Result<ServerConfig, ConfigError> { load(path, validate_server) }
-pub fn load_client(path: &str) -> Result<ClientConfig, ConfigError> { load(path, validate_client) }
+pub fn load_server(path: &str) -> Result<ServerConfig, ConfigError> {
+    load(path, validate_server)
+}
+pub fn load_client(path: &str) -> Result<ClientConfig, ConfigError> {
+    load(path, validate_client)
+}
 
 pub struct KeyMaterial {
     pub seed_hex: String,
@@ -524,8 +530,12 @@ pub struct RouteGuard {
     stamp: Option<String>,
 }
 
-fn sysctl_set(k: &str, v: &str) -> Vec<String> { vec!["sysctl".into(), "-qw".into(), format!("{k}={v}")] }
-fn nft_del(t: &str) -> Vec<String> { vec!["nft".into(), "delete".into(), "table".into(), "inet".into(), t.into()] }
+fn sysctl_set(k: &str, v: &str) -> Vec<String> {
+    vec!["sysctl".into(), "-qw".into(), format!("{k}={v}")]
+}
+fn nft_del(t: &str) -> Vec<String> {
+    vec!["nft".into(), "delete".into(), "table".into(), "inet".into(), t.into()]
+}
 
 pub fn nft_apply(cfg: &str) -> Result<(), String> {
     let mut child = Command::new("nft").args(["-f", "-"]).stdin(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
@@ -605,6 +615,7 @@ impl RouteGuard {
         let _ = std::fs::create_dir_all("/run/kestrel");
         let stamp = format!("/run/kestrel/{tun}.accept_ra");
         let _ = std::fs::write(&stamp, format!("{key}={old}\n"));
+        let _ = std::fs::write(format!("/run/kestrel/{tun}.state"), format!("server={server_ip}\n"));
         self.stamp = Some(stamp);
         self.sysctl.push((key, old));
         // Kill-switch: only loopback, the tunnel and the server may leave.
@@ -625,12 +636,15 @@ impl RouteGuard {
     }
 
     pub fn apply_server(&mut self) -> Result<(), String> {
+        let mut snap = String::new();
         for key in ["net.ipv4.ip_forward", "net.ipv6.conf.all.forwarding"] {
             let old = Self::sysctl_value(key, "0");
             Self::run(&["sysctl", "-qw", &format!("{key}=1")])?;
             register_panic_undo(&sysctl_set(key, &old));
+            snap.push_str(&format!("{key}={old}\n"));
             self.sysctl.push((key.to_string(), old));
         }
+        let _ = std::fs::write("/run/kestrel/server.forwarding", snap);
         let dev = Self::default_dev().ok_or("no default device")?;
         let cfg = format!("table inet kestrel_nat {{\n  chain postrouting {{\n    type nat hook postrouting priority 100 ;\n    oifname \"{}\" masquerade\n  }}\n}}\n", dev);
         nft_apply(&cfg).map_err(|_| "nft kestrel_nat failed".to_string())?;
@@ -651,17 +665,24 @@ pub fn reconnect_backoff(current: Duration) -> Duration {
 }
 
 pub fn cleanup_kill_switch(tun: &str) {
-    let routes = vec![
-        vec!["ip", "route", "del", "0.0.0.0/1", "dev", tun],
-        vec!["ip", "route", "del", "128.0.0.0/1", "dev", tun],
-        vec!["ip", "-6", "route", "del", "::/1", "dev", tun],
-        vec!["ip", "-6", "route", "del", "8000::/1", "dev", tun],
+    let routes: [&[&str]; 4] = [
+        &["ip", "route", "del", "0.0.0.0/1", "dev", tun],
+        &["ip", "route", "del", "128.0.0.0/1", "dev", tun],
+        &["ip", "-6", "route", "del", "::/1", "dev", tun],
+        &["ip", "-6", "route", "del", "8000::/1", "dev", tun],
     ];
     for args in routes {
         let _ = Command::new(args[0]).args(&args[1..]).status();
     }
     let _ = Command::new("nft").args(["delete", "table", "inet", "kestrel_kill"]).status();
     let stamp = format!("/run/kestrel/{tun}.accept_ra");
+    if let Ok(state) = std::fs::read_to_string(format!("/run/kestrel/{tun}.state")) {
+        if let Some(ip) = state.trim().strip_prefix("server=") {
+            let _ = Command::new("ip").args(["route", "del", &format!("{ip}/32")]).status();
+        }
+        let _ = Command::new("resolvectl").args(["revert", tun]).status();
+        let _ = std::fs::remove_file(format!("/run/kestrel/{tun}.state"));
+    }
     if let Ok(kv) = std::fs::read_to_string(&stamp) {
         let _ = Command::new("sysctl").args(["-qw", kv.trim()]).status();
         let _ = std::fs::remove_file(&stamp);

@@ -144,72 +144,51 @@ pub fn seal(cipher: &Cipher, salt: &[u8; 16], seq: u64, aad: &[u8], buf: &mut By
     Ok(())
 }
 
-/// In-place open for buffers whose ciphertext starts at index 0.
-pub fn open0(cipher: &Cipher, salt: &[u8; 16], seq: u64, aad: &[u8], buf: &mut BytesMut) -> Result<(), CryptoError> {
-    if buf.len() < TAG_LEN {
+/// In-place open with ciphertext starting at `off`; tag bytes are stripped on success.
+fn open_at(cipher: &Cipher, salt: &[u8; 16], seq: u64, aad: &[u8], buf: &mut BytesMut, off: usize) -> Result<(), CryptoError> {
+    if buf.len() < off + TAG_LEN {
         return Err(CryptoError::Length);
     }
     let split = buf.len() - TAG_LEN;
-    let mut tag_bytes = [0u8; TAG_LEN];
+    let mut tag = [0u8; TAG_LEN];
     match buf.get(split..) {
-        Some(v) => tag_bytes.copy_from_slice(v),
-        None => return Err(CryptoError::Length),
-    }
-    buf.truncate(split);
-    let ok = match &cipher.alg {
-        CipherAlg::Aes(c) => {
-            let n = aes_nonce(salt, seq);
-            let nonce = aes_gcm::Nonce::try_from(&n[..]).map_err(|_| CryptoError::Aead)?;
-            let tag = aes_gcm::Tag::try_from(&tag_bytes[..]).map_err(|_| CryptoError::Aead)?;
-            c.decrypt_inout_detached(&nonce, aad, InOutBuf::from(buf.as_mut()), &tag).is_ok()
-        }
-        CipherAlg::ChaCha(c) => {
-            let n = chacha_nonce(salt, seq);
-            let nonce = XNonce::try_from(&n[..]).map_err(|_| CryptoError::Aead)?;
-            let tag = chacha20poly1305::Tag::try_from(&tag_bytes[..]).map_err(|_| CryptoError::Aead)?;
-            c.decrypt_inout_detached(&nonce, aad, InOutBuf::from(buf.as_mut()), &tag).is_ok()
-        }
-    };
-    if !ok {
-        return Err(CryptoError::Aead);
-    }
-    Ok(())
-}
-
-/// In-place open: tag stripped, plaintext left at HEADROOM. Zero-panic on short buffers.
-pub fn open(cipher: &Cipher, salt: &[u8; 16], seq: u64, aad: &[u8], buf: &mut BytesMut) -> Result<(), CryptoError> {
-    if buf.len() < HEADROOM + TAG_LEN {
-        return Err(CryptoError::Length);
-    }
-    let split = buf.len() - TAG_LEN;
-    let mut tag_bytes = [0u8; TAG_LEN];
-    match buf.get(split..) {
-        Some(t) => tag_bytes.copy_from_slice(t),
+        Some(v) => tag.copy_from_slice(v),
         None => return Err(CryptoError::Length),
     }
     {
-        let (_, body) = buf.split_at_mut(HEADROOM);
-        let ct = match body.get_mut(..split - HEADROOM) {
+        let (_, body) = buf.split_at_mut(off);
+        let ct = match body.get_mut(..split - off) {
             Some(v) => v,
             None => return Err(CryptoError::Length),
         };
-        match &cipher.alg {
+        let ok = match &cipher.alg {
             CipherAlg::Aes(c) => {
                 let n = aes_nonce(salt, seq);
                 let nonce = aes_gcm::Nonce::try_from(&n[..]).map_err(|_| CryptoError::Aead)?;
-                let tag = aes_gcm::Tag::try_from(&tag_bytes[..]).map_err(|_| CryptoError::Aead)?;
-                c.decrypt_inout_detached(&nonce, aad, InOutBuf::from(ct), &tag).map_err(|_| CryptoError::Aead)?;
+                c.decrypt_inout_detached(&nonce, aad, InOutBuf::from(ct), &aes_gcm::Tag::try_from(&tag[..]).map_err(|_| CryptoError::Aead)?).is_ok()
             }
             CipherAlg::ChaCha(c) => {
                 let n = chacha_nonce(salt, seq);
                 let nonce = XNonce::try_from(&n[..]).map_err(|_| CryptoError::Aead)?;
-                let tag = chacha20poly1305::Tag::try_from(&tag_bytes[..]).map_err(|_| CryptoError::Aead)?;
-                c.decrypt_inout_detached(&nonce, aad, InOutBuf::from(ct), &tag).map_err(|_| CryptoError::Aead)?;
+                c.decrypt_inout_detached(&nonce, aad, InOutBuf::from(ct), &chacha20poly1305::Tag::try_from(&tag[..]).map_err(|_| CryptoError::Aead)?).is_ok()
             }
+        };
+        if !ok {
+            return Err(CryptoError::Aead);
         }
     }
     buf.truncate(split);
     Ok(())
+}
+
+/// In-place open for buffers whose ciphertext starts at index 0.
+pub fn open0(cipher: &Cipher, salt: &[u8; 16], seq: u64, aad: &[u8], buf: &mut BytesMut) -> Result<(), CryptoError> {
+    open_at(cipher, salt, seq, aad, buf, 0)
+}
+
+/// In-place open: tag stripped, plaintext left at HEADROOM. Zero-panic on short buffers.
+pub fn open(cipher: &Cipher, salt: &[u8; 16], seq: u64, aad: &[u8], buf: &mut BytesMut) -> Result<(), CryptoError> {
+    open_at(cipher, salt, seq, aad, buf, HEADROOM)
 }
 
 /// Sliding anti-replay bitmap, 8192 packets with lazy word shifting.

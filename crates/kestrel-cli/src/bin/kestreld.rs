@@ -45,6 +45,8 @@ impl Drop for NftGuard {
 
 #[derive(Parser)]
 struct Args {
+    #[arg(long)]
+    cleanup: bool,
     #[arg(long, default_value = "server.toml")]
     config: String,
     #[arg(long)]
@@ -74,6 +76,9 @@ fn assign_v6(ip: Ipv4Addr) -> Ipv6Addr {
 fn alloc_ip(base: Ipv4Addr, used: &HashMap<Ipv4Addr, u64>) -> Option<Ipv4Addr> {
     let oct = base.octets();
     for last in 2u8..=254 {
+        if last == oct[3] {
+            continue;
+        }
         let ip = Ipv4Addr::new(oct[0], oct[1], oct[2], last);
         if !used.contains_key(&ip) {
             return Some(ip);
@@ -85,7 +90,17 @@ fn alloc_ip(base: Ipv4Addr, used: &HashMap<Ipv4Addr, u64>) -> Option<Ipv4Addr> {
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
     let args = Args::parse();
-    let verbose = args.verbose;
+    if args.cleanup {
+        let _ = Command::new("nft").args(["delete", "table", "inet", "kestrel_nat"]).status();
+        if let Ok(v) = std::fs::read_to_string("/run/kestrel/server.forwarding") {
+            for line in v.lines() {
+                let _ = Command::new("sysctl").args(["-qw", line]).status();
+            }
+            let _ = std::fs::remove_file("/run/kestrel/server.forwarding");
+        }
+        return;
+    }
+    let _verbose = args.verbose;
     kestrel_cli::install_panic_hook("kestreld");
 
     let mut cfg = match load_server(&args.config) {
@@ -429,11 +444,7 @@ async fn main() {
                 return;
             }
 
-            let tag = cid_tag(cid);
-            eprintln!("peer {tag} connected");
-            if verbose {
-                eprintln!("peer {tag} assigned {ip}");
-            }
+            let _ = cid_tag(cid);
 
             let shared = match t.lock().await.session(cid) {
                 Some(v) => v,

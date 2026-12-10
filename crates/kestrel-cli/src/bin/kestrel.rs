@@ -2,7 +2,7 @@
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use clap::Parser;
@@ -61,7 +61,7 @@ async fn establish(
     cfg: &ClientConfig,
     verbose: bool,
 ) -> Result<(ClientTransport, Ipv4Addr, std::net::Ipv6Addr), String> {
-    let mut stream = TcpStream::connect(server).await.map_err(|e| e.to_string())?;
+    let mut stream = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(server)).await.map_err(|_| "TCP connect timeout".to_string())?.map_err(|e| e.to_string())?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
     let (ch, offer) = build_client_hello(ek, scfg, now).map_err(|e| format!("{e:?}"))?;
     stream.write_all(&ch).await.map_err(|e| e.to_string())?;
@@ -327,15 +327,15 @@ async fn main() {
         Err(e) => die(e),
     };
     eprintln!("kestrel connected to {server} (peer {})", cid_tag(cid));
-    if args.verbose {
-        eprintln!("assigned tunnel ip {tunnel_ip}");
-    }
     let mut term = signal(SignalKind::terminate()).ok();
+    let mut usr1 = signal(SignalKind::user_defined1()).ok();
+    let mut severe_since: Option<Instant> = None;
     let mut crypto_errs = 0u32;
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = terminated(&mut term) => break,
+            _ = terminated(&mut usr1) => reconnect(&transport, server, &ek, &scfg, &cfg, &tun, verbose).await,
             Some(p) = rx.recv() => {
                 let mut t = transport.lock().await;
                 // EPERM backoff may sleep up to ~6 s; a 2 s timeout cut it off
@@ -366,7 +366,6 @@ async fn main() {
                         if verbose { eprintln!("[CLI] main loop: Pong applied, failback_done={}", t.failback_done()); }
                     }
                     Ok(RecvEvent::TcpDisconnected) => {
-                        eprintln!("kestrel: TCP_FALLBACK ended, reconnecting");
                         reconnect(&transport, server, &ek, &scfg, &cfg, &tun, verbose).await;
                     }
                     Ok(RecvEvent::Data(p)) => {
@@ -385,6 +384,15 @@ async fn main() {
             _ = tick.tick() => {
                 let mut t = transport.lock().await;
                 t.maybe_hop(Duration::from_millis(50));
+                if t.loss_ratio() > 0.90 {
+                    let since = *severe_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() > Duration::from_secs(30) {
+                        drop(t);
+                        reconnect(&transport, server, &ek, &scfg, &cfg, &tun, verbose).await;
+                        severe_since = None;
+                        continue;
+                    }
+                } else { severe_since = None; }
                 if (t.loss_ratio() > 0.20 || t.udp_blocked()) && !t.on_tcp() {
                     match tokio::time::timeout(Duration::from_secs(8), t.maybe_failover(&ek, &scfg)).await {
                         Ok(Ok(_)) => {}

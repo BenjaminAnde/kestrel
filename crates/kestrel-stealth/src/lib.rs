@@ -423,18 +423,26 @@ pub fn make_session_id(secret: &[u8; 32], now: u64, key_share: &[u8]) -> Result<
 }
 
 pub fn verify_session_id(secret: &[u8; 32], sid: &[u8; 32], key_share: &[u8], now: u64) -> bool {
-    let Some(ts_bytes) = sid.get(..8) else { return false; };
+    let Some(ts_bytes) = sid.get(..8) else {
+        return false;
+    };
     let ts = be_u64(ts_bytes);
     if ts.abs_diff(now) > WINDOW {
         return false;
     }
     let mut h = Hasher::new_keyed(secret);
-    let Some(prefix) = sid.get(..16) else { return false; };
+    let Some(prefix) = sid.get(..16) else {
+        return false;
+    };
     h.update(prefix);
     h.update(key_share);
     let tag = h.finalize();
-    let Some(expected) = tag.as_bytes().get(..16) else { return false; };
-    let Some(got) = sid.get(16..) else { return false; };
+    let Some(expected) = tag.as_bytes().get(..16) else {
+        return false;
+    };
+    let Some(got) = sid.get(16..) else {
+        return false;
+    };
     kestrel_crypto::ct_eq(expected, got)
 }
 
@@ -855,14 +863,11 @@ impl StealthServer {
                 let srv = server_offer();
                 let confirm = server_confirm(&self.secret, &info.session_id, &srv.x_pk);
                 let reply = build_server_hello(&srv.x_pk, &confirm, &info.session_id, &info.kem_ct);
-                let accepted = match server_accept(
-                    srv,
-                    &self.keys,
-                    HandshakeInput { ek_id: info.ek_id, client_x_pk: &info.x_pk, kem_ct: &info.kem_ct, client_hello: &first, server_hello: &reply, now },
-                ) {
-                    Ok(v) => v,
-                    Err(_) => return self.fallback(stream, first).await,
-                };
+                let accepted =
+                    match server_accept(srv, &self.keys, HandshakeInput { ek_id: info.ek_id, client_x_pk: &info.x_pk, kem_ct: &info.kem_ct, client_hello: &first, server_hello: &reply, now }) {
+                        Ok(v) => v,
+                        Err(_) => return self.fallback(stream, first).await,
+                    };
                 // Only a fully accepted handshake consumes the replay slot:
                 // a probe with a captured valid tag cannot burn it by forcing
                 // a decapsulation failure.
@@ -1255,14 +1260,13 @@ mod tests {
     }
     #[test]
     fn bloom_uses_full_bit_space() {
-        let seen: std::collections::HashSet<usize> = (0..16_384u32)
-            .flat_map(|i| ReplayFilter::positions(blake3::hash(&i.to_be_bytes()).as_bytes()))
-            .collect();
+        let seen: std::collections::HashSet<usize> = (0..16_384u32).flat_map(|i| ReplayFilter::positions(blake3::hash(&i.to_be_bytes()).as_bytes())).collect();
         assert!(seen.len() > 16_000, "only {} bits reachable", seen.len());
         let f = ReplayFilter::default();
-        for i in 0..1_000u32 { assert!(f.insert_if_new(*blake3::hash(&i.to_be_bytes()).as_bytes())); }
+        for i in 0..1_000u32 {
+            assert!(f.insert_if_new(*blake3::hash(&i.to_be_bytes()).as_bytes()));
+        }
         let fp = (1_000..2_000u32).filter(|i| f.seen(*blake3::hash(&i.to_be_bytes()).as_bytes())).count();
         assert!(fp < 10, "fp={fp}");
     }
-
 }

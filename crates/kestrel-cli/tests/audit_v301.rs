@@ -17,14 +17,7 @@ fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
 fn pair() -> (kestrel_crypto::Session, kestrel_crypto::Session) {
     let kp = KemKeypair::generate();
     let offer = ok(client_offer(&kp.ek));
-    let acc = ok(server_accept(server_offer(), &KemKeySet::new(kp), HandshakeInput {
-        ek_id: None,
-        client_x_pk: &offer.x_pk,
-        kem_ct: &offer.kem_ct,
-        client_hello: &[],
-        server_hello: &[],
-        now: 0,
-    }));
+    let acc = ok(server_accept(server_offer(), &KemKeySet::new(kp), HandshakeInput { ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct, client_hello: &[], server_hello: &[], now: 0 }));
     (ok(client_finish(offer, &acc.x_pk, &[], &[])), acc.session)
 }
 
@@ -32,14 +25,7 @@ fn pair() -> (kestrel_crypto::Session, kestrel_crypto::Session) {
 fn assign_invalid_ip_rejected() {
     let cid = 0xA5A5_1234_5678_9ABCu64;
     let good6 = Ipv6Addr::new(0xfd00, 0x6b65, 0x7374, 0, 0, 0, 0, 2);
-    for bad in [
-        Ipv4Addr::UNSPECIFIED,
-        Ipv4Addr::new(10, 0, 0, 1),
-        Ipv4Addr::new(100, 100, 100, 200),
-        Ipv4Addr::new(169, 254, 169, 254),
-        Ipv4Addr::new(192, 168, 1, 5),
-        Ipv4Addr::new(8, 8, 8, 8),
-    ] {
+    for bad in [Ipv4Addr::UNSPECIFIED, Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(100, 100, 100, 200), Ipv4Addr::new(169, 254, 169, 254), Ipv4Addr::new(192, 168, 1, 5), Ipv4Addr::new(8, 8, 8, 8)] {
         assert!(!valid_tunnel_ip(bad), "accepted {bad}");
         let (mut client, mut server) = pair();
         let frame = ok(make_assign_frame(&mut server, cid, bad, good6));
