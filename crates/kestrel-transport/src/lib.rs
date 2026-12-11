@@ -1314,12 +1314,33 @@ impl ClientTransport {
         Ok(Some(plain.to_vec()))
     }
 
+    /// An idle TCP fallback can return to UDP, but it is NOT a dead path:
+    /// reconnecting would replace conn_id/IP and break the server-side ACL.
+    pub fn tcp_fallback_expired(&self) -> bool {
+        if self.tcp_write.is_none() {
+            return false;
+        }
+        let idle = self.tcp_since.is_some_and(|t| t.elapsed() > Duration::from_secs(30));
+        let backoff = self.udp_quiet_until.saturating_duration_since(Instant::now()) > Duration::ZERO || self.last_eperm.is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+        idle && !backoff
+    }
+
+    /// Record a blocked UDP probe and keep the TCP fallback marked alive.
+    fn note_probe_blocked(&mut self) {
+        let now = Instant::now();
+        self.last_eperm = Some(now);
+        if self.tcp_write.is_some() {
+            self.tcp_since = Some(now);
+        }
+    }
+
     /// One bounded poll: releases the transport lock between idle cycles.
     pub async fn recv_once(&mut self) -> Option<Result<RecvEvent, TransportError>> {
-        if self.tcp_write.is_some() && self.tcp_since.is_some_and(|t| t.elapsed() > Duration::from_secs(30)) {
-            self.leave_tcp_fallback();
-            return Some(Ok(RecvEvent::TcpDisconnected));
-        }
+        // Probing lives in the dedicated prober task only. Calling send_probes()
+        // here held the transport mutex through the 3 s x 3 backoff sleeps and
+        // starved the uplink loop, so ICMP/FEC traffic timed out even while the
+        // TCP path was healthy. The idle timer is a return-to-UDP hint, not a
+        // reconnect or a reason to block the reader.
         if let Some(rx) = self.tcp_rx.as_mut() {
             match rx.try_recv() {
                 Ok(TcpMsg::Frame(fr)) => {
@@ -1550,6 +1571,7 @@ impl ClientTransport {
             prepend_hint(&mut probe, &self.hdr_key);
             if let Err(e) = self.send_udp_rebind(&probe, self.server_udp).await {
                 eprintln!("[CLI] probe send_to error: {:?}", e);
+                self.note_probe_blocked();
                 return Err(e);
             }
         }
@@ -2991,5 +3013,59 @@ mod tests {
         let idx = ok(st.key_index.read());
         assert!(!idx.contains_key(&old_hint), "stale hint still indexed");
         assert!(idx.contains_key(&new_hint));
+    }
+    #[tokio::test]
+    async fn udp_eperm_does_not_reconnect_while_tcp_alive() {
+        let (s, _, _) = pair();
+        let l = ok(tokio::net::TcpListener::bind("127.0.0.1:0").await);
+        let a = ok(l.local_addr());
+        let st = ok(TcpStream::connect(a).await);
+        let (_peer, _) = ok(l.accept().await);
+        let (r, w) = st.into_split();
+        let mut c = ok(ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), a, a, 7, s, None));
+        c.install_tcp_fallback(r, w);
+        c.tcp_since = Some(Instant::now() - Duration::from_secs(60));
+        c.note_probe_blocked();
+        assert!(!c.tcp_fallback_expired());
+    }
+
+    #[tokio::test]
+    async fn after_backoff_expires_udp_resumes_with_same_ip() {
+        let (s, _, _) = pair();
+        let l = ok(tokio::net::TcpListener::bind("127.0.0.1:0").await);
+        let a = ok(l.local_addr());
+        let st = ok(TcpStream::connect(a).await);
+        let (_peer, _) = ok(l.accept().await);
+        let (r, w) = st.into_split();
+        let mut c = ok(ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), a, a, 9, s, None));
+        c.install_tcp_fallback(r, w);
+        let cid = c.conn_id;
+        c.tcp_since = Some(Instant::now() - Duration::from_secs(60));
+        c.note_probe_blocked();
+        assert!(!c.tcp_fallback_expired()); // EPERM backoff still active
+        c.tcp_since = Some(Instant::now() - Duration::from_secs(60));
+        c.last_eperm = Some(Instant::now() - Duration::from_secs(10));
+        c.udp_quiet_until = Instant::now();
+        assert!(c.tcp_fallback_expired());
+        c.leave_tcp_fallback();
+        assert_eq!(c.conn_id, cid);
+    }
+    #[tokio::test]
+    async fn idle_tcp_fallback_does_not_emit_disconnect() {
+        let (s, _, _) = pair();
+        let l = ok(tokio::net::TcpListener::bind("127.0.0.1:0").await);
+        let a = ok(l.local_addr());
+        let st = ok(TcpStream::connect(a).await);
+        let (_p, _) = ok(l.accept().await);
+        let (r, w) = st.into_split();
+        let mut c = ok(ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), a, a, 11, s, None));
+        c.install_tcp_fallback(r, w);
+        c.tcp_since = Some(Instant::now() - Duration::from_secs(60));
+        c.udp_quiet_until = Instant::now();
+        c.last_eperm = Some(Instant::now() - Duration::from_secs(10));
+        assert!(c.tcp_fallback_expired());
+        let ev = tokio::time::timeout(Duration::from_millis(200), c.recv_once()).await.ok().flatten();
+        assert!(!matches!(ev, Some(Ok(RecvEvent::TcpDisconnected))));
+        assert!(c.on_tcp()); // TCP path stays alive until Pong
     }
 }
