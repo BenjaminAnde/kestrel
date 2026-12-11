@@ -30,6 +30,11 @@ const BLOOM_WORDS: usize = 16_384 / 64;
 const BLOOM_HASHES: usize = 4;
 const CACHE_TTL: Duration = Duration::from_secs(90);
 const GEN_DURATION: Duration = Duration::from_secs(45);
+/// Maximum insertions into one 45 s generation. Beyond this the false-positive
+/// rate grows past 2% and would relay every authentic client (CRIT-03).
+const BLOOM_MAX_INSERTS: usize = 2048;
+/// Global, process-wide count of insertions rejected by the budget.
+pub static BLOOM_REJECTED_TOTAL: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug)]
 pub enum StealthError {
     Io(std::io::Error),
@@ -480,6 +485,7 @@ pub struct ReplayFilter {
     words: Box<[AtomicU64; BLOOM_WORDS * 2]>,
     current: AtomicUsize,
     started: Mutex<Instant>,
+    inserted: AtomicUsize,
 }
 
 /// Backwards-compatible name used by `StealthServer` and older call sites.
@@ -488,7 +494,7 @@ pub type ReplayCache = ReplayFilter;
 impl Default for ReplayFilter {
     fn default() -> Self {
         let words = std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0));
-        Self { words: Box::new(words), current: AtomicUsize::new(0), started: Mutex::new(Instant::now()) }
+        Self { words: Box::new(words), current: AtomicUsize::new(0), started: Mutex::new(Instant::now()), inserted: AtomicUsize::new(0) }
     }
 }
 
@@ -546,6 +552,7 @@ impl ReplayFilter {
             let next = 1 - self.current.load(Ordering::Acquire);
             self.clear(next);
             self.current.store(next, Ordering::Release);
+            self.inserted.store(0, Ordering::Release);
             *started = now;
         }
         let cur = self.current.load(Ordering::Acquire);
@@ -554,9 +561,24 @@ impl ReplayFilter {
         if self.seen_in(cur, &pos) || self.seen_in(prev, &pos) {
             return false;
         }
+        if self.inserted.fetch_add(1, Ordering::AcqRel) >= BLOOM_MAX_INSERTS {
+            BLOOM_REJECTED_TOTAL.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         self.insert_in(cur, &pos);
         true
     }
+
+    /// True once the current generation has spent its insertion budget.
+    /// The caller must fail closed (relay to the decoy) and penalise the source.
+    pub fn budget_exhausted(&self) -> bool {
+        self.inserted.load(Ordering::Acquire) >= BLOOM_MAX_INSERTS
+    }
+}
+
+/// Process-wide rejected-insertion counter (monitoring hook, no lock).
+pub fn bloom_rejected_total() -> u64 {
+    BLOOM_REJECTED_TOTAL.load(Ordering::Relaxed)
 }
 
 pub enum Verdict {
@@ -758,12 +780,23 @@ pub struct StealthServer {
     relay_permits: Arc<Semaphore>,
     clients: Mutex<HashMap<IpAddr, (Instant, u32)>>,
     handshakes: Mutex<HashMap<IpAddr, (Instant, u32)>>,
+    /// Sources seen while the Bloom budget was exhausted: 1 handshake / 60 s.
+    penalized: Mutex<HashMap<IpAddr, Instant>>,
 }
 
 impl StealthServer {
     pub fn new(keys: KemKeySet, cfg: StealthConfig) -> Self {
         let secret = stealth_key(&cfg.stealth_psk);
-        Self { keys, secret, cache: ReplayCache::default(), cfg, relay_permits: Arc::new(Semaphore::new(64)), clients: Mutex::new(HashMap::new()), handshakes: Mutex::new(HashMap::new()) }
+        Self {
+            keys,
+            secret,
+            cache: ReplayCache::default(),
+            cfg,
+            relay_permits: Arc::new(Semaphore::new(64)),
+            clients: Mutex::new(HashMap::new()),
+            handshakes: Mutex::new(HashMap::new()),
+            penalized: Mutex::new(HashMap::new()),
+        }
     }
 
     fn allow_peer(&self, ip: Option<IpAddr>) -> bool {
@@ -789,19 +822,28 @@ impl StealthServer {
     }
 
     /// Separate budget for the expensive authentic path (16 / 10 s per IP).
+    /// Sources that hit an exhausted Bloom budget are reduced to 1 / 60 s.
     fn allow_handshake(&self, ip: Option<IpAddr>) -> bool {
         let ip = match ip {
             Some(v) => v,
             None => return false,
         };
+        let now = Instant::now();
+        let penalized = match self.penalized.lock() {
+            Ok(mut g) => {
+                g.retain(|_, t| now.duration_since(*t) < Duration::from_secs(60));
+                g.contains_key(&ip)
+            }
+            Err(_) => false,
+        };
+        let (window, limit) = if penalized { (Duration::from_secs(60), 1) } else { (Duration::from_secs(10), 16) };
         let mut g = match self.handshakes.lock() {
             Ok(v) => v,
             Err(_) => return false,
         };
-        let now = Instant::now();
-        g.retain(|_, (t, _)| now.duration_since(*t) < Duration::from_secs(10));
+        g.retain(|_, (t, _)| now.duration_since(*t) < window);
         let e = g.entry(ip).or_insert((now, 0));
-        if e.1 >= 16 {
+        if e.1 >= limit {
             return false;
         }
         e.1 += 1;
@@ -889,6 +931,12 @@ impl StealthServer {
                 // a probe with a captured valid tag cannot burn it by forcing
                 // a decapsulation failure.
                 if !self.cache.insert_if_new(hash) {
+                    if self.cache.budget_exhausted()
+                        && let Some(ip) = stream.peer_addr().ok().map(|a| a.ip())
+                        && let Ok(mut g) = self.penalized.lock()
+                    {
+                        g.insert(ip, Instant::now());
+                    }
                     return self.fallback(stream, first).await;
                 }
                 stream.write_all(&reply).await?;
@@ -1285,5 +1333,23 @@ mod tests {
         }
         let fp = (1_000..2_000u32).filter(|i| f.seen(*blake3::hash(&i.to_be_bytes()).as_bytes())).count();
         assert!(fp < 10, "fp={fp}");
+    }
+
+    #[test]
+    fn bloom_budget_prevents_saturation() {
+        let before = bloom_rejected_total();
+        let f = ReplayFilter::default();
+        let mut accepted = 0u32;
+        for i in 0..3_000u32 {
+            if f.insert_if_new(*blake3::hash(&i.to_be_bytes()).as_bytes()) {
+                accepted += 1;
+            }
+        }
+        assert!(accepted <= 2_048, "budget not enforced: {accepted}");
+        assert!(f.budget_exhausted());
+        assert!(bloom_rejected_total() - before >= 100);
+        // With at most 2048 inserts the filter stays far from saturation.
+        let fp = (3_000..4_000u32).filter(|i| f.seen(*blake3::hash(&i.to_be_bytes()).as_bytes())).count();
+        assert!(fp < 100, "fp={fp}");
     }
 }

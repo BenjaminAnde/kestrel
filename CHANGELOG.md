@@ -28,6 +28,10 @@ Third AUDIT.md pass (P0 wave).
 - **HIGH-07:** `install.sh` derives its default version from `Cargo.toml`
   (fallback for standalone `curl | bash`), README one-liner updated and CI
   checks installer/README versions against the workspace manifest.
+- **CRIT-03 (partial):** the 45 s Bloom generation is capped at 2048 replay
+  insertions; over-budget inserts fail closed to the decoy, increment
+  `BLOOM_REJECTED_TOTAL` and penalise the source to 1 handshake / 60 s.
+  Per-client replay keys remain a v3.1 wire change (see `TECH_DEBT.md`).
 
 ## [3.0.2] - 2026-12-10
 

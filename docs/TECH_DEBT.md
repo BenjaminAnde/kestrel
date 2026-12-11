@@ -32,6 +32,14 @@ This is a limitation of the test environment, not the Kestrel protocol.
 Successful runs are documented (e.g., `combat_run2.log`). Real-world testing on
 VPS is required for validation.
 
+**Bloom replay budget (partial CRIT-03 fix):** a 45 s generation now accepts at
+most 2048 replay insertions; further attempts are rejected, counted in
+`BLOOM_REJECTED_TOTAL` and fail closed to the decoy, and the source IP is
+penalised to 1 handshake / 60 s. A botnet with >2048 distinct valid sources can
+still exhaust the shared filter. A per-client replay key (PSK per client or
+cuckoo filter keyed by the ephemeral share) is a wire-format change and is
+deferred to v3.1.
+
 **TCP rekey (deferred to v3.1):** v3.0.3 refuses to emit a raw `0x52` frame on
 the TCP fallback and returns `TransportError::RekeyRequired`, so the CLI
 reconnects while the UDP epoch is still valid (`tx_seq < REKEY_THRESHOLD/2`).
