@@ -50,6 +50,11 @@ prod LoC, beyond the temporary 5200-line budget). Tracked as HIGH-05 residual.
 
 ---
 
+**Temporary LoC budget (v3.0.3):** `check_loc.sh` remains at 5200 prod /
+2200 tests. The P0 wave consumed the savings from `OPT.md`; restoring 5000 /
+2000 requires another compaction pass (est. −110 prod / −156 test). Deferred
+until after combat_test.sh reaches FAIL_COUNT=0.
+
 ## 1. Post-v2 Roadmap (Planned)
 
 ### Dependencies and Toolchain

@@ -16,7 +16,7 @@ hybrid `X25519 + ML-KEM-768` key share; its data plane adds a masked header,
 BLAKE3 port hopping, XOR-FEC (8+1), and transparent fallback to a real decoy
 site for active probers.
 
-> **Status:** `v3.0.2` — this is a **Wire v3 protocol-core release**: true TLS 1.3
+> **Status:** `v3.0.3` — this is a **Wire v3 protocol-core release**: true TLS 1.3
 > ServerHello, `0x17` application-data framing, bidirectional AEAD-tagged FEC,
 > BBR-lite pacing, O(1) `key_hint` unmask, 8192-packet replay window and panic-safe
 > rollback. Ecosystem features (SOCKS5, WebSocket/rustls third transport, Unix
@@ -108,7 +108,7 @@ Wire v1.1.x peers are **not** interoperable with v3.0.0 peers.
 ## One Command to Deploy a Server
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/BenjaminAnde/kestrel/v3.0.2/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/BenjaminAnde/kestrel/v3.0.3/scripts/install.sh | sudo bash
 ```
 
 > **Warning (root):** The one-liner runs as root via `sudo bash`. Since v3.0.0 it

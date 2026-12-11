@@ -24,6 +24,10 @@ sudo chmod 600 /etc/kestrel/client.toml   # if you use a config file
 The installer already writes configs under `umask 077`; only manual setups and
 upgrades from v3.0.2 need this step.
 
+**Wire compatibility:** the migration `0x4D` AAD changed from
+`old_cid || new_cid || seq` back to `new_cid || seq` (SPEC §6). v3.0.2 and
+v3.0.3 peers MUST NOT interoperate; upgrade both ends together.
+
 ### Fixed
 
 - **CRIT-01:** migration `0x4D` AAD is `new_conn_id || seq` again; the server
