@@ -11,7 +11,7 @@ REPO="${KESTREL_REPO:-BenjaminAnde/kestrel}"
 # Standalone `curl | bash` has no Cargo.toml; keep the fallback in sync with
 # the workspace version (CI job `installer-version` checks both).
 VERSION_DEFAULT="$(sed -n 's/^version = "\(.*\)"/v\1/p' Cargo.toml 2>/dev/null | head -1)"
-VERSION="${KESTREL_VERSION:-${VERSION_DEFAULT:-v3.0.2}}"
+VERSION="${KESTREL_VERSION:-${VERSION_DEFAULT:-v3.0.3}}"
 SNI="${KESTREL_SNI:-cloudflare.com}"
 PORT="${KESTREL_PORT:-58321}"
 MBPS="${KESTREL_MBPS:-200}"
