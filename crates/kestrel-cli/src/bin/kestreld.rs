@@ -434,6 +434,7 @@ async fn main() {
             }
             a.add_host(IpAddr::V4(ip), cid);
             a.add_host(IpAddr::V6(ip6), cid);
+            println!("peer {} assigned {}", cid_tag(cid), ip);
             if let Err(e) = tun_route.add_routes(&[format!("{ip}/32")]) {
                 eprintln!("tun route: {e:?}");
             }

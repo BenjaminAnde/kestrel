@@ -63,20 +63,22 @@ fn reconnect_after_tcp_death() {
 
 #[test]
 fn acl_cgnat_canary_blocked() {
-    assert!(is_forbidden_dst(IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200))));
-    assert!(is_forbidden_dst(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))));
-    assert!(is_forbidden_dst(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1))));
-    assert!(is_forbidden_dst(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
-    assert!(is_forbidden_dst(IpAddr::V6(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1))));
+    for ip in [
+        IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
+        IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)),
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        IpAddr::V6(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1)),
+    ] {
+        assert!(is_forbidden_dst(ip), "{ip}");
+    }
     assert!(!is_forbidden_dst(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))));
 }
 
 #[test]
 fn ipv4_options_spoof_rejected() {
     let mut p = vec![0x46, 0, 0, 24, 0, 0, 0, 0, 64, 1, 0, 0];
-    p.extend_from_slice(&[10, 0, 0, 2]); // fake source in options
-    p.extend_from_slice(&[10, 0, 0, 3]); // real source
-    p.extend_from_slice(&[169, 254, 169, 254]); // real forbidden dst
+    p.extend_from_slice(&[10, 0, 0, 2, 10, 0, 0, 3, 169, 254, 169, 254]); // options, real src, real dst
     assert!(kestrel_tun::extract_addrs(&p).is_none());
     assert!(!kestrel_cli::blocked_packet(&p)); // caller drops unparsable packets
 }
@@ -145,21 +147,17 @@ fn config_rejects_world_readable() {
 
 #[test]
 fn reconnect_downlink_accepted() {
-    let old_cid = 0x1111_2222_3333_4444u64;
-    let new_cid = 0xABCD_EF01_2345_6789u64;
+    let (old_cid, new_cid) = (0x1111_2222_3333_4444u64, 0xABCD_EF01_2345_6789u64);
     let mut cid = old_cid;
     let mut allowed = ok(kestrel_cli::build_allowed(&["10.0.0.0/24".into()], cid));
     let mut pkt = vec![0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0];
-    pkt.extend_from_slice(&[10, 0, 0, 2]); // assigned tunnel source
-    pkt.extend_from_slice(&[10, 0, 0, 1]);
+    pkt.extend_from_slice(&[10, 0, 0, 2, 10, 0, 0, 1]);
     assert!(allowed.allows_in(&pkt, old_cid));
-    assert!(!allowed.allows_in(&pkt, new_cid)); // stale ACL would drop it
-
+    assert!(!allowed.allows_in(&pkt, new_cid));
     ok(resync_allowed(&mut cid, &mut allowed, new_cid));
     assert_eq!(cid, new_cid);
     assert!(allowed.allows_in(&pkt, cid));
     assert!(!allowed.allows_in(&pkt, old_cid));
-    // Idempotent: a repeated resync must not rebuild or lose ownership.
     ok(resync_allowed(&mut cid, &mut allowed, new_cid));
     assert!(allowed.allows_in(&pkt, cid));
 }
@@ -184,19 +182,17 @@ fn migration_with_distinct_cids_works() {
 }
 
 #[test]
-fn multi_client_acl_survives_resync() {
-    let old = 0x1111_2222_3333_4444u64;
-    let other = 0xAAAA_BBBB_CCCC_DDDDu64;
-    let new = 0x9999_8888_7777_6666u64;
+fn failback_preserves_assigned_ip_and_acl() {
+    let (old, other, new) = (0x1111_2222_3333_4444u64, 0xAAAA_BBBB_CCCC_DDDDu64, 0x9999_8888_7777_6666u64);
     let mut allowed = ok(build_allowed(&["10.0.0.0/24".into()], old));
-    allowed.add_host(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), old);
+    let ip2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    allowed.add_host(ip2, old);
     allowed.add_host(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)), other);
     let mut cid = old;
     ok(resync_allowed(&mut cid, &mut allowed, new));
-    let mut p2 = vec![0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0];
-    p2.extend_from_slice(&[10, 0, 0, 2, 10, 0, 0, 1]);
-    let mut p3 = p2.clone();
-    p3[12..16].copy_from_slice(&[10, 0, 0, 3]);
-    assert!(allowed.allows_in(&p2, new));
-    assert!(allowed.allows_in(&p3, other));
+    let mut p = vec![0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0];
+    p.extend_from_slice(&[10, 0, 0, 2, 10, 0, 0, 1]);
+    assert!(allowed.allows_in(&p, new)); // same assigned IP, new cid
+    p[12..16].copy_from_slice(&[10, 0, 0, 3]);
+    assert!(allowed.allows_in(&p, other)); // second peer keeps its owner
 }

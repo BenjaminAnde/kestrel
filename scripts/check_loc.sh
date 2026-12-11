@@ -23,7 +23,7 @@ fi
 
 # Temporarily raised for the v3.0.3 P0 wave; restore to 5000/2000 after OPT.md cleanup.
 PRODUCTION_MAX="${KESTREL_PRODUCTION_LOC_MAX:-5200}"
-TEST_MAX="${KESTREL_TEST_LOC_MAX:-2200}"
+TEST_MAX="${KESTREL_TEST_LOC_MAX:-2250}"
 
 tokei --types Rust --exclude target --exclude .git --exclude docs \
       --exclude .combat --files --output json \

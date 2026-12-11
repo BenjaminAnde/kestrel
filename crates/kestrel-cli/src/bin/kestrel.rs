@@ -384,7 +384,13 @@ async fn main() {
                         if verbose { eprintln!("[CLI] main loop: Pong applied, failback_done={}", t.failback_done()); }
                     }
                     Ok(RecvEvent::TcpDisconnected) => {
-                        reconnect(&transport, server, &ek, &scfg, &cfg, &tun, verbose).await;
+                        // A dead TCP fallback is not a dead session: re-open it
+                        // with 0x4D migration so conn_id/IP/ACL stay unchanged.
+                        let result = transport.lock().await.maybe_failover(&ek, &scfg).await;
+                        if let Err(e) = result {
+                            eprintln!("tcp refailover: {e:?}");
+                            reconnect(&transport, server, &ek, &scfg, &cfg, &tun, verbose).await;
+                        }
                     }
                     Ok(RecvEvent::Data(p)) => {
                         if !allowed.allows_in(&p, cid) || blocked_packet(&p) { eprintln!("drop spoofed downlink packet"); }
