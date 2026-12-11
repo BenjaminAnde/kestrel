@@ -1746,11 +1746,17 @@ impl ServerTransport {
             Some((seq, p)) => self.open_data(hdr.conn_id, seq, &p, from, use_old),
             None => self.open_data(hdr.conn_id, hdr.seq, payload, from, use_old),
         };
+        let recovered_fec = hdr.flags & FLAG_FEC != 0 && out.as_ref().is_ok_and(|v| v.is_some());
         if out.as_ref().is_ok_and(|v| v.is_some())
             && let Ok(mut peers) = self.peers.write()
             && let Some(peer) = peers.get_mut(&hdr.conn_id)
         {
-            peer.fec.confirm(hdr.seq);
+            // Only a successfully recovered FEC group may be sealed. Confirming
+            // on a plain data packet whose seq equals the group base would stop
+            // `on_data` from storing the rest of the group (HIGH-04).
+            if recovered_fec {
+                peer.fec.confirm(hdr.seq);
+            }
             if !use_old {
                 peer.old_epoch = None;
             }
@@ -2161,6 +2167,41 @@ mod tests {
         let lens = ok(parse_lens(raw, 0));
         let sealed = ok(seal_fec(&km.fec_tx, &km.salt_tx, hdr, &lens, raw.get(16..).unwrap_or_default()));
         assert_eq!(ok(cli.process_payload(hdr, sealed.get(HEADER_LEN..).unwrap_or_default(), false).await), Some(vec![3u8; 4]));
+    }
+
+    #[tokio::test]
+    async fn server_fec_recovers_one_lost_packet() {
+        let (mut client_s, server_s, _) = pair();
+        let cid = 0x77u64;
+        let srv = ok(ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())));
+        let srv_addr = ok(srv.socket.local_addr());
+        let _ = srv.register(cid, srv_addr, server_s);
+        let hkey = header_key(client_s.master_secret());
+        let mut enc = FecEncoder::default();
+        let mut fec = Vec::new();
+        for i in 0..8u64 {
+            let mut b = alloc(4);
+            if let Some(p) = b.get_mut(HEADROOM..) {
+                p.copy_from_slice(&[i as u8; 4]);
+            }
+            let seq = ok(client_s.seal(&data_aad(UdpHeader { flags: 0, conn_id: cid, seq: i }), &mut b));
+            let ct = b.get(HEADROOM..).unwrap_or_default().to_vec();
+            let mut raw = vec![0u8; HEADER_LEN];
+            ok(write_header(&mut raw, UdpHeader { flags: 0, conn_id: cid, seq }));
+            raw.extend_from_slice(&ct);
+            mask_raw(&mut raw, &hkey);
+            if i != 3 {
+                assert!(ok(srv.handle_datagram(&raw, srv_addr)).is_some());
+            }
+            if let Some(f) = enc.push(seq, &ct) {
+                fec = f;
+            }
+        }
+        let base = parse_header(&fec).unwrap_or_else(|| unreachable!("fec header")).seq;
+        let km = ok(KeyMaterial::new(client_s.master_secret(), true));
+        let dg = ok(seal_fec_dg(&km.fec_tx, &km.salt_tx, &hkey, cid, base, &fec));
+        let out = ok(srv.handle_datagram(&dg, srv_addr));
+        assert_eq!(out.map(|v| v.2), Some(vec![3u8; 4]));
     }
 
     #[tokio::test]

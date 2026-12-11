@@ -16,6 +16,8 @@ Third AUDIT.md pass (P0 wave).
   reads `old_conn_id` from the decrypted payload, not from the ciphertext.
 - **CRIT-02:** client resyncs `(conn_id, AllowedIps)` at the top of every loop
   iteration, so downlink packets are accepted after reconnect/failover.
+- **HIGH-04:** server confirms a FEC group only after successful recovery;
+  uplink FEC now restores a single lost packet.
 
 ## [3.0.2] - 2026-12-10
 
