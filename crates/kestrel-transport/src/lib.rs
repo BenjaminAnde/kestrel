@@ -1902,11 +1902,18 @@ impl ServerTransport {
         Some(b.to_vec())
     }
 
+    /// A Pong must carry the session key hint, otherwise the client cannot
+    /// match it to the session and the failback never completes.
+    pub fn build_probe_reply_with_hint(&self, hdr: UdpHeader) -> Option<Vec<u8>> {
+        let mut dg = self.build_probe_reply(hdr)?;
+        let key = self.peers.read().ok()?.get(&hdr.conn_id).map(|v| v.hdr_key)?;
+        prepend_hint(&mut dg, &key);
+        Some(dg)
+    }
+
     /// Reply to an authenticated UDP probe with a sealed Pong.
     pub async fn reply_probe(&self, hdr: UdpHeader, from: SocketAddr) -> Result<(), TransportError> {
-        if let Some(mut dg) = self.build_probe_reply(hdr) {
-            let key = self.peers.read().ok().and_then(|p| p.get(&hdr.conn_id).map(|v| v.hdr_key)).unwrap_or([0; 32]);
-            prepend_hint(&mut dg, &key);
+        if let Some(dg) = self.build_probe_reply_with_hint(hdr) {
             self.socket.send_to(&dg, from).await?;
         }
         Ok(())
@@ -1969,6 +1976,17 @@ impl ServerTransport {
     }
     pub fn addr_of(&self, conn_id: u64) -> Option<SocketAddr> {
         self.peers.read().ok()?.get(&conn_id).map(|v| v.addr)
+    }
+    /// A failback UDP datagram proves the client's current source. Rebind the
+    /// peer so downlink goes to the live socket rather than the address cached
+    /// before the TCP fallback (which may have been rebound after EPERM).
+    pub fn set_peer_addr(&self, conn_id: u64, addr: SocketAddr) {
+        if let Ok(mut peers) = self.peers.write()
+            && let Some(peer) = peers.get_mut(&conn_id)
+        {
+            peer.addr = addr;
+            peer.pending_addr = None;
+        }
     }
 
     /// Wire v2: prepare a masked `0x52` epoch-change datagram when the
@@ -3067,5 +3085,25 @@ mod tests {
         let ev = tokio::time::timeout(Duration::from_millis(200), c.recv_once()).await.ok().flatten();
         assert!(!matches!(ev, Some(Ok(RecvEvent::TcpDisconnected))));
         assert!(c.on_tcp()); // TCP path stays alive until Pong
+    }
+    #[tokio::test]
+    async fn pong_carries_key_hint_and_rebinds_peer_addr() {
+        let (cs, ss, _) = pair();
+        let srv = ok(ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())));
+        let cid = 7u64;
+        let old: SocketAddr = "127.0.0.1:1111".parse().unwrap();
+        ok(srv.register(cid, old, ss));
+        let mut c = ok(ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), srv.socket.local_addr().unwrap(), srv.socket.local_addr().unwrap(), cid, cs, None));
+        c.udp_session = Some(c.session.clone());
+        ok(c.send_probes().await);
+        let mut buf = BytesMut::with_capacity(2048);
+        buf.resize(2048, 0);
+        let (n, _) = ok(srv.recv_from(&mut buf).await);
+        let h = srv.check_probe(buf.get(..n).unwrap()).expect("probe rejected");
+        let pong = srv.build_probe_reply_with_hint(h).expect("no pong");
+        assert_eq!(&pong[..KEY_HINT_LEN], &c.hdr_hint);
+        let fresh: SocketAddr = "127.0.0.1:2222".parse().unwrap();
+        srv.set_peer_addr(cid, fresh);
+        assert_eq!(srv.addr_of(cid), Some(fresh));
     }
 }
