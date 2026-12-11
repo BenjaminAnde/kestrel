@@ -2,7 +2,7 @@
 //! Kestrel dual transport: QUIC-shaped UDP datagrams, XOR-FEC, token-bucket
 //! pacer, port hopping, quality monitor and seamless TCP failover.
 use bytes::{Buf, BytesMut};
-use kestrel_crypto::{Cipher, HEADROOM, REKEY_THRESHOLD, Session, alloc, make_rekey_frame, open0, parse_rekey_frame, seal};
+use kestrel_crypto::{Cipher, HEADROOM, Session, alloc, make_rekey_frame, open0, parse_rekey_frame, seal};
 use kestrel_stealth::{StealthConfig, build_client_hello, parse_client_hello, parse_server_hello, stealth_key, unwrap_app_data, verify_confirm, wrap_app_data};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -45,9 +45,6 @@ pub enum TransportError {
     Lock,
     Timeout,
     Random,
-    /// The TCP fallback cannot carry a `0x52` rekey frame; ask the CLI to
-    /// reconnect while the UDP epoch is still valid (before the threshold).
-    RekeyRequired,
 }
 impl From<std::io::Error> for TransportError {
     fn from(e: std::io::Error) -> Self {
@@ -1041,27 +1038,29 @@ impl ClientTransport {
         self.hopper.active().and_then(|s| s.local_addr().ok()).map(|a| a.port()).unwrap_or(0)
     }
 
+    /// Pure defer decision: TCP has no server-side `0x52` handler, so an epoch
+    /// change is postponed until the client is back on UDP.
+    fn should_defer_rekey(&self) -> bool {
+        self.tcp_write.is_some() && self.session.lock().map(|s| s.needs_rekey()).unwrap_or(false)
+    }
+
     /// Wire v2 epoch change: emit a `0x52` control frame before the next data
     /// packet when the AEAD sequence counter reaches REKEY_THRESHOLD.
     async fn maybe_rekey_send(&mut self) -> Result<(), TransportError> {
-        let (needs, tcp_rekey) = match self.session.lock() {
-            Ok(s) => (s.needs_rekey(), self.tcp_write.is_some() && s.tx_seq() >= REKEY_THRESHOLD / 2),
-            Err(_) => (false, false),
+        let needs = match self.session.lock() {
+            Ok(s) => s.needs_rekey(),
+            Err(_) => false,
         };
-        // TCP has no 0x52 handler on the server: a raw control frame would be
-        // parsed as a TLS record and kill the reader. Force a fresh handshake
-        // well before the UDP epoch expires instead (HIGH-05).
-        if tcp_rekey {
-            return Err(TransportError::RekeyRequired);
-        }
         if !needs {
             return Ok(());
         }
-        let on_tcp = self.tcp_write.is_some();
-        let (wire, input) = if on_tcp {
-            let mut s = self.session.lock().map_err(|_| TransportError::Lock)?;
-            make_rekey_frame(&mut s, self.conn_id)?
-        } else {
+        // TCP has no server-side `0x52` handler. Defer the epoch change until
+        // the client is back on UDP instead of reconnecting mid-failover:
+        // reconnect used to drop the TUN (combat-test regression).
+        if self.should_defer_rekey() {
+            return Ok(());
+        }
+        let (wire, input) = {
             let mut s = self.session.lock().map_err(|_| TransportError::Lock)?;
             rekey_datagram(&mut s, self.conn_id, &self.hdr_key)?
         };
@@ -1071,15 +1070,10 @@ impl ClientTransport {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(100 << (attempt - 1))).await;
             }
-            if on_tcp {
-                let write = self.tcp_write.as_mut().ok_or(TransportError::Length)?;
-                tokio::time::timeout(Duration::from_secs(5), write.write_all(&wire)).await.map_err(|_| TransportError::Timeout)?.map_err(TransportError::Io)?;
-            } else {
-                let sock = self.hopper.load(0).ok_or(TransportError::Length)?;
-                let mut framed = wire.clone();
-                prepend_hint(&mut framed, &self.hdr_key);
-                sock.send_to(&framed, self.server_udp).await?;
-            }
+            let sock = self.hopper.load(0).ok_or(TransportError::Length)?;
+            let mut framed = wire.clone();
+            prepend_hint(&mut framed, &self.hdr_key);
+            sock.send_to(&framed, self.server_udp).await?;
         }
         let old = OldEpoch::capture(&self.session, self.hdr_key, self.hdr_hint, &self.fec_cipher_rx, self.fec_salt_rx)?;
         {
@@ -2961,22 +2955,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tcp_rekey_does_not_break_reader() {
+    async fn rekey_in_tcp_is_deferred() {
         let (client_s, _, _) = pair();
         let listener = ok(tokio::net::TcpListener::bind("127.0.0.1:0").await);
         let addr = ok(listener.local_addr());
         let stream = ok(TcpStream::connect(addr).await);
-        let (mut peer, _) = ok(listener.accept().await);
+        let (_peer, _) = ok(listener.accept().await);
         let (r, w) = stream.into_split();
         let mut c = ok(ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), addr, addr, 0x7Bu64, client_s, None));
         c.install_tcp_fallback(r, w);
         {
             let mut s = ok(c.session.lock());
-            s.set_tx_seq(REKEY_THRESHOLD / 2);
+            s.set_tx_seq(REKEY_THRESHOLD);
         }
-        assert!(matches!(c.send(b"x").await, Err(TransportError::RekeyRequired)));
-        let mut buf = [0u8; 64];
-        assert!(tokio::time::timeout(Duration::from_millis(200), peer.read(&mut buf)).await.is_err());
+        assert!(c.should_defer_rekey());
+        c.leave_tcp_fallback();
+        assert!(!c.should_defer_rekey());
     }
 
     #[tokio::test]

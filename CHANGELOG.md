@@ -14,6 +14,9 @@ Third AUDIT.md pass (P0 wave).
 
 - **CRIT-01:** migration `0x4D` AAD is `new_conn_id || seq` again; the server
   reads `old_conn_id` from the decrypted payload, not from the ciphertext.
+- **HIGH-05 (corrected):** TCP rekey is deferred until the client returns to UDP
+  instead of forcing a reconnect; the forced reconnect dropped the TUN and
+  broke the TCP-failover combat scenario.
 - **CRIT-02:** client resyncs `(conn_id, AllowedIps)` at the top of every loop
   iteration, so downlink packets are accepted after reconnect/failover.
 - **HIGH-04:** server confirms a FEC group only after successful recovery;

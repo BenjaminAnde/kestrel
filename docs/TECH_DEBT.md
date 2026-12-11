@@ -40,12 +40,13 @@ still exhaust the shared filter. A per-client replay key (PSK per client or
 cuckoo filter keyed by the ephemeral share) is a wire-format change and is
 deferred to v3.1.
 
-**TCP rekey (deferred to v3.1):** v3.0.3 refuses to emit a raw `0x52` frame on
-the TCP fallback and returns `TransportError::RekeyRequired`, so the CLI
-reconnects while the UDP epoch is still valid (`tx_seq < REKEY_THRESHOLD/2`).
-A full in-band TCP rekey needs `TcpMsg::Rekey`, a `0x17`-wrapped frame, server
-`parse_rekey_frame` + `OldEpoch` handling and hint reindexing (~60–80 prod LoC,
-beyond the temporary 5200-line budget). Tracked as HIGH-05 residual.
+**TCP rekey (deferred to v3.1):** v3.0.3 postpones the epoch change while the
+client is on the TCP fallback (`maybe_rekey_send` returns `Ok` without emitting
+`0x52`) and performs it when the client returns to UDP. A forced reconnect from
+the TCP rekey path dropped the TUN and broke `combat_test.sh`, so it was
+removed. A full in-band TCP rekey needs `TcpMsg::Rekey`, a `0x17`-wrapped frame,
+server `parse_rekey_frame` + `OldEpoch` handling and hint reindexing (~60–80
+prod LoC, beyond the temporary 5200-line budget). Tracked as HIGH-05 residual.
 
 ---
 
