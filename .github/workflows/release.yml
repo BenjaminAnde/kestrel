@@ -138,9 +138,19 @@ jobs:
           cargo sbom --output-format cyclone_dx_json_1_6 > "$out.sbom.json"
 
           # Keyless OIDC signature: install.sh verifies identity + issuer.
-          cosign sign-blob --yes \
-            --bundle "$out.tar.gz.bundle" \
-            "$out.tar.gz"
+          # Rekor occasionally returns transient 500s; retry with backoff so a
+          # single sigstore outage does not block the whole release.
+          for attempt in 1 2 3 4 5; do
+            rm -f "$out.tar.gz.bundle"
+            if cosign sign-blob --yes --bundle "$out.tar.gz.bundle" "$out.tar.gz"; then
+              break
+            fi
+            if [[ "$attempt" -eq 5 ]]; then
+              echo "cosign signing failed after 5 attempts" >&2
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
 
           # Minimal SLSA-style provenance statement with artifact digests.
           python3 -c '
