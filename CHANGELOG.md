@@ -18,6 +18,11 @@ Third AUDIT.md pass (P0 wave).
   iteration, so downlink packets are accepted after reconnect/failover.
 - **HIGH-04:** server confirms a FEC group only after successful recovery;
   uplink FEC now restores a single lost packet.
+- **HIGH-05 (partial):** TCP fallback no longer writes a raw `0x52` frame;
+  `TransportError::RekeyRequired` makes the CLI reconnect before the epoch
+  threshold. Full in-band TCP rekey deferred to v3.1 (see `TECH_DEBT.md`).
+- **MED-08:** server-initiated rekey reindexes the old header hint instead of
+  accumulating a stale `key_index` entry per epoch.
 
 ## [3.0.2] - 2026-12-10
 

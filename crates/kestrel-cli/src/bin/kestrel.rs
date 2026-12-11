@@ -12,7 +12,7 @@ use kestrel_cli::{
 };
 use kestrel_crypto::client_finish;
 use kestrel_stealth::{build_client_hello, parse_client_hello, parse_server_hello, stealth_key, verify_confirm};
-use kestrel_transport::{ClientTransport, RecvEvent};
+use kestrel_transport::{ClientTransport, RecvEvent, TransportError};
 use kestrel_tun::{AllowedIps, OsTun};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -359,7 +359,10 @@ async fn main() {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
                         eprintln!("send: {e:?}");
-                        if t.on_tcp() { t.leave_tcp_fallback(); }
+                        if matches!(e, TransportError::RekeyRequired) {
+                            drop(t);
+                            reconnect(&transport, server, &ek, &scfg, &cfg, &tun, verbose).await;
+                        } else if t.on_tcp() { t.leave_tcp_fallback(); }
                         else if t.udp_blocked() {
                             match tokio::time::timeout(Duration::from_secs(8), t.maybe_failover(&ek, &scfg)).await {
                                 Ok(Ok(_)) => {}
@@ -418,7 +421,13 @@ async fn main() {
             }
             _ = keepalive.tick() => {
                 let mut t = transport.lock().await;
-                if let Err(e) = t.maybe_keepalive().await { eprintln!("keepalive: {e:?}"); }
+                if let Err(e) = t.maybe_keepalive().await {
+                    eprintln!("keepalive: {e:?}");
+                    if matches!(e, TransportError::RekeyRequired) {
+                        drop(t);
+                        reconnect(&transport, server, &ek, &scfg, &cfg, &tun, verbose).await;
+                    }
+                }
             }
         }
     }

@@ -2,7 +2,7 @@
 //! Kestrel dual transport: QUIC-shaped UDP datagrams, XOR-FEC, token-bucket
 //! pacer, port hopping, quality monitor and seamless TCP failover.
 use bytes::{Buf, BytesMut};
-use kestrel_crypto::{Cipher, HEADROOM, Session, alloc, make_rekey_frame, open0, parse_rekey_frame, seal};
+use kestrel_crypto::{Cipher, HEADROOM, REKEY_THRESHOLD, Session, alloc, make_rekey_frame, open0, parse_rekey_frame, seal};
 use kestrel_stealth::{StealthConfig, build_client_hello, parse_client_hello, parse_server_hello, stealth_key, unwrap_app_data, verify_confirm, wrap_app_data};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -45,6 +45,9 @@ pub enum TransportError {
     Lock,
     Timeout,
     Random,
+    /// The TCP fallback cannot carry a `0x52` rekey frame; ask the CLI to
+    /// reconnect while the UDP epoch is still valid (before the threshold).
+    RekeyRequired,
 }
 impl From<std::io::Error> for TransportError {
     fn from(e: std::io::Error) -> Self {
@@ -1041,10 +1044,16 @@ impl ClientTransport {
     /// Wire v2 epoch change: emit a `0x52` control frame before the next data
     /// packet when the AEAD sequence counter reaches REKEY_THRESHOLD.
     async fn maybe_rekey_send(&mut self) -> Result<(), TransportError> {
-        let needs = match self.session.lock() {
-            Ok(s) => s.needs_rekey(),
-            Err(_) => false,
+        let (needs, tcp_rekey) = match self.session.lock() {
+            Ok(s) => (s.needs_rekey(), self.tcp_write.is_some() && s.tx_seq() >= REKEY_THRESHOLD / 2),
+            Err(_) => (false, false),
         };
+        // TCP has no 0x52 handler on the server: a raw control frame would be
+        // parsed as a TLS record and kill the reader. Force a fresh handshake
+        // well before the UDP epoch expires instead (HIGH-05).
+        if tcp_rekey {
+            return Err(TransportError::RekeyRequired);
+        }
         if !needs {
             return Ok(());
         }
@@ -1983,9 +1992,9 @@ impl ServerTransport {
             p.fec_salt_tx = new_salt_tx;
             p.fec_salt_rx = new_salt_rx;
         }
-        if let Ok(mut idx) = self.key_index.write() {
-            idx.entry(key_hint(&new_key)).or_default().push(conn_id);
-        }
+        // Drop the previous hint as well: leaving it in the index grows the
+        // candidate list on every rekey and keeps dead BLAKE3 unmask work (MED-08).
+        self.reindex_hint(conn_id, hdr_hint, key_hint(&new_key));
         // The header was masked with `hdr_key` (old epoch); advertise that hint.
         prepend_hint(&mut datagram, &hdr_key);
         Ok(Some(vec![(self.socket.clone(), datagram.clone(), addr); 3]))
@@ -2949,5 +2958,44 @@ mod tests {
             let _ = cli.recv_once().await;
         }
         assert_eq!(*ok(cli.session.lock()).master_secret(), want);
+    }
+
+    #[tokio::test]
+    async fn tcp_rekey_does_not_break_reader() {
+        let (client_s, _, _) = pair();
+        let listener = ok(tokio::net::TcpListener::bind("127.0.0.1:0").await);
+        let addr = ok(listener.local_addr());
+        let stream = ok(TcpStream::connect(addr).await);
+        let (mut peer, _) = ok(listener.accept().await);
+        let (r, w) = stream.into_split();
+        let mut c = ok(ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), addr, addr, 0x7Bu64, client_s, None));
+        c.install_tcp_fallback(r, w);
+        {
+            let mut s = ok(c.session.lock());
+            s.set_tx_seq(REKEY_THRESHOLD / 2);
+        }
+        assert!(matches!(c.send(b"x").await, Err(TransportError::RekeyRequired)));
+        let mut buf = [0u8; 64];
+        assert!(tokio::time::timeout(Duration::from_millis(200), peer.read(&mut buf)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn server_rekey_reindex_hint() {
+        let kp = KemKeypair::generate();
+        let offer = kestrel_crypto::client_offer(&kp.ek).unwrap_or_else(|_| panic!("offer"));
+        let acc = ok(server_accept(server_offer(), &KemKeySet::new(kp), HandshakeInput { ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct, client_hello: &[], server_hello: &[], now: 0 }));
+        let mut server_s = acc.session;
+        server_s.set_tx_seq(REKEY_THRESHOLD);
+        let cid = 0x99u64;
+        let addr: SocketAddr = "127.0.0.1:4242".parse().unwrap_or_else(|_| unreachable!());
+        let st = ok(ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())));
+        ok(st.register(cid, addr, server_s));
+        let old_hint = ok(st.peers.read()).get(&cid).map(|p| p.hdr_hint).unwrap_or_default();
+        ok(st.send(cid, b"x").await);
+        let new_hint = ok(st.peers.read()).get(&cid).map(|p| p.hdr_hint).unwrap_or_default();
+        assert_ne!(old_hint, new_hint);
+        let idx = ok(st.key_index.read());
+        assert!(!idx.contains_key(&old_hint), "stale hint still indexed");
+        assert!(idx.contains_key(&new_hint));
     }
 }
