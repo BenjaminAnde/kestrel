@@ -264,10 +264,17 @@ pub fn validate_server(c: &ServerConfig) -> Result<(), ConfigError> {
     validate_common(&c.tun_ip, &c.stealth_psk, &c.allowed_ips)
 }
 
-pub fn validate_client(c: &ClientConfig) -> Result<(), ConfigError> {
-    if !c.auto_route {
+/// The kill-switch may only be disabled by an explicit CLI opt-out. Config
+/// loading validates fields before `main()` sees flags, so this check lives
+/// separately (HIGH-03).
+pub fn validate_auto_route(c: &ClientConfig, explicit_opt_out: bool) -> Result<(), ConfigError> {
+    if !c.auto_route && !explicit_opt_out {
         return Err(ConfigError::Format("auto_route=false disables the kill-switch; use --no-auto-route".into()));
     }
+    Ok(())
+}
+
+pub fn validate_client(c: &ClientConfig) -> Result<(), ConfigError> {
     if !c.assign_ip_from_server {
         return Err(ConfigError::Format("assign_ip_from_server=false is unsupported".into()));
     }
@@ -825,7 +832,8 @@ mod tests {
         let mut c = err(ConnectionUri::parse(&err(genkey("1.2.3.4", 58_321, "cloudflare.com")).uri)).into_client_config("1.1.1.1:443");
         err(validate_client(&c));
         c.auto_route = false;
-        assert!(validate_client(&c).is_err());
+        assert!(validate_auto_route(&c, false).is_err());
+        assert!(validate_auto_route(&c, true).is_ok());
     }
 
     #[test]

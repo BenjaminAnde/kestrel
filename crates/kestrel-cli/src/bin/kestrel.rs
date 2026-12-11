@@ -8,7 +8,7 @@ use bytes::BytesMut;
 use clap::Parser;
 use kestrel_cli::{
     ClientConfig, ConnectionUri, RouteGuard, blocked_packet, build_allowed, cid_tag, decode_ek, decode_psk, genkey, load_client, load_server, read_assign_frame, read_tls_record, resync_allowed,
-    rotate_key, run_panic_undo, stealth_config, terminated, validate_client,
+    rotate_key, run_panic_undo, stealth_config, terminated, validate_auto_route, validate_client,
 };
 use kestrel_crypto::client_finish;
 use kestrel_stealth::{build_client_hello, parse_client_hello, parse_server_hello, stealth_key, verify_confirm};
@@ -185,6 +185,9 @@ async fn main() {
     if args.no_auto_route {
         cfg.auto_route = false;
         eprintln!("WARNING: kill-switch disabled — traffic may leak on tunnel failure");
+    }
+    if let Err(e) = validate_auto_route(&cfg, args.no_auto_route) {
+        die(e);
     }
     let mut check = cfg.clone();
     check.auto_route = true;
