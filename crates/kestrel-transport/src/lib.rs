@@ -1005,9 +1005,10 @@ impl ClientTransport {
         self.quality.on_sent();
     }
     /// Refresh the server-side peer TTL after 60 s without outbound data.
-    /// An empty UDP datagram still goes through AEAD and updates `last_seen`.
+    /// An empty datagram still goes through AEAD; on TCP it is an empty frame,
+    /// on UDP an empty datagram. Either proves the peer is still alive.
     pub async fn maybe_keepalive(&mut self) -> Result<(), TransportError> {
-        if self.on_tcp() || self.last_data_sent.elapsed() < Duration::from_secs(60) {
+        if self.last_data_sent.elapsed() < Duration::from_secs(60) {
             return Ok(());
         }
         self.send(&[]).await
@@ -3067,5 +3068,19 @@ mod tests {
         let ev = tokio::time::timeout(Duration::from_millis(200), c.recv_once()).await.ok().flatten();
         assert!(!matches!(ev, Some(Ok(RecvEvent::TcpDisconnected))));
         assert!(c.on_tcp()); // TCP path stays alive until Pong
+    }
+    #[tokio::test]
+    async fn tcp_fallback_keepalive_refreshes_last_sent() {
+        let (s, _, _) = pair();
+        let l = ok(tokio::net::TcpListener::bind("127.0.0.1:0").await);
+        let a = ok(l.local_addr());
+        let st = ok(TcpStream::connect(a).await);
+        let (_p, _) = ok(l.accept().await);
+        let (r, w) = st.into_split();
+        let mut c = ok(ClientTransport::new(a, a, a, 13, s, None));
+        c.install_tcp_fallback(r, w);
+        c.last_data_sent = Instant::now() - Duration::from_secs(90);
+        ok(c.maybe_keepalive().await);
+        assert!(c.last_data_sent.elapsed() < Duration::from_secs(2));
     }
 }

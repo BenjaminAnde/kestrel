@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::BytesMut;
 use clap::Parser;
@@ -456,7 +456,6 @@ async fn main() {
                 m.insert(cid, Arc::new(tokio::sync::Mutex::new(w)));
             }
             let mut rx = spawn_tcp_reader(r);
-            let started = Instant::now();
             while let Ok(Some(msg)) = tokio::time::timeout(PEER_TTL, rx.recv()).await {
                 if let TcpMsg::Migration(mcid, mseq, mct) = msg {
                     let mut mbuf = BytesMut::from(mct.as_slice());
@@ -524,16 +523,17 @@ async fn main() {
                     if !ok {
                         break;
                     }
+                    // Any authenticated frame — including the empty keepalive —
+                    // refreshes the peer TTL. A hard elapsed-time cutoff here
+                    // killed a healthy TCP fallback after 180 s even while the
+                    // client was still sending keepalives.
+                    t.lock().await.touch(cid);
                     let plain = full.get(kestrel_crypto::HEADROOM..).unwrap_or_default().to_vec();
                     let ok = a.allows_in(&plain, cid);
                     if !ok || blocked_packet(&plain) {
                         continue;
                     }
                     let _ = io.send_packet(&plain).await;
-                    t.lock().await.touch(cid);
-                    if started.elapsed() > PEER_TTL {
-                        break;
-                    }
                 }
             }
             if let Ok(mut m) = writers_tcp.lock() {
