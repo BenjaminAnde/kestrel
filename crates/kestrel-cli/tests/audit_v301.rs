@@ -3,7 +3,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
-use kestrel_cli::{is_forbidden_dst, make_assign_frame, parse_assign_frame, reconnect_backoff, valid_tunnel_ip, valid_tunnel_ip6};
+use kestrel_cli::{is_forbidden_dst, make_assign_frame, parse_assign_frame, reconnect_backoff, resync_allowed, valid_tunnel_ip, valid_tunnel_ip6};
 use kestrel_crypto::{HEADROOM, HandshakeInput, KemKeySet, KemKeypair, client_finish, client_offer, make_rekey_frame, parse_rekey_frame, server_accept, server_offer};
 use kestrel_stealth::unwrap_app_data;
 use kestrel_transport::migrate_aad;
@@ -76,6 +76,27 @@ fn ipv4_options_spoof_rejected() {
     p.extend_from_slice(&[169, 254, 169, 254]); // real forbidden dst
     assert!(kestrel_tun::extract_addrs(&p).is_none());
     assert!(!kestrel_cli::blocked_packet(&p)); // caller drops unparsable packets
+}
+
+#[test]
+fn reconnect_downlink_accepted() {
+    let old_cid = 0x1111_2222_3333_4444u64;
+    let new_cid = 0xABCD_EF01_2345_6789u64;
+    let mut cid = old_cid;
+    let mut allowed = ok(kestrel_cli::build_allowed(&["10.0.0.0/24".into()], cid));
+    let mut pkt = vec![0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0];
+    pkt.extend_from_slice(&[10, 0, 0, 2]); // assigned tunnel source
+    pkt.extend_from_slice(&[10, 0, 0, 1]);
+    assert!(allowed.allows_in(&pkt, old_cid));
+    assert!(!allowed.allows_in(&pkt, new_cid)); // stale ACL would drop it
+
+    ok(resync_allowed(&mut cid, &mut allowed, new_cid));
+    assert_eq!(cid, new_cid);
+    assert!(allowed.allows_in(&pkt, cid));
+    assert!(!allowed.allows_in(&pkt, old_cid));
+    // Idempotent: a repeated resync must not rebuild or lose ownership.
+    ok(resync_allowed(&mut cid, &mut allowed, new_cid));
+    assert!(allowed.allows_in(&pkt, cid));
 }
 
 #[test]

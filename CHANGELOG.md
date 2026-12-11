@@ -14,6 +14,8 @@ Third AUDIT.md pass (P0 wave).
 
 - **CRIT-01:** migration `0x4D` AAD is `new_conn_id || seq` again; the server
   reads `old_conn_id` from the decrypted payload, not from the ciphertext.
+- **CRIT-02:** client resyncs `(conn_id, AllowedIps)` at the top of every loop
+  iteration, so downlink packets are accepted after reconnect/failover.
 
 ## [3.0.2] - 2026-12-10
 

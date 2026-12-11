@@ -7,13 +7,13 @@ use std::time::{Duration, Instant};
 use bytes::BytesMut;
 use clap::Parser;
 use kestrel_cli::{
-    ClientConfig, ConnectionUri, RouteGuard, blocked_packet, build_allowed, cid_tag, decode_ek, decode_psk, genkey, load_client, load_server, read_assign_frame, read_tls_record, rotate_key,
-    run_panic_undo, stealth_config, terminated, validate_client,
+    ClientConfig, ConnectionUri, RouteGuard, blocked_packet, build_allowed, cid_tag, decode_ek, decode_psk, genkey, load_client, load_server, read_assign_frame, read_tls_record, resync_allowed,
+    rotate_key, run_panic_undo, stealth_config, terminated, validate_client,
 };
 use kestrel_crypto::client_finish;
 use kestrel_stealth::{build_client_hello, parse_client_hello, parse_server_hello, stealth_key, verify_confirm};
 use kestrel_transport::{ClientTransport, RecvEvent};
-use kestrel_tun::OsTun;
+use kestrel_tun::{AllowedIps, OsTun};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::signal::unix::{SignalKind, signal};
@@ -110,6 +110,15 @@ async fn reconnect(
                 backoff = kestrel_cli::reconnect_backoff(backoff);
             }
         }
+    }
+}
+
+/// Keep the downlink ACL in sync with the transport's current conn_id.
+/// Must run at the top of every loop iteration: `reconnect()` and TCP failover
+/// both replace the session with a server-assigned, different conn_id.
+fn resync(t: &ClientTransport, cid: &mut u64, allowed: &mut AllowedIps) {
+    if let Err(e) = resync_allowed(cid, allowed, t.conn_id) {
+        die(e);
     }
 }
 
@@ -321,8 +330,8 @@ async fn main() {
             }
         }
     });
-    let cid = transport.lock().await.conn_id;
-    let allowed = match build_allowed(&["10.0.0.0/24".into(), "fd00:6b65:7374::/64".into()], cid) {
+    let mut cid = transport.lock().await.conn_id;
+    let mut allowed = match build_allowed(&["10.0.0.0/24".into(), "fd00:6b65:7374::/64".into()], cid) {
         Ok(v) => v,
         Err(e) => die(e),
     };
@@ -332,6 +341,12 @@ async fn main() {
     let mut severe_since: Option<Instant> = None;
     let mut crypto_errs = 0u32;
     loop {
+        // Short lock only: reconnect/failover replace the transport and assign a
+        // fresh conn_id, so rebuild AllowedIps before accepting more downlink.
+        {
+            let t = transport.lock().await;
+            resync(&t, &mut cid, &mut allowed);
+        }
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = terminated(&mut term) => break,

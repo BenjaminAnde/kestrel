@@ -403,6 +403,18 @@ pub fn build_allowed(prefixes: &[String], conn_id: u64) -> Result<AllowedIps, Co
     Ok(t)
 }
 
+/// Rebind the client's `(conn_id, AllowedIps)` pair after a transport
+/// replacement (reconnect / failover). Stale ownership silently drops every
+/// valid downlink packet while the kill-switch stays active (CRIT-02).
+pub fn resync_allowed(cid: &mut u64, allowed: &mut AllowedIps, new_cid: u64) -> Result<(), ConfigError> {
+    if *cid == new_cid {
+        return Ok(());
+    }
+    *cid = new_cid;
+    *allowed = build_allowed(&["10.0.0.0/24".into(), "fd00:6b65:7374::/64".into()], new_cid)?;
+    Ok(())
+}
+
 pub const ASSIGN_MAGIC: u8 = 0x1A;
 
 /// AEAD-protected first control frame: MAGIC | conn_id(8) | len(2) | ciphertext.
