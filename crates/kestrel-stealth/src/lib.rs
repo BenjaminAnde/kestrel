@@ -51,7 +51,7 @@ impl From<CryptoError> for StealthError {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct StealthConfig {
     pub sni: String,
     /// Pre-shared 32-byte secret from the connection URI/config (not the public EK).
@@ -66,6 +66,23 @@ pub struct StealthConfig {
     pub read_timeout: Duration,
     pub connect_timeout: Duration,
     pub relay_timeout: Duration,
+}
+
+impl std::fmt::Debug for StealthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StealthConfig")
+            .field("sni", &self.sni)
+            .field("stealth_psk", &"<redacted>")
+            .field("alpn", &self.alpn)
+            .field("fallback_addr", &self.fallback_addr)
+            .field("fallback_sni", &self.fallback_sni)
+            .field("fallback_host", &self.fallback_host)
+            .field("target_ch_len", &self.target_ch_len)
+            .field("read_timeout", &self.read_timeout)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("relay_timeout", &self.relay_timeout)
+            .finish()
+    }
 }
 
 impl Default for StealthConfig {

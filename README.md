@@ -94,7 +94,7 @@ Wire v1.1.x peers are **not** interoperable with v3.0.0 peers.
 ## One Command to Deploy a Server
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/BenjaminAnde/kestrel/v3.0.0/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/BenjaminAnde/kestrel/v3.0.2/scripts/install.sh | sudo bash
 ```
 
 > **Warning (root):** The one-liner runs as root via `sudo bash`. Since v3.0.0 it

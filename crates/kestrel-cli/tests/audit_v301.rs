@@ -3,7 +3,9 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
-use kestrel_cli::{is_forbidden_dst, make_assign_frame, parse_assign_frame, reconnect_backoff, resync_allowed, valid_tunnel_ip, valid_tunnel_ip6};
+use kestrel_cli::{
+    ClientConfig, RotationKeyConfig, ServerConfig, is_forbidden_dst, load_client, make_assign_frame, parse_assign_frame, reconnect_backoff, resync_allowed, valid_tunnel_ip, valid_tunnel_ip6,
+};
 use kestrel_crypto::{HEADROOM, HandshakeInput, KemKeySet, KemKeypair, client_finish, client_offer, make_rekey_frame, parse_rekey_frame, server_accept, server_offer};
 use kestrel_stealth::unwrap_app_data;
 use kestrel_transport::migrate_aad;
@@ -76,6 +78,68 @@ fn ipv4_options_spoof_rejected() {
     p.extend_from_slice(&[169, 254, 169, 254]); // real forbidden dst
     assert!(kestrel_tun::extract_addrs(&p).is_none());
     assert!(!kestrel_cli::blocked_packet(&p)); // caller drops unparsable packets
+}
+
+#[test]
+fn config_debug_does_not_leak_secrets() {
+    let server = ServerConfig {
+        listen: "127.0.0.1:58321".into(),
+        fallback_addr: "1.1.1.1:443".into(),
+        sni: "cloudflare.com".into(),
+        stealth_psk: "DEADBEEFDEADBEEF".into(),
+        server_seed_hex: "CAFEBABECAFEBABE".into(),
+        tun_name: "kestrel0".into(),
+        tun_ip: "10.0.0.1".into(),
+        tun_ip6: "fd00:6b65:7374::1".into(),
+        allowed_ips: vec!["10.0.0.0/24".into()],
+        brutal_mbps: None,
+        udp_port_range: None,
+        auto_route: true,
+        rotation_keys: vec![RotationKeyConfig { seed_hex: "BADSEEDBADSEED".into(), valid_from: 0, valid_until: 1 }],
+    };
+    let d = format!("{server:?}");
+    assert!(!d.contains("DEADBEEF"), "PSK leaked: {d}");
+    assert!(!d.contains("CAFEBABE"), "KEM seed leaked: {d}");
+    assert!(!d.contains("BADSEED"), "rotation seed leaked: {d}");
+    assert!(d.contains("<redacted>"));
+
+    let client = ClientConfig {
+        server: "127.0.0.1:58321".into(),
+        server_ek_b64: "AAAA".into(),
+        stealth_psk: "DEADBEEFDEADBEEF".into(),
+        sni: "cloudflare.com".into(),
+        tun_name: "kestrel0".into(),
+        tun_ip: "10.0.0.2".into(),
+        tun_ip6: "fd00:6b65:7374::2".into(),
+        allowed_ips: vec!["0.0.0.0/0".into()],
+        brutal_mbps: None,
+        fallback_addr: "1.1.1.1:443".into(),
+        assign_ip_from_server: true,
+        udp_port_range: None,
+        auto_route: true,
+    };
+    let d = format!("{client:?}");
+    assert!(!d.contains("DEADBEEF"), "PSK leaked: {d}");
+
+    let stealth = kestrel_stealth::StealthConfig { stealth_psk: [0xAB; 32], ..Default::default() };
+    let d = format!("{stealth:?}");
+    assert!(!d.contains("171"), "stealth PSK bytes leaked: {d}");
+}
+
+#[test]
+fn config_rejects_world_readable() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = std::env::temp_dir().join(format!("kestrel-world-readable-{}.toml", std::process::id()));
+    {
+        let mut f = ok(std::fs::File::create(&path));
+        ok(f.write_all(b"server = \"127.0.0.1:58321\"\n"));
+        ok(std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)));
+    }
+    let result = load_client(path.to_str().unwrap_or(""));
+    let _ = std::fs::remove_file(&path);
+    assert!(result.is_err(), "world-readable config was accepted");
 }
 
 #[test]

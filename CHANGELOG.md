@@ -23,6 +23,11 @@ Third AUDIT.md pass (P0 wave).
   threshold. Full in-band TCP rekey deferred to v3.1 (see `TECH_DEBT.md`).
 - **MED-08:** server-initiated rekey reindexes the old header hint instead of
   accumulating a stale `key_index` entry per epoch.
+- **HIGH-06:** `ServerConfig`, `ClientConfig`, `RotationKeyConfig` and
+  `StealthConfig` now have manual `Debug` impls that redact PSK/KEM seeds.
+- **HIGH-07:** `install.sh` derives its default version from `Cargo.toml`
+  (fallback for standalone `curl | bash`), README one-liner updated and CI
+  checks installer/README versions against the workspace manifest.
 
 ## [3.0.2] - 2026-12-10
 

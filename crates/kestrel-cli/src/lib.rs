@@ -110,7 +110,7 @@ impl From<TunError> for ConfigError {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct ServerConfig {
     pub listen: String,
     pub fallback_addr: String,
@@ -132,11 +132,35 @@ pub struct ServerConfig {
     pub rotation_keys: Vec<RotationKeyConfig>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct RotationKeyConfig {
     pub seed_hex: String,
     pub valid_from: u64,
     pub valid_until: u64,
+}
+
+impl std::fmt::Debug for RotationKeyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RotationKeyConfig").field("seed_hex", &"<redacted>").field("valid_from", &self.valid_from).field("valid_until", &self.valid_until).finish()
+    }
+}
+
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("listen", &self.listen)
+            .field("fallback_addr", &self.fallback_addr)
+            .field("sni", &self.sni)
+            .field("stealth_psk", &"<redacted>")
+            .field("server_seed_hex", &"<redacted>")
+            .field("tun_name", &self.tun_name)
+            .field("tun_ip", &self.tun_ip)
+            .field("tun_ip6", &self.tun_ip6)
+            .field("allowed_ips", &self.allowed_ips)
+            .field("rotation_keys", &self.rotation_keys.len())
+            .field("auto_route", &self.auto_route)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Build the server's active KEM key set from the primary seed plus rotations.
@@ -152,7 +176,7 @@ pub fn build_key_set(cfg: &ServerConfig) -> Result<KemKeySet, ConfigError> {
     Ok(keys)
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct ClientConfig {
     pub server: String,
     pub server_ek_b64: String,
@@ -171,6 +195,22 @@ pub struct ClientConfig {
     pub udp_port_range: Option<[u16; 2]>,
     #[serde(default = "default_true")]
     pub auto_route: bool,
+}
+
+impl std::fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientConfig")
+            .field("server", &self.server)
+            .field("server_ek_b64_len", &self.server_ek_b64.len())
+            .field("stealth_psk", &"<redacted>")
+            .field("sni", &self.sni)
+            .field("tun_name", &self.tun_name)
+            .field("tun_ip", &self.tun_ip)
+            .field("tun_ip6", &self.tun_ip6)
+            .field("allowed_ips", &self.allowed_ips)
+            .field("auto_route", &self.auto_route)
+            .finish_non_exhaustive()
+    }
 }
 
 fn default_tun_ip6() -> String {

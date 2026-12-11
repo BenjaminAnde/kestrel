@@ -8,7 +8,10 @@
 set -euo pipefail
 
 REPO="${KESTREL_REPO:-BenjaminAnde/kestrel}"
-VERSION="${KESTREL_VERSION:-v3.0.0}"
+# Standalone `curl | bash` has no Cargo.toml; keep the fallback in sync with
+# the workspace version (CI job `installer-version` checks both).
+VERSION_DEFAULT="$(sed -n 's/^version = "\(.*\)"/v\1/p' Cargo.toml 2>/dev/null | head -1)"
+VERSION="${KESTREL_VERSION:-${VERSION_DEFAULT:-v3.0.2}}"
 SNI="${KESTREL_SNI:-cloudflare.com}"
 PORT="${KESTREL_PORT:-58321}"
 MBPS="${KESTREL_MBPS:-200}"
