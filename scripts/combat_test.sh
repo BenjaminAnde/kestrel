@@ -280,7 +280,7 @@ log "apply tc netem: loss 15%, reorder 10%"
 ip netns exec "$CNS" tc qdisc replace dev "$VETH_CLI" root netem delay 10ms 2ms loss 15% reorder 10%
 
 log "start kestrel client in $CNS"
-ip netns exec "$CNS" env RUST_BACKTRACE=1 "$CLI" --config "$WORK/client.toml" --verbose \
+ip netns exec "$CNS" env RUST_BACKTRACE=1 "$CLI" --config "$WORK/client.toml" --verbose --no-auto-route \
   > /tmp/cli.log 2>&1 &
 CLI_PID=$!
 sleep 3
@@ -502,7 +502,7 @@ sed -e "s|^tun_name = .*|tun_name = \"$TUN_CLI2\"|" \
     -e "s|^allowed_ips = .*|allowed_ips = [\"10.0.0.0/24\", \"fd00:6b65:7374::/64\"]|" \
     "$WORK/client.toml" > "$WORK/client2.toml"
 chmod 600 "$WORK/client2.toml"
-ip netns exec "$CNS" env RUST_BACKTRACE=1 "$CLI" --config "$WORK/client2.toml" --verbose \
+ip netns exec "$CNS" env RUST_BACKTRACE=1 "$CLI" --config "$WORK/client2.toml" --verbose --no-auto-route \
   > /tmp/cli2.log 2>&1 &
 CLI2_PID=$!
 for _ in $(seq 1 50); do
