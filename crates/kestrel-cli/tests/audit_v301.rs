@@ -4,8 +4,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use kestrel_cli::{is_forbidden_dst, make_assign_frame, parse_assign_frame, reconnect_backoff, valid_tunnel_ip, valid_tunnel_ip6};
-use kestrel_crypto::{HandshakeInput, KemKeySet, KemKeypair, client_finish, client_offer, make_rekey_frame, parse_rekey_frame, server_accept, server_offer};
+use kestrel_crypto::{HEADROOM, HandshakeInput, KemKeySet, KemKeypair, client_finish, client_offer, make_rekey_frame, parse_rekey_frame, server_accept, server_offer};
 use kestrel_stealth::unwrap_app_data;
+use kestrel_transport::migrate_aad;
 
 fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
     match r {
@@ -75,4 +76,23 @@ fn ipv4_options_spoof_rejected() {
     p.extend_from_slice(&[169, 254, 169, 254]); // real forbidden dst
     assert!(kestrel_tun::extract_addrs(&p).is_none());
     assert!(!kestrel_cli::blocked_packet(&p)); // caller drops unparsable packets
+}
+
+#[test]
+fn migration_with_distinct_cids_works() {
+    let old_cid = 0x1111_2222_3333_4444u64;
+    let new_cid = 0xABCD_EF01_2345_6789u64;
+    let (mut client, mut server) = pair();
+    let aad = migrate_aad(new_cid, 7);
+    let mut b = kestrel_crypto::alloc(8);
+    if let Some(p) = b.get_mut(HEADROOM..) {
+        p.copy_from_slice(&old_cid.to_be_bytes());
+    }
+    let seq = ok(client.seal(&aad, &mut b));
+    let ct = b.get(HEADROOM..).unwrap_or_default().to_vec();
+    let mut mbuf = kestrel_crypto::alloc(0);
+    mbuf.clear();
+    mbuf.extend_from_slice(&ct);
+    ok(server.open_raw(seq, &aad, &mut mbuf));
+    assert_eq!(mbuf.as_ref(), old_cid.to_be_bytes());
 }

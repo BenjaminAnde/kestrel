@@ -460,8 +460,7 @@ async fn main() {
             while let Ok(Some(msg)) = tokio::time::timeout(PEER_TTL, rx.recv()).await {
                 if let TcpMsg::Migration(mcid, mseq, mct) = msg {
                     let mut mbuf = BytesMut::from(mct.as_slice());
-                    let claimed_old = mct.get(..8).and_then(|v| v.try_into().ok()).map(u64::from_be_bytes).unwrap_or(0);
-                    let maad = migrate_aad(claimed_old, mcid, mseq);
+                    let maad = migrate_aad(mcid, mseq);
                     let ok = match shared.lock() {
                         Ok(mut s) => s.open_raw(mseq, &maad, &mut mbuf).is_ok(),
                         Err(_) => false,

@@ -6,6 +6,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v3.0.0
 
 ## [Unreleased]
 
+## [3.0.3] - 2026-12-11
+
+Third AUDIT.md pass (P0 wave).
+
+### Fixed
+
+- **CRIT-01:** migration `0x4D` AAD is `new_conn_id || seq` again; the server
+  reads `old_conn_id` from the decrypted payload, not from the ciphertext.
+
 ## [3.0.2] - 2026-12-10
 
 Second AUDIT2026 pass: P0 blockers and P1 hardening, plus data-plane optimization.
@@ -115,7 +124,8 @@ First public release.
 - IPv4/IPv6 dual stack and `--auto-route` with rollback on exit.
 - One-line server installer and `kestrel://` connection URIs.
 
-[Unreleased]: https://github.com/BenjaminAnde/kestrel/compare/v3.0.2...HEAD
+[Unreleased]: https://github.com/BenjaminAnde/kestrel/compare/v3.0.3...HEAD
+[3.0.3]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.0.3
 [3.0.2]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.0.2
 [3.0.1]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.0.1
 [3.0.0]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.0.0

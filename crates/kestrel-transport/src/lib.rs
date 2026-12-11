@@ -107,10 +107,10 @@ pub fn data_aad(hdr: UdpHeader) -> [u8; HEADER_LEN] {
     out
 }
 
-/// AAD for migration frames: binds old conn_id, new conn_id and frame seq.
-pub fn migrate_aad(old_cid: u64, conn_id: u64, seq: u64) -> Vec<u8> {
-    let mut out = old_cid.to_be_bytes().to_vec();
-    out.extend_from_slice(&conn_id.to_be_bytes());
+/// AAD for migration frames: `new_conn_id || seq` (SPEC §6).
+/// `old_conn_id` lives in the plaintext payload and is read only after AEAD.
+pub fn migrate_aad(conn_id: u64, seq: u64) -> Vec<u8> {
+    let mut out = conn_id.to_be_bytes().to_vec();
     out.extend_from_slice(&seq.to_be_bytes());
     out
 }
@@ -1465,7 +1465,7 @@ impl ClientTransport {
 
         let old_cid = self.udp_conn_id;
         let migrate_seq = sess.tx_seq();
-        let aad = migrate_aad(old_cid, new_cid, migrate_seq);
+        let aad = migrate_aad(new_cid, migrate_seq);
         let mut mb = alloc(24);
         if let Some(p) = mb.get_mut(HEADROOM..) {
             if let Some(v) = p.get_mut(..8) {
@@ -2401,7 +2401,7 @@ mod tests {
             };
             let mseq = u64::from_be_bytes(mh.get(11..19).unwrap_or(&[0; 8]).try_into().unwrap_or([0; 8]));
             let mut mbuf = BytesMut::from(mct.as_slice());
-            if sess.open_raw(mseq, &migrate_aad(cid, cid, mseq), &mut mbuf).is_err() {
+            if sess.open_raw(mseq, &migrate_aad(cid, mseq), &mut mbuf).is_err() {
                 return;
             }
             let fh = match read_tls_frame(&mut s).await {

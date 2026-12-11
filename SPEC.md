@@ -167,6 +167,8 @@ uint8  ciphertext[ciphertext_length];
   have the length of the encapsulated IP packet.
 - **`0x4D` (migration):** AEAD-protected `old_conn_id[8]` with
   `aad = new_conn_id || seq`, used when a client falls back from UDP to TCP.
+  The old id is plaintext *inside* the ciphertext and MUST be read only after
+  successful `open_raw()` — it can never be part of the AAD.
 
 ## 6a. v2 Rekey Frame (`0x52`)
 
