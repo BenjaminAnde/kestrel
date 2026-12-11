@@ -36,4 +36,4 @@ kestrel-transport = { version = "3.0.2", path = "../kestrel-transport" }
 kestrel-tun = { version = "3.0.2", path = "../kestrel-tun" }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1.54", features = ["full"] }
-toml = "0.9"
+toml = "1.2"
