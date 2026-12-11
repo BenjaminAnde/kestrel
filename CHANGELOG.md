@@ -44,6 +44,8 @@ upgrades from v3.0.2 need this step.
 - **HIGH-07:** `install.sh` derives its default version from `Cargo.toml`
   (fallback for standalone `curl | bash`), README one-liner updated and CI
   checks installer/README versions against the workspace manifest.
+- **MED-09:** migration no longer rejects peers sharing a public IP (CGNAT or
+  stale reaper entries); the old `AllowedIps` owner is removed on adoption.
 - **CRIT-03 (partial):** the 45 s Bloom generation is capped at 2048 replay
   insertions; over-budget inserts fail closed to the decoy, increment
   `BLOOM_REJECTED_TOTAL` and penalise the source to 1 handshake / 60 s.

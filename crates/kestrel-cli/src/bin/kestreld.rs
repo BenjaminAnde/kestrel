@@ -481,11 +481,10 @@ async fn main() {
                             _ => false,
                         };
                         let fresh = !stale;
-                        let shared_ip_peers = match t.lock().await.peers.read() {
-                            Ok(g) => g.values().filter(|p| Some(p.addr.ip()) == bound_addr).count(),
-                            Err(_) => break,
-                        };
-                        if !bound || !fresh || shared_ip_peers > 1 {
+                        // Several conn_ids can legitimately share one public IP
+                        // (CGNAT, or stale peers awaiting the 180 s reaper).
+                        // `bound` + `fresh` already prove ownership of old_cid.
+                        if !bound || !fresh {
                             break;
                         }
                         let adopted = match assigned_c.lock() {
@@ -503,6 +502,10 @@ async fn main() {
                             }
                             a.add_host(IpAddr::V4(ip), cid);
                             a.add_host(IpAddr::V6(assign_v6(ip)), cid);
+                            // Drop the stale owner so outbound replies cannot be
+                            // routed to the old conn_id after migration.
+                            a.remove_host(&IpAddr::V4(ip), old_cid);
+                            a.remove_host(&IpAddr::V6(assign_v6(ip)), old_cid);
                             if let Err(e) = tun_route.add_routes(&[format!("{ip}/32")]) {
                                 eprintln!("tun route: {e:?}");
                             }
