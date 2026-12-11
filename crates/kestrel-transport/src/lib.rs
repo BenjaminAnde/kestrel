@@ -1977,17 +1977,6 @@ impl ServerTransport {
     pub fn addr_of(&self, conn_id: u64) -> Option<SocketAddr> {
         self.peers.read().ok()?.get(&conn_id).map(|v| v.addr)
     }
-    /// A failback UDP datagram proves the client's current source. Rebind the
-    /// peer so downlink goes to the live socket rather than the address cached
-    /// before the TCP fallback (which may have been rebound after EPERM).
-    pub fn set_peer_addr(&self, conn_id: u64, addr: SocketAddr) {
-        if let Ok(mut peers) = self.peers.write()
-            && let Some(peer) = peers.get_mut(&conn_id)
-        {
-            peer.addr = addr;
-            peer.pending_addr = None;
-        }
-    }
 
     /// Wire v2: prepare a masked `0x52` epoch-change datagram when the
     /// downlink AEAD counter is exhausted. Peers rekey on receipt.
@@ -3087,7 +3076,7 @@ mod tests {
         assert!(c.on_tcp()); // TCP path stays alive until Pong
     }
     #[tokio::test]
-    async fn pong_carries_key_hint_and_rebinds_peer_addr() {
+    async fn pong_carries_key_hint() {
         let (cs, ss, _) = pair();
         let srv = ok(ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())));
         let cid = 7u64;
@@ -3102,8 +3091,5 @@ mod tests {
         let h = srv.check_probe(buf.get(..n).unwrap()).expect("probe rejected");
         let pong = srv.build_probe_reply_with_hint(h).expect("no pong");
         assert_eq!(&pong[..KEY_HINT_LEN], &c.hdr_hint);
-        let fresh: SocketAddr = "127.0.0.1:2222".parse().unwrap();
-        srv.set_peer_addr(cid, fresh);
-        assert_eq!(srv.addr_of(cid), Some(fresh));
     }
 }

@@ -164,10 +164,6 @@ async fn main() {
     }
     let tun = Arc::new(device);
     let assigned: Arc<Mutex<HashMap<Ipv4Addr, u64>>> = Arc::new(Mutex::new(HashMap::new()));
-    // old conn_id -> (temporary TCP conn_id, reassigned address). Undone when
-    // the first UDP data datagram proves the client is back on its old cid.
-    type Migration = Arc<Mutex<HashMap<u64, (u64, Ipv4Addr)>>>;
-    let migrated: Migration = Arc::new(Mutex::new(HashMap::new()));
     type Writer = Arc<tokio::sync::Mutex<OwnedWriteHalf>>;
     let tcp_writers: Arc<Mutex<HashMap<u64, Writer>>> = Arc::new(Mutex::new(HashMap::new()));
 
@@ -176,7 +172,6 @@ async fn main() {
     let io_udp = tun.clone();
     let tr_udp = transport.clone();
     let assigned_udp = assigned.clone();
-    let migrated_udp = migrated.clone();
     let writers_udp = tcp_writers.clone();
     tokio::spawn(async move {
         let mut b = BytesMut::with_capacity(2048);
@@ -211,24 +206,6 @@ async fn main() {
                 match handled {
                     Ok(Some((cid, _, plain))) => {
                         t_udp.lock().await.touch(cid);
-                        // First UDP datagram after a TCP failover: undo the 0x4D
-                        // migration. Keeping the address on the temporary TCP cid
-                        // left the ACL pointing at a dead tcp_writer and dropped
-                        // every failback downlink. Probes only test reachability;
-                        // the client may still send uplink over TCP at that point.
-                        if let Some((tcp_cid, ip)) = migrated_udp.lock().ok().and_then(|mut m| m.remove(&cid)) {
-                            if let Ok(mut m) = assigned_udp.lock() {
-                                m.insert(ip, cid);
-                            }
-                            a_udp.add_host(IpAddr::V4(ip), cid);
-                            a_udp.add_host(IpAddr::V6(assign_v6(ip)), cid);
-                            a_udp.remove_host(&IpAddr::V4(ip), tcp_cid);
-                            a_udp.remove_host(&IpAddr::V6(assign_v6(ip)), tcp_cid);
-                            if let Ok(mut w) = writers_udp.lock() {
-                                w.remove(&tcp_cid);
-                            }
-                            t_udp.lock().await.set_peer_addr(cid, from);
-                        }
                         // A valid UDP datagram means the client is back in UDP_ACTIVE:
                         // drop its (possibly dead) TCP writer and re-bind the assigned
                         // addresses to this conn_id before checking the source.
@@ -406,7 +383,6 @@ async fn main() {
         let io = tun.clone();
         let tun_route = tun.clone();
         let assigned_c = assigned_tcp.clone();
-        let migrated_c = migrated.clone();
         let writers_tcp = tcp_writers.clone();
         tokio::spawn(async move {
             let Ok(Ok(_permit)) = tokio::time::timeout(Duration::from_secs(1), sem.acquire_owned()).await else {
@@ -532,9 +508,6 @@ async fn main() {
                             // routed to the old conn_id after migration.
                             a.remove_host(&IpAddr::V4(ip), old_cid);
                             a.remove_host(&IpAddr::V6(assign_v6(ip)), old_cid);
-                            if let Ok(mut m) = migrated_c.lock() {
-                                m.insert(old_cid, (cid, ip));
-                            }
                             if let Err(e) = tun_route.add_routes(&[format!("{ip}/32")]) {
                                 eprintln!("tun route: {e:?}");
                             }
