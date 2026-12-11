@@ -10,20 +10,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v3.0.0
 
 Third AUDIT.md pass (P0 wave).
 
+### ⚠️ BREAKING CHANGE
+
+v3.0.3 enforces `0600` permissions for both config files at startup
+(`check_config_mode`). Files copied from older releases with `0644`/`0700`
+will be rejected with `config must be 0600`. Before starting v3.0.3:
+
+```bash
+sudo chmod 600 /etc/kestrel/server.toml
+sudo chmod 600 /etc/kestrel/client.toml   # if you use a config file
+```
+
+The installer already writes configs under `umask 077`; only manual setups and
+upgrades from v3.0.2 need this step.
+
 ### Fixed
 
 - **CRIT-01:** migration `0x4D` AAD is `new_conn_id || seq` again; the server
   reads `old_conn_id` from the decrypted payload, not from the ciphertext.
-- **HIGH-05 (corrected):** TCP rekey is deferred until the client returns to UDP
-  instead of forcing a reconnect; the forced reconnect dropped the TUN and
-  broke the TCP-failover combat scenario.
+
 - **CRIT-02:** client resyncs `(conn_id, AllowedIps)` at the top of every loop
   iteration, so downlink packets are accepted after reconnect/failover.
 - **HIGH-04:** server confirms a FEC group only after successful recovery;
   uplink FEC now restores a single lost packet.
-- **HIGH-05 (partial):** TCP fallback no longer writes a raw `0x52` frame;
-  `TransportError::RekeyRequired` makes the CLI reconnect before the epoch
-  threshold. Full in-band TCP rekey deferred to v3.1 (see `TECH_DEBT.md`).
+- **HIGH-05 (partial):** TCP fallback never writes a raw `0x52` frame; rekey is
+  deferred until the client returns to UDP. A forced reconnect from the TCP
+  path dropped the TUN and broke the failover scenario, so it was removed.
+  Full in-band TCP rekey deferred to v3.1 (see `TECH_DEBT.md`).
 - **MED-08:** server-initiated rekey reindexes the old header hint instead of
   accumulating a stale `key_index` entry per epoch.
 - **HIGH-06:** `ServerConfig`, `ClientConfig`, `RotationKeyConfig` and

@@ -30,6 +30,20 @@ site for active probers.
 >
 > Wire format: [SPEC.md](SPEC.md) · License: [MIT](LICENSE).
 
+## Upgrade from v3.0.2
+
+**Breaking:** v3.0.3 requires both config files to be exactly `0600`. If you
+upgrade an existing installation, fix permissions before restarting:
+
+```bash
+sudo chmod 600 /etc/kestrel/server.toml
+sudo chmod 600 /etc/kestrel/client.toml   # if present
+systemctl restart kestreld
+```
+
+Otherwise startup fails with `config must be 0600 (no group/world access)`.
+Fresh installs are unaffected: `install.sh` writes configs under `umask 077`.
+
 ---
 
 ## Why Kestrel
