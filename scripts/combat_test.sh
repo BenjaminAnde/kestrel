@@ -205,7 +205,9 @@ tun_ip6 = "fd00:6b65:7374::2"
 assign_ip_from_server = true
 allowed_ips = ["0.0.0.0/0", "::/0"]
 brutal_mbps = 50
-auto_route = false
+# validate_client() rejects auto_route=false before the CLI flag is applied;
+# the harness opts out with --no-auto-route instead (line 283/505).
+auto_route = true
 fallback_addr = "$SRV_IP:$DECOY_PORT"
 EOF
 chmod 600 "$WORK/server.toml" "$WORK/client.toml"
