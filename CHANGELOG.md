@@ -51,6 +51,18 @@ upgrades from v3.0.2 need this step.
   `BLOOM_REJECTED_TOTAL` and penalise the source to 1 handshake / 60 s.
   Per-client replay keys remain a v3.1 wire change (see `TECH_DEBT.md`).
 
+### PoC → permanent regressions
+
+| PoC | Regression test |
+| :-- | :-- |
+| PoC-1 | `migration_with_distinct_cids_works` |
+| PoC-2 | `server_fec_recovers_one_lost_packet` |
+| PoC-3 | `config_debug_does_not_leak_secrets` |
+| PoC-4 | `bloom_budget_prevents_saturation` |
+| PoC-5 | `rekey_in_tcp_is_deferred` |
+| PoC-6 | `reconnect_downlink_accepted` |
+| PoC-7 | `server_rekey_reindex_hint` |
+
 ## [3.0.2] - 2026-12-10
 
 Second AUDIT2026 pass: P0 blockers and P1 hardening, plus data-plane optimization.
