@@ -304,6 +304,11 @@ impl AllowedIps {
             }
         }
     }
+    /// Snapshot dynamic owners so an ACL rebuild can preserve other peers.
+    pub fn dynamic_hosts(&self) -> Vec<(IpAddr, u64)> {
+        self.dynamic.read().map(|d| d.iter().flat_map(|(ip, owners)| owners.iter().map(move |cid| (*ip, *cid))).collect()).unwrap_or_default()
+    }
+
     /// Drop a conn_id from every dynamic owner list (peer teardown). A migrated
     /// IP is owned by both the old and the new conn_id, so per-IP removal is
     /// not enough: whichever peer dies first would leave the other stale.

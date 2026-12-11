@@ -4,7 +4,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use kestrel_cli::{
-    ClientConfig, RotationKeyConfig, ServerConfig, is_forbidden_dst, load_client, make_assign_frame, parse_assign_frame, reconnect_backoff, resync_allowed, valid_tunnel_ip, valid_tunnel_ip6,
+    ClientConfig, RotationKeyConfig, ServerConfig, build_allowed, is_forbidden_dst, load_client, make_assign_frame, parse_assign_frame, reconnect_backoff, resync_allowed, valid_tunnel_ip,
+    valid_tunnel_ip6,
 };
 use kestrel_crypto::{HEADROOM, HandshakeInput, KemKeySet, KemKeypair, client_finish, client_offer, make_rekey_frame, parse_rekey_frame, server_accept, server_offer};
 use kestrel_stealth::unwrap_app_data;
@@ -180,4 +181,22 @@ fn migration_with_distinct_cids_works() {
     mbuf.extend_from_slice(&ct);
     ok(server.open_raw(seq, &aad, &mut mbuf));
     assert_eq!(mbuf.as_ref(), old_cid.to_be_bytes());
+}
+
+#[test]
+fn multi_client_acl_survives_resync() {
+    let old = 0x1111_2222_3333_4444u64;
+    let other = 0xAAAA_BBBB_CCCC_DDDDu64;
+    let new = 0x9999_8888_7777_6666u64;
+    let mut allowed = ok(build_allowed(&["10.0.0.0/24".into()], old));
+    allowed.add_host(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), old);
+    allowed.add_host(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)), other);
+    let mut cid = old;
+    ok(resync_allowed(&mut cid, &mut allowed, new));
+    let mut p2 = vec![0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0];
+    p2.extend_from_slice(&[10, 0, 0, 2, 10, 0, 0, 1]);
+    let mut p3 = p2.clone();
+    p3[12..16].copy_from_slice(&[10, 0, 0, 3]);
+    assert!(allowed.allows_in(&p2, new));
+    assert!(allowed.allows_in(&p3, other));
 }

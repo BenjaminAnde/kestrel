@@ -457,8 +457,17 @@ pub fn resync_allowed(cid: &mut u64, allowed: &mut AllowedIps, new_cid: u64) -> 
     if *cid == new_cid {
         return Ok(());
     }
+    // Rebuilding the prefix trie must not drop other peers' dynamic owners
+    // (multi-client / shared CGNAT).
+    let hosts = allowed.dynamic_hosts();
+    let old_cid = *cid;
     *cid = new_cid;
     *allowed = build_allowed(&["10.0.0.0/24".into(), "fd00:6b65:7374::/64".into()], new_cid)?;
+    for (ip, owner) in hosts {
+        if owner != old_cid {
+            allowed.add_host(ip, owner);
+        }
+    }
     Ok(())
 }
 
