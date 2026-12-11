@@ -208,6 +208,7 @@ brutal_mbps = 50
 auto_route = false
 fallback_addr = "$SRV_IP:$DECOY_PORT"
 EOF
+chmod 600 "$WORK/server.toml" "$WORK/client.toml"
 
 log "create netns + veth"
 ip netns add "$SNS"
@@ -500,6 +501,7 @@ sed -e "s|^tun_name = .*|tun_name = \"$TUN_CLI2\"|" \
     -e "s|^tun_ip = .*|tun_ip = \"10.0.0.3\"|" \
     -e "s|^allowed_ips = .*|allowed_ips = [\"10.0.0.0/24\", \"fd00:6b65:7374::/64\"]|" \
     "$WORK/client.toml" > "$WORK/client2.toml"
+chmod 600 "$WORK/client2.toml"
 ip netns exec "$CNS" env RUST_BACKTRACE=1 "$CLI" --config "$WORK/client2.toml" --verbose \
   > /tmp/cli2.log 2>&1 &
 CLI2_PID=$!
