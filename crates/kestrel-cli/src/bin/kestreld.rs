@@ -194,10 +194,8 @@ async fn main() {
                     if let Some(ip) = adopted {
                         a_udp.add_host(IpAddr::V4(ip), h.conn_id);
                     }
-                    // A Pong must carry the key hint: the raw build_probe_reply()
-                    // datagram is unmatchable and the client stays on TCP forever.
-                    let pong = { t_udp.lock().await.build_probe_reply_with_hint(h) };
-                    if let Some(dg) = pong {
+                    let reply = { t_udp.lock().await.build_probe_reply(h) };
+                    if let Some(dg) = reply {
                         let _ = sock.send_to(&dg, from).await;
                     }
                     continue;
