@@ -24,7 +24,7 @@ name = "audit_v301"
 path = "tests/audit_v301.rs"
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 blake3 = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
