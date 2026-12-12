@@ -39,9 +39,17 @@ is retained. TCP test setup is deduplicated to keep the regression in budget.
 The isolated UDP combat passes (`FAIL_COUNT=0`, baseline `3`); this does not
 prove UDP FEC recovery while production Pong and failback ownership are open.
 
+**FAIL_COUNT=0 на aa042d9 достигнут без production Pong; клиент мог оставаться
+на TCP; FEC-путь этим прогоном НЕ подтверждён.**
+
 **Test LoC:** test LoC временно на потолке, требуется компакция под failback/FEC
 регрессии. The current working tree measures `5131 prod / 2250 test`; the
 `5200/2250` ceilings remain unchanged.
+
+**V304-TLS:** application record lengths now use the TLS length field at
+`3..5`. Empty, boundary and MTU frames round-trip; truncated records are
+rejected by `app_data_roundtrip_preserves_mtu_frame`. This removes the
+decoder's accidental 769-byte inner-frame limit on the TCP fallback.
 
 **Bloom replay budget (partial CRIT-03 fix):** a 45 s generation now accepts at
 most 2048 replay insertions; further attempts are rejected, counted in

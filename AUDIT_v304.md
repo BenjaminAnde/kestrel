@@ -41,7 +41,7 @@ Release-бинарники базы скопированы до production-пр�
 
 | ID | Корень и ожидаемое поведение | Регрессионный тест | Статус |
 |---|---|---|---|
-| V304-UDP | Успешный UDP send устанавливал паузу 3 с перед следующим пакетом. Активный UDP должен отправлять следующий пакет без backoff. | `active_udp_second_send_is_prompt`: timeout 500 мс и получение обоих пакетов сервером | Исправлен; отдельный combat `FAIL_COUNT=0` |
+| V304-UDP | Успешный UDP send устанавливал паузу 3 с перед следующим пакетом. Активный UDP должен отправлять следующий пакет без backoff. | `active_udp_second_send_is_prompt`: timeout 500 мс и получение обоих пакетов сервером | Закрыт `aa042d9`; отдельный combat `FAIL_COUNT=0` |
 | V304-TLS | `unwrap_app_data` читал TLS version `1..3` как длину записи; MTU-кадр 1340 байт отвергался. Длина находится в `3..5`. | `app_data_roundtrip_preserves_mtu_frame`: 0, 768, 769, 770, 1340, 1379, 1400 байт и усечённые записи | Исправлен; workspace tests прошли |
 | V304-PONG | Production `build_probe_reply` возвращал Pong без 8-байтного hint; helper `reply_probe` добавлял его отдельно. Оба пути должны выдавать один полный datagram. | `production_probe_reply_includes_key_hint`; существующий `two_clients_isolation_and_full_failback` сохранён | Исправлен; workspace tests прошли |
 | V304-OWNER | Migration переносит assigned owner с UDP cid на TCP cid. TCP reader cleanup удаляет writer, но не возвращает IPv4/IPv6 owner сохранённой UDP-сессии. | Требуется проверка production helper, двух адресных семейств и изоляции второго клиента | Подтверждён трассировкой; регрессия готовится |
@@ -95,9 +95,17 @@ SLOWLORIS и оба клиента прошли. Production Pong ещё не и�
 снимке: прохождение FEC ping stage может использовать TCP и не доказывает
 корректность XOR-FEC на UDP.
 
+**FAIL_COUNT=0 на aa042d9 достигнут без production Pong; клиент мог оставаться
+на TCP; FEC-путь этим прогоном НЕ подтверждён.**
+
 После рабочих исправлений V304-TLS/V304-PONG полный workspace suite,
 clippy, fmt, fuzz и release build прошли. Последний LoC — `5131 / 2250`.
 Завершённый combat для этих исправлений ещё не записан.
+
+Отдельный TLS-снимок относительно `aa042d9` прошёл целевой тест и полный набор:
+workspace/all-targets tests, clippy, fmt, LoC `5131 / 2240`, fuzz `--locked`,
+release build. Результаты: `/tmp/opencode/kestrel-v304-tls-final/`.
+Combat «TLS без Pong» записывается в `/tmp/opencode/kestrel-v304-tls/`.
 
 Оптимизации допустимы после зелёного P0/P1, с измерениями до/после.
 Потолки остаются `5200/2250`, цель — `5000/2000`.

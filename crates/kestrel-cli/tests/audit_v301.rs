@@ -11,6 +11,16 @@ use kestrel_crypto::{HEADROOM, HandshakeInput, KemKeySet, KemKeypair, client_fin
 use kestrel_stealth::unwrap_app_data;
 use kestrel_transport::migrate_aad;
 
+#[test]
+fn app_data_roundtrip_preserves_mtu_frame() {
+    for frame in [0, 768, 769, 770, 1340, 1379, 1400].map(|n| vec![0x18; n]) {
+        let mut record = kestrel_stealth::wrap_app_data(&frame);
+        assert_eq!(unwrap_app_data(&record).as_deref(), Some(frame.as_slice()));
+        record.pop();
+        assert!(unwrap_app_data(&record).is_none(), "truncated TLS record accepted at {}", frame.len());
+    }
+}
+
 fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
     match r {
         Ok(v) => v,

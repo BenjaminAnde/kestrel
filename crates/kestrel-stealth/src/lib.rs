@@ -701,7 +701,7 @@ pub fn unwrap_app_data(record: &[u8]) -> Option<Vec<u8>> {
     if record.first().copied() != Some(APP_DATA_TYPE) {
         return None;
     }
-    let len = be_u16(record.get(1..3)?)? as usize;
+    let len = be_u16(record.get(3..5)?)? as usize;
     let body = record.get(5..5 + len)?;
     let inner = be_u16(body.get(..2)?)? as usize;
     body.get(2..2 + inner).map(|v| v.to_vec())

@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v3.0.0
 - **V304-UDP:** a successful UDP send no longer starts a three-second backoff
   before the next packet. The regression verifies prompt transmission and
   server-side delivery of both datagrams.
+- **V304-TLS:** decode the TLS record length at bytes `3..5`, preserving MTU
+  application frames on TCP fallback. The regression covers empty frames,
+  the old failure boundary, 1340–1400-byte frames, and truncated records.
 
 ## [3.0.3] - 2026-12-11
 
