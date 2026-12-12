@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# shellcheck source=scripts/combat_loss.sh
 source "$(dirname "$0")/combat_loss.sh"
 
 for expected in 0 1 12 100 0.5 10.5 14.5 99.5; do
