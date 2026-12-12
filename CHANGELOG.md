@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v3.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **V304-UDP:** a successful UDP send no longer starts a three-second backoff
+  before the next packet. The regression verifies prompt transmission and
+  server-side delivery of both datagrams.
+
 ## [3.0.3] - 2026-12-11
 
 Third AUDIT.md pass (P0 wave).

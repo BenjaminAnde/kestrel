@@ -1,0 +1,106 @@
+# Kestrel v3.0.3 — code review и проверка корректности
+
+База: `361d20c698faec08bc0045e874860823ff1b8d20`, ветка `main`,
+рабочая копия `/home/thomas/kestrel`. Версия и wire format не меняются.
+Дата проверки: 2026-12-13. Отчёт обновляется по мере завершения регрессий.
+Локальные коммиты разрешены; push и создание тегов запрещены.
+
+## Область проверки
+
+Инвентаризация `git ls-files`: 60 tracked-файлов. Прочитаны Rust-модули,
+интеграционные тесты, manifests, lockfile, семь fuzz targets, scripts, deploy,
+CI и документация. Утверждения старых отчётов проверяются по текущему коду.
+Исходные незакоммиченные регрессии сохранены в
+`/tmp/opencode/kestrel-initial.patch`; прежний черновик этого отчёта сохранён
+в `/tmp/opencode/kestrel-original-audit-v304.md`.
+
+## Измеренный baseline
+
+Release-бинарники базы скопированы до production-правок в
+`/tmp/opencode/kestrel-baseline/`. Полный combat с этими бинарниками:
+`03:33:59–03:39:28`, `FAIL_COUNT=3`:
+
+| Проверка | Наблюдение |
+|---|---|
+| `FEC_RECOVERY` | 200 pings, 18 ответов, 91% потерь при netem 12% |
+| `SLOWLORIS` | Ping существующего туннеля не прошёл |
+| `MULTI_CLIENT1_PING` | Первый клиент не получил ответы; второй прошёл |
+| IPv4/IPv6 до блокировки, на TCP и после снятия блокировки | Прошли; задержки IPv6 доходили до 4,6 с |
+| ACL canaries, keepalive, SIGTERM rollback | Прошли |
+
+Лог: `/tmp/opencode/kestrel-baseline/combat.log`; диагностика сохранена в
+`/tmp/opencode/kestrel-baseline/diagnostics/`. Эти три падения не доказывают
+три независимых корня. Успешный ping после снятия блокировки также не
+доказывает завершение TCP→UDP failback.
+
+Исходный LoC без новых регрессий: `5131 prod / 2239 test`.
+Три входные регрессии увеличивали тестовый объём до `2265`, выше потолка 2250.
+Дедупликация setup пяти TCP-тестов сохраняет проверки и освобождает бюджет.
+
+## Подтверждённые bugs
+
+| ID | Корень и ожидаемое поведение | Регрессионный тест | Статус |
+|---|---|---|---|
+| V304-UDP | Успешный UDP send устанавливал паузу 3 с перед следующим пакетом. Активный UDP должен отправлять следующий пакет без backoff. | `active_udp_second_send_is_prompt`: timeout 500 мс и получение обоих пакетов сервером | Исправлен; отдельный combat `FAIL_COUNT=0` |
+| V304-TLS | `unwrap_app_data` читал TLS version `1..3` как длину записи; MTU-кадр 1340 байт отвергался. Длина находится в `3..5`. | `app_data_roundtrip_preserves_mtu_frame`: 0, 768, 769, 770, 1340, 1379, 1400 байт и усечённые записи | Исправлен; workspace tests прошли |
+| V304-PONG | Production `build_probe_reply` возвращал Pong без 8-байтного hint; helper `reply_probe` добавлял его отдельно. Оба пути должны выдавать один полный datagram. | `production_probe_reply_includes_key_hint`; существующий `two_clients_isolation_and_full_failback` сохранён | Исправлен; workspace tests прошли |
+| V304-OWNER | Migration переносит assigned owner с UDP cid на TCP cid. TCP reader cleanup удаляет writer, но не возвращает IPv4/IPv6 owner сохранённой UDP-сессии. | Требуется проверка production helper, двух адресных семейств и изоляции второго клиента | Подтверждён трассировкой; регрессия готовится |
+| V304-FEC | Uplink parity уходит до восьмого data; `on_data` не запускает recovery после ранней parity. Receive-код при таком recovery подменил бы текущий пакет восстановленным. | Требуются обе стороны, ранняя parity, поздний data, одна потеря и доставка всех восьми plaintext | Подтверждён трассировкой; регрессия готовится |
+| V304-QUALITY | `degraded` считает sent/recv до завершения FEC-группы; первая незавершённая отправка уже даёт 100% loss. | `failover_not_triggered_by_fec_recoverable_loss` готовится | Подтверждён трассировкой; регрессия готовится |
+
+## Сверка прежних ID
+
+| ID | Фактическое состояние базы |
+|---|---|
+| CRIT-01 | AAD `new_cid || seq`, old cid читается из plaintext. Регрессия `migration_with_distinct_cids_works` сохранена. Проверка владения старой сессией по source IP остаётся слабой за общим NAT. |
+| CRIT-02 | `resync_allowed` вызывается в начале клиентского цикла; утверждение прежнего черновика об отсутствии resync неверно. Серверный owner при failback — отдельный V304-OWNER. |
+| CRIT-03 | Бюджет Bloom 2048 вставок/45 с и penalty реализованы; `bloom_budget_prevents_saturation` сохранён. Общий PSK и глобальный бюджет остаются ограничением. |
+| HIGH-04 | Подтверждение FEC-группы выполняется после AEAD recovery; `server_fec_recovers_one_lost_packet` сохранён. Ordering и доставка позднего data требуют V304-FEC. |
+| HIGH-05 | TCP rekey отложен до UDP; regression `rekey_in_tcp_is_deferred` сохранена. Полного TCP rekey нет. |
+| HIGH-06 | Debug конфигураций редактирует секреты; соответствующая регрессия сохранена. |
+| HIGH-07 | Installer fallback соответствует 3.0.3, версия сверяется в CI. |
+| MED-08 | Hint reindex реализован; `server_rekey_reindex_hint` сохранён. |
+| OPT-X22 / HIGH-01 | Оба `die()` вызывают `run_panic_undo()`. Повторный фикс не требуется. |
+
+## Что НЕ подтвердилось
+
+- `resync_allowed` уже вызывается в начале каждой итерации клиентского цикла;
+  его отсутствие после reconnect кодом не подтверждается.
+- Оба `die()` вызывают `run_panic_undo()` перед `process::exit`.
+- Idle TCP сам по себе не порождает `TcpDisconnected`: живой fallback остаётся
+  активным до Pong, ошибки записи или закрытия TCP reader. Проверки
+  `idle_tcp_fallback_does_not_emit_disconnect` и
+  `udp_eperm_does_not_reconnect_while_tcp_alive` сохранены.
+- Baseline-падения `SLOWLORIS` и `MULTI_CLIENT1_PING` ещё не изолированы от
+  предшествующей деградации FEC; считать их known-flaky netns преждевременно.
+
+## Следующие проверки
+
+Перед следующей production-правкой освободить минимум 30–50 test LoC
+дедупликацией setup без удаления assertions. Далее — отдельные корни:
+late-data FEC recovery с доставкой обоих пакетов и AEAD до `confirm`,
+возврат assigned IPv4/IPv6 owner после TCP через production-путь,
+решение failover только после окна восстановления FEC. После исправлений
+проверить `SLOWLORIS` и `MULTI_CLIENT1_PING` тремя combat-прогонами подряд.
+
+## Проверки и ограничения результата
+
+Для отдельного снимка V304-UDP выполнены workspace/all-targets tests, clippy с
+`-D warnings`, fmt, LoC и release build: все прошли, LoC `5131 / 2231`.
+Fuzz `--locked` также прошёл после копирования существующего игнорируемого
+`fuzz/Cargo.lock` в снимок. Lockfile не изменён.
+Отдельная UDP-регрессия прошла за 20 мс. Combat на копии соответствующих
+release-бинарников завершён `03:40:00–03:44:56`: `FAIL_COUNT=0`. FEC,
+SLOWLORIS и оба клиента прошли. Production Pong ещё не исправлен в этом
+снимке: прохождение FEC ping stage может использовать TCP и не доказывает
+корректность XOR-FEC на UDP.
+
+После рабочих исправлений V304-TLS/V304-PONG полный workspace suite,
+clippy, fmt, fuzz и release build прошли. Последний LoC — `5131 / 2250`.
+Завершённый combat для этих исправлений ещё не записан.
+
+Оптимизации допустимы после зелёного P0/P1, с измерениями до/после.
+Потолки остаются `5200/2250`, цель — `5000/2000`.
+`OPT-T17` и `OPT-X15..X20` исключены из оптимизаций.
+Числа из старого отчёта для другого worktree не являются результатами
+этой рабочей копии.

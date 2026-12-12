@@ -26,11 +26,22 @@ forward-looking plan only.
 
 ## Known Limitations (v3.0.0)
 
-**Combat Test Flakiness in netns:** The `combat_test.sh` script can be flaky when
-run inside `netns` due to Linux kernel caching `EPERM` (ICMP port unreachable).
-This is a limitation of the test environment, not the Kestrel protocol.
-Successful runs are documented (e.g., `combat_run2.log`). Real-world testing on
-VPS is required for validation.
+**Combat baseline (2026-12-13):** unchanged `361d20c` release binaries produce
+`FAIL_COUNT=3`: FEC recovery (91% loss at 12% netem), slowloris tunnel ping,
+and the first client's multi-client ping. IPv6 passes in this run with delays
+up to 4.6 s. These failures require root-cause analysis; attributing them all
+to kernel EPERM caching is not supported by the result. See
+[AUDIT_v304.md](../AUDIT_v304.md) for measured checks and regressions.
+
+**V304-UDP:** successful sends incorrectly imposed a three-second delay on
+the next UDP packet. The fix clears that delay; actual EPERM retry backoff
+is retained. TCP test setup is deduplicated to keep the regression in budget.
+The isolated UDP combat passes (`FAIL_COUNT=0`, baseline `3`); this does not
+prove UDP FEC recovery while production Pong and failback ownership are open.
+
+**Test LoC:** test LoC временно на потолке, требуется компакция под failback/FEC
+регрессии. The current working tree measures `5131 prod / 2250 test`; the
+`5200/2250` ceilings remain unchanged.
 
 **Bloom replay budget (partial CRIT-03 fix):** a 45 s generation now accepts at
 most 2048 replay insertions; further attempts are rejected, counted in

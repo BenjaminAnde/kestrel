@@ -1116,7 +1116,7 @@ impl ClientTransport {
             match res {
                 Ok(_) => {
                     self.last_eperm = None;
-                    self.udp_quiet_until = Instant::now() + Duration::from_secs(3);
+                    self.udp_quiet_until = Instant::now();
                     return Ok(());
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -2120,6 +2120,35 @@ mod tests {
         }
     }
 
+    async fn fallback_client(cid: u64) -> (ClientTransport, TcpStream) {
+        let (s, _, _) = pair();
+        let l = ok(tokio::net::TcpListener::bind("127.0.0.1:0").await);
+        let a = ok(l.local_addr());
+        let st = ok(TcpStream::connect(a).await);
+        let (peer, _) = ok(l.accept().await);
+        let (r, w) = st.into_split();
+        let mut c = ok(ClientTransport::new(SocketAddr::from(([127, 0, 0, 1], 0)), a, a, cid, s, None));
+        c.install_tcp_fallback(r, w);
+        (c, peer)
+    }
+
+    #[tokio::test]
+    async fn active_udp_second_send_is_prompt() {
+        let (client_s, server_s, _) = pair();
+        let bind = SocketAddr::from(([127, 0, 0, 1], 0));
+        let srv = ok(ServerTransport::new(bind));
+        let dest = ok(srv.socket().local_addr());
+        ok(srv.register(7, dest, server_s));
+        let mut c = ok(ClientTransport::new(bind, dest, dest, 7, client_s, None));
+        ok(c.send(b"first").await);
+        ok(ok(tokio::time::timeout(Duration::from_millis(500), c.send(b"second")).await));
+        let mut raw = BytesMut::new();
+        for expected in [b"first".as_slice(), b"second"] {
+            let (_, from) = ok(ok(tokio::time::timeout(Duration::from_millis(500), srv.recv_from(&mut raw)).await));
+            assert_eq!(ok(srv.handle_datagram(&raw, from)).expect("data").2, expected);
+        }
+    }
+
     async fn read_tls_frame<R: tokio::io::AsyncReadExt + Unpin>(r: &mut R) -> Result<Vec<u8>, TransportError> {
         let h = read_exact_checked(r, 5).await?;
         let n = u16_at(&h, 3).ok_or(TransportError::Length)? as usize;
@@ -2979,14 +3008,7 @@ mod tests {
 
     #[tokio::test]
     async fn rekey_in_tcp_is_deferred() {
-        let (client_s, _, _) = pair();
-        let listener = ok(tokio::net::TcpListener::bind("127.0.0.1:0").await);
-        let addr = ok(listener.local_addr());
-        let stream = ok(TcpStream::connect(addr).await);
-        let (_peer, _) = ok(listener.accept().await);
-        let (r, w) = stream.into_split();
-        let mut c = ok(ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), addr, addr, 0x7Bu64, client_s, None));
-        c.install_tcp_fallback(r, w);
+        let (mut c, _peer) = fallback_client(0x7B).await;
         {
             let mut s = ok(c.session.lock());
             s.set_tx_seq(REKEY_THRESHOLD);
@@ -3017,14 +3039,7 @@ mod tests {
     }
     #[tokio::test]
     async fn udp_eperm_does_not_reconnect_while_tcp_alive() {
-        let (s, _, _) = pair();
-        let l = ok(tokio::net::TcpListener::bind("127.0.0.1:0").await);
-        let a = ok(l.local_addr());
-        let st = ok(TcpStream::connect(a).await);
-        let (_peer, _) = ok(l.accept().await);
-        let (r, w) = st.into_split();
-        let mut c = ok(ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), a, a, 7, s, None));
-        c.install_tcp_fallback(r, w);
+        let (mut c, _peer) = fallback_client(7).await;
         c.tcp_since = Some(Instant::now() - Duration::from_secs(60));
         c.note_probe_blocked();
         assert!(!c.tcp_fallback_expired());
@@ -3032,14 +3047,7 @@ mod tests {
 
     #[tokio::test]
     async fn after_backoff_expires_udp_resumes_with_same_ip() {
-        let (s, _, _) = pair();
-        let l = ok(tokio::net::TcpListener::bind("127.0.0.1:0").await);
-        let a = ok(l.local_addr());
-        let st = ok(TcpStream::connect(a).await);
-        let (_peer, _) = ok(l.accept().await);
-        let (r, w) = st.into_split();
-        let mut c = ok(ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), a, a, 9, s, None));
-        c.install_tcp_fallback(r, w);
+        let (mut c, _peer) = fallback_client(9).await;
         let cid = c.conn_id;
         c.tcp_since = Some(Instant::now() - Duration::from_secs(60));
         c.note_probe_blocked();
@@ -3053,14 +3061,7 @@ mod tests {
     }
     #[tokio::test]
     async fn idle_tcp_fallback_does_not_emit_disconnect() {
-        let (s, _, _) = pair();
-        let l = ok(tokio::net::TcpListener::bind("127.0.0.1:0").await);
-        let a = ok(l.local_addr());
-        let st = ok(TcpStream::connect(a).await);
-        let (_p, _) = ok(l.accept().await);
-        let (r, w) = st.into_split();
-        let mut c = ok(ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), a, a, 11, s, None));
-        c.install_tcp_fallback(r, w);
+        let (mut c, _peer) = fallback_client(11).await;
         c.tcp_since = Some(Instant::now() - Duration::from_secs(60));
         c.udp_quiet_until = Instant::now();
         c.last_eperm = Some(Instant::now() - Duration::from_secs(10));
@@ -3071,14 +3072,7 @@ mod tests {
     }
     #[tokio::test]
     async fn tcp_fallback_keepalive_refreshes_last_sent() {
-        let (s, _, _) = pair();
-        let l = ok(tokio::net::TcpListener::bind("127.0.0.1:0").await);
-        let a = ok(l.local_addr());
-        let st = ok(TcpStream::connect(a).await);
-        let (_p, _) = ok(l.accept().await);
-        let (r, w) = st.into_split();
-        let mut c = ok(ClientTransport::new(a, a, a, 13, s, None));
-        c.install_tcp_fallback(r, w);
+        let (mut c, _peer) = fallback_client(13).await;
         c.last_data_sent = Instant::now() - Duration::from_secs(90);
         ok(c.maybe_keepalive().await);
         assert!(c.last_data_sent.elapsed() < Duration::from_secs(2));
