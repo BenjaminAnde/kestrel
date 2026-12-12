@@ -51,6 +51,17 @@ prove UDP FEC recovery while production Pong and failback ownership are open.
 rejected by `app_data_roundtrip_preserves_mtu_frame`. This removes the
 decoder's accidental 769-byte inner-frame limit on the TCP fallback.
 
+**V304-PONG:** `build_probe_reply` now returns the complete hinted datagram
+used by kestreld. Its direct regression checks the hint and successful AEAD.
+This enables actual failback; owner/cid alias, FEC ordering/recovery and
+QualityMonitor still require independent regressions and fixes. A combat
+counter increase here can expose a previously untested UDP path; see
+`/tmp/combat-analysis.md` and the TLS-without-Pong comparison.
+The TLS-without-Pong baseline (`d73e018`) passes combat with `FAIL_COUNT=0`;
+logs and diagnostics are in `/tmp/opencode/kestrel-v304-tls/`. UDP FEC
+remains unverified by that run. Pong's targeted test and full static/test
+suite pass at `5131 prod / 2250 test`.
+
 **Bloom replay budget (partial CRIT-03 fix):** a 45 s generation now accepts at
 most 2048 replay insertions; further attempts are rejected, counted in
 `BLOOM_REJECTED_TOTAL` and fail closed to the decoy, and the source IP is

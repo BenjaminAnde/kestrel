@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v3.0.0
 - **V304-TLS:** decode the TLS record length at bytes `3..5`, preserving MTU
   application frames on TCP fallback. The regression covers empty frames,
   the old failure boundary, 1340–1400-byte frames, and truncated records.
+- **V304-PONG:** `build_probe_reply` includes the public key hint on the
+  production Pong path. The regression checks the hint and authenticates the
+  returned datagram directly; `reply_probe` sends the same complete datagram.
 
 ## [3.0.3] - 2026-12-11
 

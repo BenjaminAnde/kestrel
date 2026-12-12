@@ -1900,14 +1900,14 @@ impl ServerTransport {
         if let Some(h) = b.get_mut(..HEADER_LEN) {
             apply_mask(h, &hmask);
         }
-        Some(b.to_vec())
+        let mut dg = b.to_vec();
+        prepend_hint(&mut dg, &hdr_key);
+        Some(dg)
     }
 
     /// Reply to an authenticated UDP probe with a sealed Pong.
     pub async fn reply_probe(&self, hdr: UdpHeader, from: SocketAddr) -> Result<(), TransportError> {
-        if let Some(mut dg) = self.build_probe_reply(hdr) {
-            let key = self.peers.read().ok().and_then(|p| p.get(&hdr.conn_id).map(|v| v.hdr_key)).unwrap_or([0; 32]);
-            prepend_hint(&mut dg, &key);
+        if let Some(dg) = self.build_probe_reply(hdr) {
             self.socket.send_to(&dg, from).await?;
         }
         Ok(())
@@ -2147,6 +2147,17 @@ mod tests {
             let (_, from) = ok(ok(tokio::time::timeout(Duration::from_millis(500), srv.recv_from(&mut raw)).await));
             assert_eq!(ok(srv.handle_datagram(&raw, from)).expect("data").2, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn production_probe_reply_includes_key_hint() {
+        let (mut client_s, server_s, _) = pair();
+        let srv = ok(ServerTransport::new(SocketAddr::from(([127, 0, 0, 1], 0))));
+        ok(srv.register(7, ok(srv.socket().local_addr()), server_s));
+        let reply = srv.build_probe_reply(UdpHeader { flags: FLAG_PROBE, conn_id: 7, seq: 0 }).expect("Pong");
+        assert_eq!(reply.get(..KEY_HINT_LEN), Some(key_hint(&header_key(client_s.master_secret())).as_slice()));
+        let (h, p) = unmask_header(strip_hint(&reply).expect("hint"), &header_key(client_s.master_secret())).expect("Pong header");
+        ok(client_s.open_raw(h.seq, &data_aad(UdpHeader { flags: FLAG_PROBE, ..h }), &mut BytesMut::from(p)));
     }
 
     async fn read_tls_frame<R: tokio::io::AsyncReadExt + Unpin>(r: &mut R) -> Result<Vec<u8>, TransportError> {
