@@ -4,14 +4,25 @@ All notable changes to Kestrel are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v3.0.0.html).
 
+Current release verification is in [AUDIT.md](AUDIT.md); earlier audit reports
+are in the [archive](docs/audits/README.md). Older entries describe their release
+snapshots and may include plans or findings revised by later reviews.
+
 ## [Unreleased]
 
 ## [3.1.0] - 2026-12-13
 
-Closes all confirmed critical P0/P1 findings from `AUDIT_v304.md` across eight
+Closes all seven confirmed P0/P1 findings from the [current audit](AUDIT.md)
+(formerly `AUDIT_v304.md`) across eight
 commits (`aa042d9` through `a9220d3`): seven behavior fixes and one test-setup
 compaction. Wire v3 is retained; the `0600` config requirement introduced in
 v3.0.3 still applies.
+
+Final recorded checks: **5161 / 5200 production LoC**, **2247 / 2250 test LoC**,
+**94 tests passed**, combat **`FAIL_COUNT=0`**, exit 0. Shared replay admission,
+in-band TCP rekey and migration ownership remain limited as described in
+[TECH_DEBT.md](docs/TECH_DEBT.md); they are not included among the seven closed
+V304 findings.
 
 ### Fixed
 
@@ -51,10 +62,17 @@ v3.0.3 still applies.
   retaining assertions and the existing `5200/2250` limits.
 - Remove temporary Pong/probe console diagnostics and synchronize manifests,
   installer defaults and release documentation with v3.1.0.
+- Consolidate the current report as `AUDIT.md`, archive earlier audits under
+  `docs/audits/`, and merge the optimization and feature proposals into
+  [ROADMAP.md](ROADMAP.md). Rework the README and align current documentation
+  with the release metrics and implementation limits.
+- Document a server deployment command that handles the installer's standalone
+  version lookup and aligns its UDP range with URI clients; the script itself
+  retains these limitations.
 
 ## [3.0.3] - 2026-12-11
 
-Third AUDIT.md pass (P0 wave).
+Third audit pass (P0 wave); see the [historical report](docs/audits/AUDIT.md).
 
 ### ⚠️ BREAKING CHANGE
 
@@ -86,7 +104,8 @@ v3.0.3 peers MUST NOT interoperate; upgrade both ends together.
 - **HIGH-05 (partial):** TCP fallback never writes a raw `0x52` frame; rekey is
   deferred until the client returns to UDP. A forced reconnect from the TCP
   path dropped the TUN and broke the failover scenario, so it was removed.
-  Full in-band TCP rekey deferred to v3.1 (see `TECH_DEBT.md`).
+  Full in-band TCP rekey remains deferred beyond v3.1.0 (see
+  [TECH_DEBT.md](docs/TECH_DEBT.md)).
 - **MED-08:** server-initiated rekey reindexes the old header hint instead of
   accumulating a stale `key_index` entry per epoch.
 - **HIGH-06:** `ServerConfig`, `ClientConfig`, `RotationKeyConfig` and
@@ -99,7 +118,8 @@ v3.0.3 peers MUST NOT interoperate; upgrade both ends together.
 - **CRIT-03 (partial):** the 45 s Bloom generation is capped at 2048 replay
   insertions; over-budget inserts fail closed to the decoy, increment
   `BLOOM_REJECTED_TOTAL` and penalise the source to 1 handshake / 60 s.
-  Per-client replay keys remain a v3.1 wire change (see `TECH_DEBT.md`).
+  Per-client replay keys remain a proposed future wire change (see
+  [TECH_DEBT.md](docs/TECH_DEBT.md)).
 
 ### PoC → permanent regressions
 
@@ -115,7 +135,8 @@ v3.0.3 peers MUST NOT interoperate; upgrade both ends together.
 
 ## [3.0.2] - 2026-12-10
 
-Second AUDIT2026 pass: P0 blockers and P1 hardening, plus data-plane optimization.
+Second [AUDIT2026 pass](docs/audits/AUDIT2026.md): P0 blockers and P1 hardening,
+plus data-plane optimization.
 
 ### Fixed
 
@@ -152,7 +173,8 @@ Second AUDIT2026 pass: P0 blockers and P1 hardening, plus data-plane optimizatio
 ## [3.0.1] - 2026-12-10
 
 Audit-response release: all CRITICAL, HIGH and MEDIUM findings from
-`AUDIT2026.md` are addressed. See `git log v3.0.0..v3.0.1` for per-finding
+[AUDIT2026.md](docs/audits/AUDIT2026.md) were considered addressed at this
+snapshot; later reviews refined those statuses. See `git log v3.0.0..v3.0.1` for per-finding
 commits.
 
 ### Fixed

@@ -1,100 +1,164 @@
 # Kestrel v3.1.0 — Threat Model
 
+Reviewed **2026-12-13** for **Wire v3**. This model covers Kestrel's own
+handshake, traffic protection and Linux integration. Read it alongside
+[SPEC.md](SPEC.md), the [current audit](AUDIT.md) and the
+[technical debt register](docs/TECH_DEBT.md).
+
 ## 1. Assets
 
 | Asset | Sensitivity | Location |
-|---|---|---|
-| ML-KEM decapsulation key (`server_seed_hex`) | Critical — server identity | Server config, `KemKeypair` |
-| Stealth PSK (`stealth_psk`) | Critical — handshake authentication | Server config, `kestrel://` URI |
-| Session master + directional AEAD keys | Critical — all traffic | `Session`, `Zeroizing`, `Cipher` |
-| Header-mask / hop keys | High — traffic correlation | Derived from master |
-| Assigned peer IPs, conn_ids | Medium — metadata | `AllowedIps`, `PeerState` |
-| TUN / routes / nftables state | Medium — availability | Host network namespace |
+| :--- | :--- | :--- |
+| ML-KEM decapsulation seed (`server_seed_hex`) | Critical — long-term KEM secret | Server config, `KemKeypair` |
+| Stealth PSK (`stealth_psk`) | Critical — handshake admission and server confirmation | Config files, private `kestrel://` URI |
+| Session master and directional AEAD keys | Critical — session traffic | `Session`, `Zeroizing`, `Cipher` |
+| Header-mask and hop keys | High — traffic shape and correlation | Derived from session master |
+| Assigned peer addresses, connection ids and key hints | Medium — metadata and routing | `AllowedIps`, `PeerState`, on-wire hint |
+| TUN, routes, DNS, sysctl and firewall state | High — traffic routing and availability | Host network namespace |
 
 ## 2. Adversaries
 
-### A1 — Passive observer (on-path, read-only)
-Can capture every packet, record ClientHello/ServerHello, TLS record lengths,
-UDP destination ports and timing. **Cannot** modify or inject packets.
+### A1 — Passive network observer
 
-- *Defenses:* browser-shaped ClientHello, masked 17-byte UDP prefix,
-  BLAKE3 port hopping, junk datagrams, AEAD on all payloads, per-session
-  header-mask key that is not derivable from the public EK.
-- *Residual:* generic traffic analysis (packet sizes/intervals) is out of
-  scope, as in SPEC §12.
+Can capture handshake records, UDP hints and ports, record sizes, timing and
+endpoints, but cannot modify traffic.
 
-### A2 — Active prober (on-path, can inject and replay)
-Sends arbitrary TCP/UDP, replays captured ClientHellos, probes the listener
-with HTTP/TLS garbage, attempts to distinguish an authentic handshake from a
-relay, and tries to exhaust relay slots.
+- **Defenses:** hybrid X25519 + ML-KEM-768 key exchange; directional AEAD;
+  Chrome-shaped ClientHello; masked UDP header; port hopping and junk datagrams.
+- **Residual risks:** the eight-byte key hint is visible and stable within an
+  epoch. TCP padding is deterministic, larger records expose frame size and
+  traffic timing remains observable. The custom protocol has no proof of browser
+  or QUIC indistinguishability. Global traffic correlation is out of scope.
 
-- *Defenses:* 32-byte stealth tag keyed by the PSK (not the public EK), ±60 s
-  timestamp window, two-generation Bloom replay filter (45/90 s), constant-time
-  comparison, transparent relay to `<sni>:443` with DNS-rebinding guard,
-  64 concurrent relays and per-IP 8/10 s limit, no protocol errors emitted.
-- *DNS (MED-02):* the client-side `inet kestrel_kill` output rule drops every
-  egress interface except loopback, the TUN and the server address. Therefore
-  interface-bound resolvers (`systemd-resolved`, NetworkManager) cannot leak
-  queries; only the tunnel-provided resolver may be used.
-- *v2 additions:* `confirm` tag verified by the client before key derivation;
-  full ClientHello/ServerHello bytes bound into the transcript, so any
-  modification of SNI/ALPN/extension order destroys the session key.
-- *Residual:* timing differences between the authentic and relay paths are
-  reduced but not proven indistinguishable (audit item 10, Wave 2).
+The hybrid exchange aims to retain confidentiality against future quantum
+attacks on the classical exchange under the assumptions of its primitives and
+composition. It does not provide an anonymity guarantee.
 
-### A3 — Network attacker with a stolen EK
-Knows the public encapsulation key and maybe the long-term seed.
+### A2 — Active network attacker or prober
 
-- *Defenses:* stealth tag deliberately excludes the EK; low-order X25519
-  contributions are rejected; ML-KEM implicit rejection; v2 `0x4B45` key id
-  selects a bounded-validity KEM key; `kestrel rotate` overlaps 2–3 keys.
-- *Residual:* a stolen `server_seed_hex` still permits impersonation until
-  rotation; rotation must be operationally exercised.
+Can inject, replay, delay or drop TCP/UDP traffic; send malformed probes;
+block a transport; and attempt to exhaust handshake or relay resources.
 
-### A4 — Local unprivileged process
-Can read config files if permissions are wrong, send signals, observe /proc.
+- **Defenses:** PSK-keyed stealth tag with a ±60-second timestamp window;
+  constant-time server confirmation; full-record transcript binding;
+  replay check → AEAD → commit for session packets; a two-generation Bloom
+  handshake filter with insertion budget; bounded relay and per-IP limits.
+  Automatic decoy selection restricts SNI targets to public DNS/global addresses
+  and pins the resolved destination. UDP degradation can trigger TCP fallback.
+- **Residual risks:** authentic/decoy timing differences and partial-record
+  timeouts are observable. Shared replay admission can refuse valid handshakes
+  under load. The attacker can deny both transports. Authenticated address
+  confirmation reduces replay races without binding every packet to an outer
+  source address. Explicit fallback targets are trusted operator configuration.
 
-- *Defenses:* `umask 077` for generated config; systemd unit with
-  `NoNewPrivileges`, `ProtectSystem=strict`, minimal capabilities; no secrets
-  in logs (`BLAKE3(cid)[0..4]` only).
-- *Residual:* root compromise is explicitly out of scope.
+### A3 — Public-key holder or compromised credential holder
 
-### A5 — Supply-chain attacker
-Can tamper with release artifacts, the installer, or dependencies.
+Knowing the public ML-KEM encapsulation key alone does not reveal the stealth
+PSK and does not authorize a handshake.
 
-- *Defenses (v2):* keyless cosign signatures on release tarballs verified by
-  `install.sh` with pinned identity + OIDC issuer, SHA-256 checksum,
-  GitHub-actions SHA pinning, `cargo audit`/`cargo deny` in CI, CycloneDX SBOM
-  and provenance artifact in every release.
-- *Residual:* first-install trust on GitHub OIDC identity; source fallback
-  must be pinned to a commit (tracked separately).
+- **Defenses:** independent PSK-derived stealth authentication, client verification
+  of the server's PSK-keyed `confirm`, contributory X25519 checks and KEM key-id
+  selection with rotation validity windows.
+- **Residual risks:** loss of the PSK defeats the handshake admission boundary.
+  Loss of both relevant long-term credentials enables impersonation; rotate and
+  redistribute affected credentials. Ephemeral X25519 contributes protection
+  for past sessions against later KEM-seed disclosure under the classical model;
+  a retained ML-KEM key is not post-quantum forward secrecy after its compromise.
+  Key rotation is an operator workflow, not automatic live reload.
+
+### A4 — Authenticated malicious client
+
+Holds a valid connection URI and can open sessions or send chosen protected
+frames. Clients currently share a server-level stealth PSK.
+
+- **Defenses:** per-session AEAD keys, directional FEC keys/salts, replay windows,
+  source-address ownership checks, destination ACLs, bounded FEC state and
+  per-IP admission limits. The client validates assigned tunnel addresses.
+- **Residual risks:** distributed valid handshakes can exhaust a shared Bloom
+  insertion budget or the address pool. Migration validates the new session and
+  TCP source IP, but does not cryptographically prove possession of the old
+  session key; peers sharing NAT/CGNAT weaken this ownership boundary.
+
+### A5 — Local unprivileged process
+
+Can inspect world-readable files, process arguments and metadata; access to
+signals and `/proc` depends on host permissions.
+
+- **Defenses:** generated configs use `umask 077`; startup rejects group/world
+  config permissions; config `Debug` redacts secrets. Default client routing
+  includes an `nftables` kill-switch and IPv4/IPv6 split routes. `resolvectl`, when
+  available, pins DNS to the tunnel. Services restrict capabilities and filesystem
+  access, and normal signal/error paths roll back managed state.
+- **Residual risks:** operators must use mode `0600` and protect file ownership.
+  The mode check does not reject symlinks or enforce exact owner bits. A URI
+  passed on the command line can be visible through process metadata and shell
+  history; use a protected config file where that exposure matters. Root or a
+  compromised host remains outside the model. Abrupt termination requires an
+  external/systemd cleanup hook.
+
+The current route/kill-switch implementation requires an IPv4 server endpoint.
+DNS pinning depends on host resolver integration; a blocked resolver may fail
+instead of resolving outside the tunnel.
+
+### A6 — Supply-chain attacker
+
+Can attempt to substitute installer content, release binaries or dependencies.
+
+- **Defenses:** the release installer requires SHA-256 and a keyless cosign
+  signature with pinned workflow identity and OIDC issuer. Missing/invalid
+  release artifacts stop installation. CI pins GitHub Actions by commit and
+  runs dependency audit/license checks; release builds produce SBOM/provenance.
+- **Residual risks:** trust remains in GitHub, Sigstore/OIDC, the release workflow,
+  dependencies and the initially downloaded installer. Artifact verification
+  does not authenticate that installer before it runs or prove the absence of
+  vulnerabilities in a signed binary. Manual source builds have their own trust
+  path; there is no automatic installer source fallback.
 
 ## 3. STRIDE map
 
-| STRIDE | Threat | Mitigation |
-|---|---|---|
-| **S**poofing | forged ServerHello / replayed ClientHello | PSK-keyed `confirm`, transcript binding, Bloom replay filter, AEAD assign frame |
-| **T**ampering | mutated ClientHello extensions, forged FEC payload | full-record transcript hash, AEAD AAD = wire header, rekey frames authenticated |
-| **R**epudiation | peer denies sending a packet | Not claimed — VPN provides confidentiality/integrity, not non-repudiation |
-| **I**nfo disclosure | correlation via conn_id / ports | masked header, per-session hop key, hashed log tags |
-| **D**oS | decoy-path exhaustion, replay-cache eviction, FEC poisoning | 64 semaphores, per-IP limits, two-generation Bloom filter, bounded FEC LRU |
-| **E**levation of privilege | TUN/route abuse, nft leakage | `CAP_NET_ADMIN` only, guard rollback, `forbid(unsafe_code)`, no unwrap in production |
+| STRIDE | Threat | Mitigation / limit |
+| :--- | :--- | :--- |
+| Spoofing | Forged ServerHello or replayed ClientHello | PSK-keyed confirmation, transcript binding, Bloom filter; shared-credential limits remain |
+| Tampering | Modified handshake, data or FEC | Full-record transcript, directional AEAD, authenticated FEC metadata and recovery |
+| Repudiation | A peer denies having sent a packet | Non-repudiation is not a protocol goal |
+| Information disclosure | Payload disclosure and metadata correlation | Hybrid exchange and AEAD protect payloads; sizes, hints, timing and endpoints remain visible |
+| Denial of service | Relay exhaustion, replay/admission pressure, UDP blocking | Resource limits and TCP fallback; availability cannot be guaranteed |
+| Elevation of privilege | TUN/route misuse or cleanup failure | Capability constraints, validation, rollback and unsafe-code prohibition in project crates |
 
 ## 4. Trust boundaries
 
-1. **Untrusted network → TCP listener:** all bytes are parsed with zero-panic
-   cursors; verdict may only be `Authentic` or `Fallback`.
-2. **Untrusted network → UDP socket:** header unmasking uses a peer key looked
-   up by `conn_id`; no packet is trusted before AEAD succeeds.
-3. **Config/URI → process:** TOML and `kestrel://` parsing validate key lengths,
-   PSK entropy, SNI syntax and Mbps range (wave 1 item 7).
-4. **KemKeySet → handshake:** expired/unknown key ids are rejected and relayed.
-5. **Release pipeline → installer:** signature + checksum + SBOM + provenance;
-   installer refuses to continue when `cosign` is absent.
+1. **Untrusted TCP → handshake parser:** checked parsing and bounded reads
+   precede authentication; accepted handshakes derive keys, rejected handshakes
+   may relay to a decoy or close on resource/timeout failure.
+2. **Untrusted UDP → session:** the clear key hint selects candidate header keys.
+   Header unmasking does not authenticate a packet; AEAD and replay checks must
+   succeed before accepting protected traffic or address updates.
+3. **Authenticated plaintext → TUN:** address ownership and destination ACLs
+   are checked before writing to the device. The destination predicate alone
+   is not a complete malformed-packet validator.
+4. **Config/URI → process:** parsers check key lengths, reject an all-zero PSK
+   and validate supported parameters; they cannot establish PSK entropy or
+   protect a credential already exposed by the operator.
+5. **KEM key set → handshake:** key ids select primary/rotation keys; unknown
+   or expired ids are rejected. Retirement and distribution are operator duties.
+6. **Process → host network:** TUN and routing require root/`CAP_NET_ADMIN`.
+   Guard rollback covers normal exits; systemd/watchdog cleanup covers exits
+   where destructors cannot run.
+7. **Release pipeline → installer:** the installer verifies the archive checksum
+   and cosign identity/issuer; SBOM and provenance are additional release records,
+   rather than automatic proofs checked by that installer.
 
-## 5. Out of scope
+## 5. Out of scope and assurance
 
-- Compromised host or root access.
-- Global passive adversary performing statistical traffic analysis.
-- Vulnerabilities in third-party RustCrypto/Tokio crates (report upstream).
-- Physical access to the server.
+- Compromised endpoints, root access or physical access to the host.
+- A global observer correlating traffic across endpoints.
+- Guaranteed availability when every transport or the server is blocked.
+- Upstream dependency vulnerabilities; report them upstream and notify Kestrel
+  when they affect the project.
+
+Kestrel has undergone **four AI-assisted audits** and has **not received an
+independent human security audit**. The final v3.1.0 audit records **94 passing
+tests**, **5161 / 5200 production LoC**, **2247 / 2250 test LoC** and netns
+combat **`FAIL_COUNT=0`**. Those results cover the recorded scenarios; they do
+not prove every threat in this model mitigated. See [AUDIT.md](AUDIT.md) for
+evidence and [ROADMAP.md](ROADMAP.md) for planned assurance work.

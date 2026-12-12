@@ -2,11 +2,10 @@
 
 ## Supported Versions
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 3.0.x   | :white_check_mark: |
-| 2.0.x   | :white_check_mark: (security fixes only) |
-| < 2.0   | :x:                |
+The current release is **v3.1.0**, using **Wire v3**. Please reproduce reports
+on this version when possible. Older releases should be upgraded; backports
+are not promised. Read the [changelog](../CHANGELOG.md) before upgrading both
+endpoints, especially across the v3.0.2/v3.0.3 migration-format boundary.
 
 ## Reporting a Vulnerability
 
@@ -27,11 +26,16 @@ decision within 7 days. Fix timelines depend on severity.
 
 ## Audit Status
 
-The core protocol has undergone five extensive AI-assisted security audits.
-The v3.0.0 audit (`AUDIT2026.md`) found one critical and nine high findings;
-all were addressed in v3.0.1. It has **not** yet received a formal
-third-party human audit. Treat the current release accordingly when deploying
-in high-risk environments.
+Kestrel has undergone **four AI-assisted audits** and has **not received an
+independent human security audit**. The [current audit](../AUDIT.md) records
+the closure of seven confirmed V304 P0/P1 findings and the final v3.1.0 checks:
+**94 tests**, **5161 / 5200 production LoC**, **2247 / 2250 test LoC**, and
+combat **`FAIL_COUNT=0`**, exit 0, on 2026-12-13.
+
+The [audit archive](../docs/audits/README.md) preserves older findings and
+snapshot-specific verdicts. Shared replay admission, TCP rekey and migration
+ownership still have limitations; see the [threat model](../THREAT_MODEL.md)
+and [technical debt register](../docs/TECH_DEBT.md).
 
 ## Scope
 
