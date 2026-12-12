@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v3.0.0
   production Pong path. The regression checks the hint and authenticates the
   returned datagram directly; `reply_probe` sends the same complete datagram.
 
+### Changed
+
+- Deduplicate the handshake setup of the two transport failover regressions.
+  Preserve all ten assertions and free 42 test lines for FEC/failback checks.
+
 ## [3.0.3] - 2026-12-11
 
 Third AUDIT.md pass (P0 wave).

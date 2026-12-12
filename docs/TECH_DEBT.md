@@ -42,9 +42,11 @@ prove UDP FEC recovery while production Pong and failback ownership are open.
 **FAIL_COUNT=0 на aa042d9 достигнут без production Pong; клиент мог оставаться
 на TCP; FEC-путь этим прогоном НЕ подтверждён.**
 
-**Test LoC:** test LoC временно на потолке, требуется компакция под failback/FEC
-регрессии. The current working tree measures `5131 prod / 2250 test`; the
-`5200/2250` ceilings remain unchanged.
+**Test LoC before compaction:** test LoC временно на потолке, требуется
+компакция под failback/FEC регрессии (`5131 prod / 2250 test` at the Pong fix).
+The shared handshake setup frees 42 test lines: `5131 prod / 2208 test`.
+All ten assertions in the two affected regressions are preserved. The
+`5200/2250` ceilings remain unchanged; new FEC/failback checks use this reserve.
 
 **V304-TLS:** application record lengths now use the TLS length field at
 `3..5`. Empty, boundary and MTU frames round-trip; truncated records are

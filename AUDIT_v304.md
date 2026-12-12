@@ -43,7 +43,7 @@ Release-бинарники базы скопированы до production-пр�
 |---|---|---|---|
 | V304-UDP | Успешный UDP send устанавливал паузу 3 с перед следующим пакетом. Активный UDP должен отправлять следующий пакет без backoff. | `active_udp_second_send_is_prompt`: timeout 500 мс и получение обоих пакетов сервером | Закрыт `aa042d9`; отдельный combat `FAIL_COUNT=0` |
 | V304-TLS | `unwrap_app_data` читал TLS version `1..3` как длину записи; MTU-кадр 1340 байт отвергался. Длина находится в `3..5`. | `app_data_roundtrip_preserves_mtu_frame`: 0, 768, 769, 770, 1340, 1379, 1400 байт и усечённые записи | Закрыт `d73e018`; полный набор прошёл |
-| V304-PONG | Production `build_probe_reply` возвращал Pong без 8-байтного hint; helper `reply_probe` добавлял его отдельно. Оба пути должны выдавать один полный datagram. | `production_probe_reply_includes_key_hint`: прямой вызов builder, hint и AEAD; `two_clients_isolation_and_full_failback` сохранён | Исправлен в рабочем дереве; отдельный набор выполняется |
+| V304-PONG | Production `build_probe_reply` возвращал Pong без 8-байтного hint; helper `reply_probe` добавлял его отдельно. Оба пути должны выдавать один полный datagram. | `production_probe_reply_includes_key_hint`: прямой вызов builder, hint и AEAD; `two_clients_isolation_and_full_failback` сохранён | Закрыт `7a212ea`; полный набор прошёл, combat выполняется |
 | V304-OWNER | Migration переносит assigned owner с UDP cid на TCP cid. TCP reader cleanup удаляет writer, но не возвращает IPv4/IPv6 owner сохранённой UDP-сессии. | Требуется проверка production helper, двух адресных семейств и изоляции второго клиента | Подтверждён трассировкой; регрессия готовится |
 | V304-FEC | Uplink parity уходит до восьмого data; `on_data` не запускает recovery после ранней parity. Receive-код при таком recovery подменил бы текущий пакет восстановленным. | Требуются обе стороны, ранняя parity, поздний data, одна потеря и доставка всех восьми plaintext | Подтверждён трассировкой; регрессия готовится |
 | V304-QUALITY | `degraded` считает sent/recv до завершения FEC-группы; первая незавершённая отправка уже даёт 100% loss. | `failover_not_triggered_by_fec_recoverable_loss` готовится | Подтверждён трассировкой; регрессия готовится |
@@ -82,6 +82,13 @@ late-data FEC recovery с доставкой обоих пакетов и AEAD �
 возврат assigned IPv4/IPv6 owner после TCP через production-путь,
 решение failover только после окна восстановления FEC. После исправлений
 проверить `SLOWLORIS` и `MULTI_CLIENT1_PING` тремя combat-прогонами подряд.
+
+Выполнена отдельная компакция handshake setup двух transport-тестов:
+`2250 → 2208 test LoC` (−42). Все 10 assertions двух тестов сохранены;
+общий setup читает ClientHello полностью до разбора.
+Оба целевых теста и полный обязательный набор прошли; результаты в
+`/tmp/opencode/kestrel-v304-compact-final/`. Combat компакции следует после
+завершения отдельного Pong-прогона, без параллельного использования netns.
 
 ## Проверки и ограничения результата
 

@@ -2100,7 +2100,6 @@ impl ServerTransport {
 mod tests {
     use super::*;
     use kestrel_crypto::{HandshakeInput, KemKeySet, KemKeypair, REKEY_THRESHOLD, client_finish, rekey_input, rekey_seed, server_accept, server_offer};
-    use kestrel_stealth::{build_server_hello, parse_client_hello, server_confirm, stealth_key};
 
     const TEST_PSK: [u8; 32] = [5u8; 32];
 
@@ -2158,6 +2157,23 @@ mod tests {
         assert_eq!(reply.get(..KEY_HINT_LEN), Some(key_hint(&header_key(client_s.master_secret())).as_slice()));
         let (h, p) = unmask_header(strip_hint(&reply).expect("hint"), &header_key(client_s.master_secret())).expect("Pong header");
         ok(client_s.open_raw(h.seq, &data_aad(UdpHeader { flags: FLAG_PROBE, ..h }), &mut BytesMut::from(p)));
+    }
+
+    async fn accept_fallback(listener: tokio::net::TcpListener, kp: KemKeypair, cid: u64) -> (TcpStream, Session) {
+        let (mut stream, _) = ok(listener.accept().await);
+        let ch = ok(read_timed(&mut stream, 5).await);
+        let body = ok(read_timed(&mut stream, u16_at(&ch, 3).expect("length") as usize).await);
+        let mut ch = ch;
+        ch.extend_from_slice(&body);
+        let info = parse_client_hello(&ch).expect("ClientHello");
+        let srv = server_offer();
+        let conf = kestrel_stealth::server_confirm(&stealth_key(&TEST_PSK), &info.session_id, &srv.x_pk);
+        let sh = kestrel_stealth::build_server_hello(&srv.x_pk, &conf, &info.session_id, &info.kem_ct);
+        let acc = ok(server_accept(srv, &KemKeySet::new(kp), HandshakeInput { ek_id: info.ek_id, client_x_pk: &info.x_pk, kem_ct: &info.kem_ct, client_hello: &ch, server_hello: &sh, now: 0 }));
+        ok(stream.write_all(&sh).await);
+        let mut session = acc.session;
+        ok(stream.write_all(&wrap_app_data(&mock_assign(&mut session, cid))).await);
+        (stream, session)
     }
 
     async fn read_tls_frame<R: tokio::io::AsyncReadExt + Unpin>(r: &mut R) -> Result<Vec<u8>, TransportError> {
@@ -2464,36 +2480,7 @@ mod tests {
         let cid: u64 = 0xDEADBEEF12345678;
 
         tokio::spawn(async move {
-            let (mut s, _) = match listener.accept().await {
-                Ok(v) => v,
-                Err(_) => return,
-            };
-            let mut hello = [0u8; 8192];
-            let n = match s.read(&mut hello).await {
-                Ok(v) => v,
-                Err(_) => return,
-            };
-            let ch = hello.get(..n).unwrap_or_default();
-            let info = match parse_client_hello(ch) {
-                Some(v) => v,
-                None => return,
-            };
-            let secret = stealth_key(&TEST_PSK);
-            let srv = server_offer();
-            let conf = server_confirm(&secret, &info.session_id, &srv.x_pk);
-            let sh = build_server_hello(&srv.x_pk, &conf, &info.session_id, &info.kem_ct);
-            let acc = match server_accept(srv, &KemKeySet::new(kp), HandshakeInput { ek_id: info.ek_id, client_x_pk: &info.x_pk, kem_ct: &info.kem_ct, client_hello: ch, server_hello: &sh, now: 0 }) {
-                Ok(v) => v,
-                Err(_) => return,
-            };
-            if s.write_all(&sh).await.is_err() {
-                return;
-            }
-            let mut sess = acc.session;
-            let assign = mock_assign(&mut sess, cid);
-            if s.write_all(&wrap_app_data(&assign)).await.is_err() {
-                return;
-            }
+            let (mut s, mut sess) = accept_fallback(listener, kp, cid).await;
             let mh = match read_tls_frame(&mut s).await {
                 Ok(v) => v,
                 Err(_) => return,
@@ -2771,35 +2758,7 @@ mod tests {
         let listener = ok(tokio::net::TcpListener::bind("127.0.0.1:0").await);
         a.server_tcp = ok(listener.local_addr());
         tokio::spawn(async move {
-            let (mut s, _) = match listener.accept().await {
-                Ok(v) => v,
-                Err(_) => return,
-            };
-            let mut hello = [0u8; 8192];
-            let n = match s.read(&mut hello).await {
-                Ok(v) => v,
-                Err(_) => return,
-            };
-            let ch = hello.get(..n).unwrap_or_default();
-            let info = match parse_client_hello(ch) {
-                Some(v) => v,
-                None => return,
-            };
-            let srv = server_offer();
-            let conf = server_confirm(&stealth_key(&TEST_PSK), &info.session_id, &srv.x_pk);
-            let sh = build_server_hello(&srv.x_pk, &conf, &info.session_id, &info.kem_ct);
-            let acc = match server_accept(srv, &KemKeySet::new(kp), HandshakeInput { ek_id: info.ek_id, client_x_pk: &info.x_pk, kem_ct: &info.kem_ct, client_hello: ch, server_hello: &sh, now: 0 }) {
-                Ok(v) => v,
-                Err(_) => return,
-            };
-            if s.write_all(&sh).await.is_err() {
-                return;
-            }
-            let mut sess = acc.session;
-            let assign = mock_assign(&mut sess, ca);
-            if s.write_all(&wrap_app_data(&assign)).await.is_err() {
-                return;
-            }
+            let (mut s, _sess) = accept_fallback(listener, kp, ca).await;
             let _ = match read_tls_frame(&mut s).await {
                 Ok(v) => v,
                 Err(_) => return,
