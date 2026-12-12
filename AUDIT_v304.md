@@ -43,9 +43,9 @@ Release-бинарники базы скопированы до production-пр�
 |---|---|---|---|
 | V304-UDP | Успешный UDP send устанавливал паузу 3 с перед следующим пакетом. Активный UDP должен отправлять следующий пакет без backoff. | `active_udp_second_send_is_prompt`: timeout 500 мс и получение обоих пакетов сервером | Закрыт `aa042d9`; отдельный combat `FAIL_COUNT=0` |
 | V304-TLS | `unwrap_app_data` читал TLS version `1..3` как длину записи; MTU-кадр 1340 байт отвергался. Длина находится в `3..5`. | `app_data_roundtrip_preserves_mtu_frame`: 0, 768, 769, 770, 1340, 1379, 1400 байт и усечённые записи | Закрыт `d73e018`; полный набор прошёл |
-| V304-PONG | Production `build_probe_reply` возвращал Pong без 8-байтного hint; helper `reply_probe` добавлял его отдельно. Оба пути должны выдавать один полный datagram. | `production_probe_reply_includes_key_hint`: прямой вызов builder, hint и AEAD; `two_clients_isolation_and_full_failback` сохранён | Закрыт `7a212ea`; полный набор прошёл, combat выполняется |
-| V304-OWNER | Migration переносит assigned owner с UDP cid на TCP cid. TCP reader cleanup удаляет writer, но не возвращает IPv4/IPv6 owner сохранённой UDP-сессии. | Требуется проверка production helper, двух адресных семейств и изоляции второго клиента | Подтверждён трассировкой; регрессия готовится |
-| V304-FEC | Uplink parity уходит до восьмого data; `on_data` не запускает recovery после ранней parity. Receive-код при таком recovery подменил бы текущий пакет восстановленным. | Требуются обе стороны, ранняя parity, поздний data, одна потеря и доставка всех восьми plaintext | Подтверждён трассировкой; регрессия готовится |
+| V304-PONG | Production `build_probe_reply` возвращал Pong без 8-байтного hint; helper `reply_probe` добавлял его отдельно. Оба пути должны выдавать один полный datagram. | `production_probe_reply_includes_key_hint`: прямой вызов builder, hint и AEAD; `two_clients_isolation_and_full_failback` сохранён | Закрыт `7a212ea`; полный набор прошёл, combat выявил открытый failback-путь |
+| V304-OWNER | Migration переносит assigned owner с UDP cid на TCP cid. TCP reader cleanup удаляет writer, но не возвращает IPv4/IPv6 owner сохранённой UDP-сессии. | `failback_completes_without_failover_cycle`: production TCP reader, прямой builder Pong, IPv4/IPv6, второй клиент, новый UDP-порт, stale cleanup | Целевой тест и полный набор прошли; combat ожидается |
+| V304-FEC | Uplink parity уходит до восьмого data; `on_data` не запускает recovery после ранней parity. Receive-код при таком recovery подменил бы текущий пакет восстановленным. | `fec_reorder_and_burst_loss` падает до фикса; расширенные FEC-тесты проверяют обе стороны, каждую потерю, early/late parity и неверный recovery AEAD | Патч сохранён отдельно; 6 целевых FEC-тестов прошли, clippy требует правки batch-цикла |
 | V304-QUALITY | `degraded` считает sent/recv до завершения FEC-группы; первая незавершённая отправка уже даёт 100% loss. | `failover_not_triggered_by_fec_recoverable_loss` готовится | Подтверждён трассировкой; регрессия готовится |
 
 ## Сверка прежних ID
@@ -76,19 +76,18 @@ Release-бинарники базы скопированы до production-пр�
 
 ## Следующие проверки
 
-Перед следующей production-правкой освободить минимум 30–50 test LoC
-дедупликацией setup без удаления assertions. Далее — отдельные корни:
-late-data FEC recovery с доставкой обоих пакетов и AEAD до `confirm`,
-возврат assigned IPv4/IPv6 owner после TCP через production-путь,
-решение failover только после окна восстановления FEC. После исправлений
+Порядок: отдельный owner/cid alias, затем подготовленный late-data FEC recovery
+с доставкой обоих пакетов и AEAD до `confirm`, затем QualityMonitor с окном
+восстановления FEC. Setup компактизируется без удаления assertions. После исправлений
 проверить `SLOWLORIS` и `MULTI_CLIENT1_PING` тремя combat-прогонами подряд.
 
 Выполнена отдельная компакция handshake setup двух transport-тестов:
 `2250 → 2208 test LoC` (−42). Все 10 assertions двух тестов сохранены;
 общий setup читает ClientHello полностью до разбора.
 Оба целевых теста и полный обязательный набор прошли; результаты в
-`/tmp/opencode/kestrel-v304-compact-final/`. Combat компакции следует после
-завершения отдельного Pong-прогона, без параллельного использования netns.
+`/tmp/opencode/kestrel-v304-compact-final/`. Combat компакции завершён отдельно:
+пять наблюдаемых ping FAIL, FATAL стабилизации, финального FAIL_COUNT нет.
+Лог и diagnostics: `/tmp/opencode/kestrel-v304-compact/`.
 
 ## Проверки и ограничения результата
 
@@ -107,7 +106,7 @@ SLOWLORIS и оба клиента прошли. Production Pong ещё не и�
 
 После рабочих исправлений V304-TLS/V304-PONG полный workspace suite,
 clippy, fmt, fuzz и release build прошли. Последний LoC — `5131 / 2250`.
-Завершённый combat для этих исправлений ещё не записан.
+Результаты отдельных combat приведены ниже; счётчик не доказывает UDP FEC.
 
 Отдельный TLS-снимок относительно `aa042d9` прошёл целевой тест и полный набор:
 workspace/all-targets tests, clippy, fmt, LoC `5131 / 2240`, fuzz `--locked`,
@@ -121,6 +120,25 @@ workspace/all-targets tests, clippy, fmt, LoC `5131 / 2250`, fuzz `--locked`,
 release build. Логи: `/tmp/opencode/kestrel-v304-pong-final/`.
 Combat с Pong сравнивается с TLS-снимком; возможный рост анализируется как
 ожидаемое включение ранее не покрытого пути (`/tmp/combat-analysis.md`).
+
+Pong combat `03:55:37–04:02:03` остановился до итогового FAIL_COUNT:
+пять наблюдаемых ping FAIL и FATAL стабилизации. Diagnostics показывают
+повторные `Pong applied, failback_done=true` и новые cid/назначения. Это
+ожидаемое включение ранее не покрытого пути; owner/cid alias — активный корень.
+Pong сохраняется. Лог и diagnostics: `/tmp/opencode/kestrel-v304-pong/`.
+FEC/SLOWLORIS/multi-client stages не выполнены. Компакция `2e17d3c`
+`04:02:45–04:09:12` дала тот же незавершённый результат.
+
+Owner-регрессия после исправления проходит через production reader и прямой
+`build_probe_reply`, без нового failover/reconnect после Pong. Проверяются
+IPv4/IPv6, сохранённый UDP cid, освобождение временного TCP IP, второй клиент,
+stale cleanup и новый UDP-порт. Начальная AEAD-ошибка относится к тестовому
+порядку обработки оставшихся probe через data receive; rekey не выполнялся.
+
+Owner-снимок прошёл workspace/all-targets tests, clippy `-D warnings`, fmt,
+fuzz `--locked`, release и LoC `5156 prod / 2248 test`; логи:
+`/tmp/opencode/kestrel-v304-owner-final/`. Та же регрессия с прежним удалением
+UDP alias и без возврата owner падает на проверке сохранённого UDP ACL.
 
 Оптимизации допустимы после зелёного P0/P1, с измерениями до/после.
 Потолки остаются `5200/2250`, цель — `5000/2000`.

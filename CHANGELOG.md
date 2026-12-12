@@ -17,11 +17,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v3.0.0
 - **V304-PONG:** `build_probe_reply` includes the public key hint on the
   production Pong path. The regression checks the hint and authenticates the
   returned datagram directly; `reply_probe` sends the same complete datagram.
+- **V304-OWNER:** preserve the UDP cid as an IPv4/IPv6 alias during TCP
+  migration and return ownership when the TCP reader finishes. Release the
+  temporary TCP address, protect newer owners from stale cleanup, and bind
+  the UDP return address to authenticated probes after a port change.
 
 ### Changed
 
 - Deduplicate the handshake setup of the two transport failover regressions.
   Preserve all ten assertions and free 42 test lines for FEC/failback checks.
+- Compact repeated socket and TCP handshake setup to fit the production
+  failback regression without removing assertions or raising LoC ceilings.
 
 ## [3.0.3] - 2026-12-11
 

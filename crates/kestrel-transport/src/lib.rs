@@ -1905,6 +1905,16 @@ impl ServerTransport {
         Some(dg)
     }
 
+    /// Bind the return path to the source of an authenticated UDP probe.
+    pub fn check_probe_from(&self, raw: &[u8], from: SocketAddr) -> Option<UdpHeader> {
+        let hdr = self.check_probe(raw)?;
+        let mut peers = self.peers.write().ok()?;
+        let peer = peers.get_mut(&hdr.conn_id)?;
+        peer.addr = from;
+        peer.pending_addr = None;
+        Some(hdr)
+    }
+
     /// Reply to an authenticated UDP probe with a sealed Pong.
     pub async fn reply_probe(&self, hdr: UdpHeader, from: SocketAddr) -> Result<(), TransportError> {
         if let Some(dg) = self.build_probe_reply(hdr) {
@@ -2427,10 +2437,7 @@ mod tests {
         let srv: SocketAddr = SocketAddr::new("127.0.0.1".parse().unwrap_or_else(|_| unreachable!()), port);
         let cid = 0x4242u64;
         let srv = ok(ServerTransport::new(srv));
-        let srv_addr = match srv.socket.local_addr() {
-            Ok(v) => v,
-            Err(e) => panic!("{e:?}"),
-        };
+        let srv_addr = ok(srv.socket.local_addr());
         let mut c = ok(ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), srv_addr, srv_addr, cid, client_s, None));
         c.set_verbose(true);
         c.set_hop_schedule(range, secret);
@@ -2589,10 +2596,7 @@ mod tests {
     async fn replayed_packet_cannot_hijack_address() {
         let (client_s, server_s, _) = pair();
         let srv = ok(ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())));
-        let srv_addr = match srv.socket().local_addr() {
-            Ok(v) => v,
-            Err(e) => panic!("{e:?}"),
-        };
+        let srv_addr = ok(srv.socket().local_addr());
         let cid = 0xC1C2C3C4C5C6C7C8u64;
         let _ = srv.register(cid, srv_addr, server_s);
         let hkey = header_key(client_s.master_secret());
@@ -2617,10 +2621,7 @@ mod tests {
     async fn spoofed_probe_without_valid_tag_is_not_answered() {
         let (_client_s, server_s, _) = pair();
         let srv = ok(ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())));
-        let addr = match srv.socket.local_addr() {
-            Ok(v) => v,
-            Err(e) => panic!("{e:?}"),
-        };
+        let addr = ok(srv.socket.local_addr());
         let cid = 0x5151u64;
         let hkey = header_key(server_s.master_secret());
         let _ = srv.register(cid, addr, server_s);
@@ -2635,10 +2636,7 @@ mod tests {
     async fn nat_rewritten_source_is_accepted_and_addr_updated_after_open() {
         let (client_s, server_s, _) = pair();
         let srv = ok(ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())));
-        let srv_addr = match srv.socket().local_addr() {
-            Ok(v) => v,
-            Err(e) => panic!("{e:?}"),
-        };
+        let srv_addr = ok(srv.socket().local_addr());
         let cid = 0x1234567887654321u64;
         let stale: SocketAddr = "127.0.0.1:40000".parse().unwrap_or_else(|_| unreachable!());
         let _ = srv.register(cid, stale, server_s);
@@ -2725,10 +2723,7 @@ mod tests {
         let ca = 0xA000000000000001u64;
         let cb = 0xB000000000000002u64;
         let srv = ok(ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())));
-        let srv_addr = match srv.socket.local_addr() {
-            Ok(v) => v,
-            Err(e) => panic!("{e:?}"),
-        };
+        let srv_addr = ok(srv.socket.local_addr());
         let _ = srv.register(ca, srv_addr, a_srv_s);
         let _ = srv.register(cb, srv_addr, b_srv_s);
         let srv = Arc::new(tokio::sync::Mutex::new(srv));
@@ -2826,14 +2821,8 @@ mod tests {
         let (client_s, server_s, _) = pair();
         let cid = 42u64;
         let srv = ok(ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())));
-        let sink = match std::net::UdpSocket::bind("127.0.0.1:0") {
-            Ok(v) => v,
-            Err(e) => panic!("{e:?}"),
-        };
-        let sink_addr = match sink.local_addr() {
-            Ok(v) => v,
-            Err(e) => panic!("{e:?}"),
-        };
+        let sink = ok(std::net::UdpSocket::bind("127.0.0.1:0"));
+        let sink_addr = ok(sink.local_addr());
         let _ = sink.set_nonblocking(true);
         let _ = srv.register(cid, sink_addr, server_s);
         let hkey = header_key(client_s.master_secret());
@@ -2841,14 +2830,8 @@ mod tests {
         let payload = [0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 1, 10, 0, 0, 2, 10, 0, 0, 1, 0, 0];
         ok(srv.send(cid, &payload).await);
         let mut raw = [0u8; 2048];
-        let n = match sink.recv_from(&mut raw) {
-            Ok((n, _)) => n,
-            Err(e) => panic!("{e:?}"),
-        };
-        let (hdr, p) = match unmask_header(strip_hint(&raw[..n]).unwrap_or_default(), &hkey) {
-            Some(v) => v,
-            None => panic!("bad header"),
-        };
+        let (n, _) = ok(sink.recv_from(&mut raw));
+        let (hdr, p) = unmask_header(strip_hint(&raw[..n]).unwrap_or_default(), &hkey).expect("bad header");
         let out = ok(c.process_payload(hdr, p, false).await);
         let out = out.expect("no plaintext");
         assert_eq!(out.get(..2), Some(&[0x45, 0x00][..]));
@@ -2897,10 +2880,7 @@ mod tests {
         mask_raw(&mut raw, &key);
         assert_ne!(raw.get(KEY_HINT_LEN..KEY_HINT_LEN + HEADER_LEN), Some(hdr.as_slice()));
         let body = strip_hint(&raw).unwrap_or_default();
-        let (h, p) = match unmask_header(body, &key) {
-            Some(v) => v,
-            None => panic!("unmask"),
-        };
+        let (h, p) = unmask_header(body, &key).expect("unmask");
         assert_eq!(h, UdpHeader { flags: 0, conn_id: 42, seq: 9 });
         assert_eq!(p, &[0xAA; 32]);
     }

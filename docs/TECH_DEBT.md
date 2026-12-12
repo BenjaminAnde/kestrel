@@ -64,6 +64,28 @@ logs and diagnostics are in `/tmp/opencode/kestrel-v304-tls/`. UDP FEC
 remains unverified by that run. Pong's targeted test and full static/test
 suite pass at `5131 prod / 2250 test`.
 
+Pong combat and the separate compaction combat stop after five observed ping
+FAILs and FATAL tunnel stabilization; neither has a final FAIL_COUNT. Logs and
+diagnostics are preserved in `/tmp/opencode/kestrel-v304-pong/` and
+`/tmp/opencode/kestrel-v304-compact/`. This enables the previously uncovered
+failback path; owner/cid alias remains the active root until its combat runs.
+
+**V304-OWNER:** the production TCP reader retains the original UDP cid as an
+IPv4/IPv6 ACL alias, releases its temporary TCP address, and restores assigned
+ownership on FIN/error/timeout only if it still owns that assignment. A newer
+migration can resolve the retained UDP alias; stale cleanup cannot replace it.
+Authenticated TCP frames refresh both retained sessions. Probe and data receive
+activate the same alias; authenticated probes also update the return UDP port.
+`failback_completes_without_failover_cycle` uses actual TLS/TCP sockets, the
+production reader and `build_probe_reply`, both IP families, a second client's
+ACL, changed UDP source port and stale cleanup. Its initial AEAD failure was
+test dispatch of queued probes to data receive, with no rekey/epoch change.
+Shared TCP/socket test setup is compacted with all assertions preserved.
+Targeted and workspace tests, clippy, fmt, fuzz and release pass at
+`5156 prod / 2248 test`; combat is pending. The same regression fails with
+the former alias removal and missing owner restoration.
+FEC late-data recovery is prepared separately; QualityMonitor remains open.
+
 **Bloom replay budget (partial CRIT-03 fix):** a 45 s generation now accepts at
 most 2048 replay insertions; further attempts are rejected, counted in
 `BLOOM_REJECTED_TOTAL` and fail closed to the decoy, and the source IP is

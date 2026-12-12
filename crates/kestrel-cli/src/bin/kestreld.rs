@@ -13,13 +13,119 @@ use kestrel_cli::{
 };
 use kestrel_crypto::alloc;
 use kestrel_transport::{ServerTransport, TcpMsg, migrate_aad, spawn_tcp_reader, write_tcp_frame};
-use kestrel_tun::OsTun;
+use kestrel_tun::{AllowedIps, OsTun};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::signal::unix::{SignalKind, signal};
 
 const PEER_TTL: Duration = Duration::from_secs(180);
+type Writer = Arc<tokio::sync::Mutex<OwnedWriteHalf>>;
+type Writers = Arc<Mutex<HashMap<u64, Writer>>>;
+
+struct PeerOwner {
+    assigned: Arc<Mutex<HashMap<Ipv4Addr, u64>>>,
+    allowed: Arc<AllowedIps>,
+    cid: u64,
+    udp: Option<u64>,
+}
+impl PeerOwner {
+    fn adopt(&mut self, old: u64) -> Option<Ipv4Addr> {
+        let mut used = self.assigned.lock().ok()?;
+        let hosts = self.allowed.dynamic_hosts();
+        let ip = *used.iter().find(|(ip, cid)| **cid == old || hosts.contains(&(IpAddr::V4(**ip), old)))?.0;
+        let temporary: Vec<_> = used.iter().filter(|(_, cid)| **cid == self.cid).map(|(ip, _)| *ip).collect();
+        for ip in temporary {
+            used.remove(&ip);
+            for addr in [IpAddr::V4(ip), IpAddr::V6(assign_v6(ip))] {
+                self.allowed.remove_host(&addr, self.cid);
+            }
+        }
+        used.insert(ip, self.cid);
+        for addr in [IpAddr::V4(ip), IpAddr::V6(assign_v6(ip))] {
+            self.allowed.add_host(addr, old);
+            self.allowed.add_host(addr, self.cid);
+        }
+        self.udp = Some(old);
+        Some(ip)
+    }
+}
+impl Drop for PeerOwner {
+    fn drop(&mut self) {
+        if let Some(old) = self.udp
+            && let Ok(mut used) = self.assigned.lock()
+        {
+            for (ip, cid) in used.iter_mut().filter(|(_, cid)| **cid == self.cid) {
+                *cid = old;
+                self.allowed.add_host(IpAddr::V4(*ip), old);
+                self.allowed.add_host(IpAddr::V6(assign_v6(*ip)), old);
+            }
+            self.allowed.remove_cid(self.cid);
+        }
+    }
+}
+
+// Resolve the retained UDP alias while assignment is temporarily owned by TCP.
+fn activate_udp(assigned: &Mutex<HashMap<Ipv4Addr, u64>>, allowed: &AllowedIps, cid: u64) {
+    if let Ok(used) = assigned.lock() {
+        let hosts = allowed.dynamic_hosts();
+        for (ip, owner) in used.iter() {
+            if *owner == cid || hosts.contains(&(IpAddr::V4(*ip), cid)) {
+                allowed.add_host(IpAddr::V4(*ip), cid);
+                allowed.add_host(IpAddr::V6(assign_v6(*ip)), cid);
+            }
+        }
+    }
+}
+
+async fn read_peer<F: std::future::Future<Output = ()>>(
+    mut owner: PeerOwner,
+    t: Arc<tokio::sync::Mutex<ServerTransport>>,
+    stream: tokio::net::TcpStream,
+    writers: Writers,
+    mut deliver: impl FnMut(Vec<u8>) -> F,
+) {
+    let cid = owner.cid;
+    let Some(shared) = t.lock().await.session(cid) else { return };
+    let bound = stream.peer_addr().ok().map(|a| a.ip());
+    let (r, w) = stream.into_split();
+    if let Ok(mut m) = writers.lock() {
+        m.insert(cid, Arc::new(tokio::sync::Mutex::new(w)));
+    }
+    let mut rx = spawn_tcp_reader(r);
+    while let Ok(Some(msg)) = tokio::time::timeout(PEER_TTL, rx.recv()).await {
+        if let TcpMsg::Migration(mcid, seq, ct) = msg {
+            let mut plain = BytesMut::from(ct.as_slice());
+            if mcid != cid || !shared.lock().is_ok_and(|mut s| s.open_raw(seq, &migrate_aad(mcid, seq), &mut plain).is_ok()) {
+                break;
+            }
+            if let Some(old) = plain.get(..8).and_then(|v| v.try_into().ok()).map(u64::from_be_bytes) {
+                let addr = t.lock().await.addr_of(old);
+                let stale = t.lock().await.inactive_since(PEER_TTL).contains(&old);
+                // Source IP binding is retained; cryptographic migration binding is deferred.
+                if bound.is_none() || bound != addr.map(|a| a.ip()) || stale || owner.adopt(old).is_none() {
+                    break;
+                }
+            }
+        } else if let TcpMsg::Frame(fr) = msg {
+            let mut plain = BytesMut::from(fr.ciphertext.as_slice());
+            if fr.conn_id != cid || !shared.lock().is_ok_and(|mut s| s.open_raw(fr.seq, &fr.seq.to_be_bytes(), &mut plain).is_ok()) {
+                break;
+            }
+            t.lock().await.touch(cid);
+            if let Some(old) = owner.udp {
+                t.lock().await.touch(old);
+            }
+            if owner.allowed.allows_in(&plain, cid) && !blocked_packet(&plain) {
+                deliver(plain.to_vec()).await;
+            }
+        }
+    }
+    drop(owner); // FIN, error, or timeout returns both addresses to the retained UDP cid.
+    if let Ok(mut m) = writers.lock() {
+        m.remove(&cid);
+    }
+}
 
 struct NftGuard {
     table: &'static str,
@@ -164,8 +270,7 @@ async fn main() {
     }
     let tun = Arc::new(device);
     let assigned: Arc<Mutex<HashMap<Ipv4Addr, u64>>> = Arc::new(Mutex::new(HashMap::new()));
-    type Writer = Arc<tokio::sync::Mutex<OwnedWriteHalf>>;
-    let tcp_writers: Arc<Mutex<HashMap<u64, Writer>>> = Arc::new(Mutex::new(HashMap::new()));
+    let tcp_writers: Writers = Arc::new(Mutex::new(HashMap::new()));
 
     let t_udp = transport.clone();
     let a_udp = allowed.clone();
@@ -185,15 +290,9 @@ async fn main() {
                 };
                 // The MutexGuard temporary in an `if let` scrutinee lives until
                 // the end of the whole block: re-locking t_udp inside would deadlock.
-                let probe = { t_udp.lock().await.check_probe(&raw) };
+                let probe = { t_udp.lock().await.check_probe_from(&raw, from) };
                 if let Some(h) = probe {
-                    let adopted = match assigned_udp.lock() {
-                        Ok(m) => m.iter().find(|(_, v)| **v == h.conn_id).map(|(k, _)| *k),
-                        Err(_) => None,
-                    };
-                    if let Some(ip) = adopted {
-                        a_udp.add_host(IpAddr::V4(ip), h.conn_id);
-                    }
+                    activate_udp(&assigned_udp, &a_udp, h.conn_id);
                     let reply = { t_udp.lock().await.build_probe_reply(h) };
                     if let Some(dg) = reply {
                         let _ = sock.send_to(&dg, from).await;
@@ -210,14 +309,7 @@ async fn main() {
                         if let Ok(mut m) = writers_udp.lock() {
                             m.remove(&cid);
                         }
-                        if let Ok(m) = assigned_udp.lock() {
-                            for (ip, owner) in m.iter() {
-                                if *owner == cid {
-                                    a_udp.add_host(IpAddr::V4(*ip), cid);
-                                    a_udp.add_host(IpAddr::V6(assign_v6(*ip)), cid);
-                                }
-                            }
-                        }
+                        activate_udp(&assigned_udp, &a_udp, cid);
                         if !a_udp.allows_in(&plain, cid) {
                             continue;
                         }
@@ -447,99 +539,151 @@ async fn main() {
 
             let _ = cid_tag(cid);
 
-            let shared = match t.lock().await.session(cid) {
-                Some(v) => v,
-                None => return,
-            };
-            let bound_addr = stream.peer_addr().ok().map(|a| a.ip());
-            let (r, w) = stream.into_split();
-            if let Ok(mut m) = writers_tcp.lock() {
-                m.insert(cid, Arc::new(tokio::sync::Mutex::new(w)));
-            }
-            let mut rx = spawn_tcp_reader(r);
-            while let Ok(Some(msg)) = tokio::time::timeout(PEER_TTL, rx.recv()).await {
-                if let TcpMsg::Migration(mcid, mseq, mct) = msg {
-                    let mut mbuf = BytesMut::from(mct.as_slice());
-                    let maad = migrate_aad(mcid, mseq);
-                    let ok = match shared.lock() {
-                        Ok(mut s) => s.open_raw(mseq, &maad, &mut mbuf).is_ok(),
-                        Err(_) => false,
-                    };
-                    if !ok {
-                        break;
-                    }
-                    let old_cid = mbuf.get(..8).and_then(|v| v.try_into().ok()).map(u64::from_be_bytes);
-                    if let Some(old_cid) = old_cid {
-                        // The old conn_id must belong to the peer that owns this
-                        // TCP connection; otherwise any client could claim a victim's IP.
-                        // Snapshot under a short lock: never keep the guard
-                        // alive across the rest of the match/await sequence.
-                        let old_addr = t.lock().await.addr_of(old_cid);
-                        let stale = t.lock().await.inactive_since(PEER_TTL).contains(&old_cid);
-                        let bound = match (bound_addr, old_addr) {
-                            (Some(a), Some(b)) => a == b.ip(),
-                            _ => false,
-                        };
-                        let fresh = !stale;
-                        // Several conn_ids can legitimately share one public IP
-                        // (CGNAT, or stale peers awaiting the 180 s reaper).
-                        // `bound` + `fresh` already prove ownership of old_cid.
-                        if !bound || !fresh {
-                            break;
-                        }
-                        let adopted = match assigned_c.lock() {
-                            Ok(m) => m.iter().find(|(_, v)| **v == old_cid).map(|(k, _)| *k),
-                            Err(_) => None,
-                        };
-                        if let Some(ip) = adopted {
-                            // Reuse the existing address instead of reserving a
-                            // fresh one: repeated failovers must not drain the pool.
-                            if let Ok(mut m) = assigned_c.lock()
-                                && let Some(old_ip) = m.iter().find(|(_, v)| **v == old_cid).map(|(k, _)| *k)
-                            {
-                                m.remove(&old_ip);
-                                m.insert(old_ip, cid);
-                            }
-                            a.add_host(IpAddr::V4(ip), cid);
-                            a.add_host(IpAddr::V6(assign_v6(ip)), cid);
-                            // Drop the stale owner so outbound replies cannot be
-                            // routed to the old conn_id after migration.
-                            a.remove_host(&IpAddr::V4(ip), old_cid);
-                            a.remove_host(&IpAddr::V6(assign_v6(ip)), old_cid);
-                            if let Err(e) = tun_route.add_routes(&[format!("{ip}/32")]) {
-                                eprintln!("tun route: {e:?}");
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if let TcpMsg::Frame(fr) = msg {
-                    let mut full = BytesMut::with_capacity(kestrel_crypto::HEADROOM + fr.ciphertext.len());
-                    full.resize(kestrel_crypto::HEADROOM, 0);
-                    full.extend_from_slice(&fr.ciphertext);
-                    let ok = match shared.lock() {
-                        Ok(mut s) => s.open(fr.seq, &fr.seq.to_be_bytes(), &mut full).is_ok(),
-                        Err(_) => false,
-                    };
-                    if !ok {
-                        break;
-                    }
-                    // Any authenticated frame — including the empty keepalive —
-                    // refreshes the peer TTL. A hard elapsed-time cutoff here
-                    // killed a healthy TCP fallback after 180 s even while the
-                    // client was still sending keepalives.
-                    t.lock().await.touch(cid);
-                    let plain = full.get(kestrel_crypto::HEADROOM..).unwrap_or_default().to_vec();
-                    let ok = a.allows_in(&plain, cid);
-                    if !ok || blocked_packet(&plain) {
-                        continue;
-                    }
+            let owner = PeerOwner { assigned: assigned_c, allowed: a, cid, udp: None };
+            read_peer(owner, t, stream, writers_tcp, |plain| {
+                let io = io.clone();
+                async move {
                     let _ = io.send_packet(&plain).await;
                 }
-            }
-            if let Ok(mut m) = writers_tcp.lock() {
-                m.remove(&cid);
-            }
+            })
+            .await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kestrel_crypto::{HandshakeInput, KemKeySet, KemKeypair, client_finish, client_offer, server_accept, server_offer};
+    use kestrel_transport::{ClientTransport, RecvEvent};
+
+    fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
+        r.unwrap_or_else(|e| panic!("{e:?}"))
+    }
+    fn packet(ip: Ipv4Addr, v6: bool, reply: bool) -> Vec<u8> {
+        let (src, dst) = if reply { (Ipv4Addr::new(10, 0, 0, 1), ip) } else { (ip, Ipv4Addr::new(10, 0, 0, 1)) };
+        if v6 {
+            let mut p = vec![0x60, 0, 0, 0, 0, 0, 59, 64];
+            p.extend_from_slice(&assign_v6(src).octets());
+            p.extend_from_slice(&assign_v6(dst).octets());
+            p
+        } else {
+            let mut p = vec![0x45, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0];
+            p.extend_from_slice(&src.octets());
+            p.extend_from_slice(&dst.octets());
+            p
+        }
+    }
+
+    #[tokio::test]
+    async fn failback_completes_without_failover_cycle() {
+        let (udp, tcp, other) = (7, 77, 9);
+        let ip = Ipv4Addr::new(10, 0, 0, 2);
+        let ip_other = Ipv4Addr::new(10, 0, 0, 3);
+        let temporary = Ipv4Addr::new(10, 0, 0, 4);
+        let kp = KemKeypair::generate();
+        let ek = kp.ek.clone();
+        let udp_kp = KemKeypair::generate();
+        let offer = ok(client_offer(&udp_kp.ek));
+        let acc =
+            ok(server_accept(server_offer(), &KemKeySet::new(udp_kp), HandshakeInput { ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct, client_hello: &[], server_hello: &[], now: 0 }));
+        let client = ok(client_finish(offer, &acc.x_pk, &[], &[]));
+        let cfg = kestrel_stealth::StealthConfig { stealth_psk: [0x42; 32], ..Default::default() };
+        let listener = ok(TcpListener::bind("127.0.0.1:0").await);
+        let tcp_addr = ok(listener.local_addr());
+        let t = Arc::new(tokio::sync::Mutex::new(ok(ServerTransport::new("127.0.0.1:0".parse().expect("bind")))));
+        let sock = t.lock().await.socket();
+        let mut c = ok(ClientTransport::new("127.0.0.1:0".parse().expect("bind"), ok(sock.local_addr()), tcp_addr, udp, client, None));
+        ok(t.lock().await.register(udp, ([127, 0, 0, 1], c.probe_source_port()).into(), acc.session));
+        let assigned = Arc::new(Mutex::new(HashMap::from([(ip, udp), (ip_other, other)])));
+        let allowed = Arc::new(AllowedIps::new());
+        activate_udp(&assigned, &allowed, udp);
+        activate_udp(&assigned, &allowed, other);
+        let writers: Writers = Arc::new(Mutex::new(HashMap::new()));
+        let (delivered, mut received) = tokio::sync::mpsc::channel(4);
+        let server = {
+            let (t, assigned, allowed, writers, cfg) = (t.clone(), assigned.clone(), allowed.clone(), writers.clone(), cfg.clone());
+            tokio::spawn(async move {
+                let stealth = kestrel_stealth::StealthServer::new(KemKeySet::new(kp), cfg);
+                let (stream, _) = ok(listener.accept().await);
+                let (hs, mut stream) = ok(stealth.handle(stream).await);
+                let mut s = hs.expect("handshake").accepted.session;
+                ok(stream.write_all(&ok(make_assign_frame(&mut s, tcp, temporary, assign_v6(temporary)))).await);
+                ok(t.lock().await.register(tcp, ok(stream.peer_addr()), s));
+                ok(assigned.lock()).insert(temporary, tcp);
+                activate_udp(&assigned, &allowed, tcp);
+                read_peer(PeerOwner { assigned, allowed, cid: tcp, udp: None }, t, stream, writers, |p| {
+                    let delivered = delivered.clone();
+                    async move {
+                        ok(delivered.send(p).await);
+                    }
+                })
+                .await;
+            })
+        };
+        for _ in 0..10 {
+            c.note_sent();
+        }
+        assert!(ok(c.maybe_failover(&ek, &cfg).await));
+        for v6 in [false, true] {
+            let p = packet(ip, v6, false);
+            ok(c.send(&p).await);
+            assert_eq!(ok(tokio::time::timeout(Duration::from_secs(1), received.recv()).await).expect("TCP data"), p);
+            assert!(allowed.allows_in(&packet(ip, v6, false), udp));
+        }
+        assert_eq!(ok(assigned.lock()).len(), 2); // Temporary TCP address was released.
+        c.rebind_primary_socket();
+        ok(c.send_probes().await);
+        let mut raw = BytesMut::new();
+        let (_, from) = ok(t.lock().await.recv_from(&mut raw).await);
+        let h = t.lock().await.check_probe_from(&raw, from).expect("authenticated probe");
+        activate_udp(&assigned, &allowed, h.conn_id);
+        let dg = t.lock().await.build_probe_reply(h).expect("production Pong");
+        ok(sock.send_to(&dg, from).await);
+        assert!(matches!(ok(tokio::time::timeout(Duration::from_secs(1), c.recv_once()).await), Some(Ok(RecvEvent::Pong))));
+        ok(ok(tokio::time::timeout(Duration::from_secs(1), server).await));
+        assert!(c.failback_done());
+        assert!(!c.on_tcp());
+        assert_eq!(ok(assigned.lock()).get(&ip), Some(&udp));
+        assert!(ok(writers.lock()).is_empty());
+        for v6 in [false, true] {
+            assert_eq!(allowed.route_out(&packet(ip, v6, true)), Some(udp));
+            assert_eq!(allowed.route_out(&packet(ip_other, v6, true)), Some(other));
+            assert!(!allowed.allows_in(&packet(ip_other, v6, false), udp));
+            let p = packet(ip, v6, false);
+            ok(c.send(&p).await);
+            loop {
+                let (_, from) = ok(ok(tokio::time::timeout(Duration::from_secs(1), t.lock().await.recv_from(&mut raw)).await));
+                if let Some(h) = t.lock().await.check_probe_from(&raw, from) {
+                    activate_udp(&assigned, &allowed, h.conn_id);
+                    continue;
+                }
+                if let Some((cid, _, plain)) = ok(t.lock().await.handle_datagram(&raw, from)) {
+                    activate_udp(&assigned, &allowed, cid);
+                    assert_eq!(cid, udp);
+                    assert_eq!(plain, p);
+                    assert!(allowed.allows_in(&plain, cid));
+                    break;
+                }
+            }
+            let p = packet(ip, v6, true);
+            ok(t.lock().await.send(udp, &p).await);
+            assert_eq!(ok(c.recv().await), p);
+            assert!(!ok(c.maybe_failover(&ek, &cfg).await));
+        }
+        assert_eq!(ok(assigned.lock()).len(), 2);
+        assert_eq!(t.lock().await.peers.read().expect("peers").len(), 2);
+        let mut stale = PeerOwner { assigned: assigned.clone(), allowed: allowed.clone(), cid: tcp, udp: None };
+        assert_eq!(stale.adopt(udp), Some(ip));
+        let mut newer = PeerOwner { assigned: assigned.clone(), allowed: allowed.clone(), cid: 777, udp: None };
+        assert_eq!(newer.adopt(udp), Some(ip));
+        drop(stale);
+        assert_eq!(ok(assigned.lock()).get(&ip), Some(&777));
+        for v6 in [false, true] {
+            assert_eq!(allowed.route_out(&packet(ip, v6, true)), Some(777));
+            assert_eq!(allowed.route_out(&packet(ip_other, v6, true)), Some(other));
+        }
+        drop(newer);
+        assert_eq!(ok(assigned.lock()).get(&ip), Some(&udp));
     }
 }

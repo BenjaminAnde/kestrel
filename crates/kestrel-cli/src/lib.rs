@@ -782,26 +782,14 @@ mod tests {
     const TEST_PSK: [u8; 32] = [3u8; 32];
 
     fn err<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
-        match r {
-            Ok(v) => v,
-            Err(e) => panic!("kestrel engine error: {e:?}"),
-        }
-    }
-
-    async fn read_tls_frame<R: tokio::io::AsyncReadExt + Unpin>(r: &mut R) -> Result<Vec<u8>, String> {
-        let h = read_exact_timeout(r, 5).await?;
-        let n = h.get(3..5).and_then(|v| Some(u16::from_be_bytes([*v.first()?, *v.get(1)?]) as usize)).ok_or("bad record length")?;
-        let b = read_exact_timeout(r, n).await?;
-        let mut rec = h;
-        rec.extend_from_slice(&b);
-        unwrap_app_data(&rec).ok_or_else(|| "bad application data".to_string())
+        r.unwrap_or_else(|e| panic!("kestrel engine error: {e:?}"))
     }
 
     use super::*;
     use bytes::BytesMut;
     use kestrel_crypto::{HEADROOM, HandshakeInput, KemKeySet, Session, client_finish, server_accept, server_offer};
     use kestrel_stealth::{ClientHelloInfo, build_client_hello, build_server_hello, parse_client_hello, parse_server_hello, server_confirm, stealth_key};
-    use kestrel_transport::{ClientTransport, write_tcp_frame};
+    use kestrel_transport::{ClientTransport, TcpMsg, spawn_tcp_reader, write_tcp_frame};
     use kestrel_tun::{MemoryIo, PacketIo, extract_addrs, recv_into};
     use tokio::io::{AsyncWriteExt, duplex};
 
@@ -923,89 +911,36 @@ mod tests {
         let kp = kestrel_crypto::KemKeypair::generate();
         let ek = kp.ek.clone();
         let keys = KemKeySet::new(kp);
-        let cfg = stealth_config("cloudflare.com", "1.1.1.1:443");
-        let cfg = StealthConfig { stealth_psk: TEST_PSK, ..cfg };
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-        let (ch, offer) = err(build_client_hello(&ek, &cfg, now));
-        let info = parse_client_hello(&ch).expect("CH parse");
-        let acc = err(server_accept(server_offer(), &keys, HandshakeInput { ek_id: info.ek_id, client_x_pk: &info.x_pk, kem_ct: &info.kem_ct, client_hello: &[], server_hello: &[], now }));
-        let client_session = err(client_finish(offer, &acc.x_pk, &[], &[]));
+        let cfg = StealthConfig { stealth_psk: TEST_PSK, ..stealth_config("cloudflare.com", "1.1.1.1:443") };
+        let (ch, offer, _, sh, _) = setup_handshake();
+        let client_session = err(client_finish(offer, &parse_server_hello(&sh).expect("SH").x_pk, &ch, &sh));
 
         let listener = err(tokio::net::TcpListener::bind("127.0.0.1:0").await);
         let tcp_addr = err(listener.local_addr());
         let new_cid = 0xF00DBAAD12345678u64;
         let new_ip = Ipv4Addr::new(10, 0, 0, 9);
+        let stealth = kestrel_stealth::StealthServer::new(keys, cfg.clone());
         let mock = tokio::spawn(async move {
-            let (mut s, _) = match listener.accept().await {
-                Ok(v) => v,
-                Err(_) => return,
-            };
-            let mut hello = [0u8; 8192];
-            let n = match s.read(&mut hello).await {
-                Ok(v) => v,
-                Err(_) => return,
-            };
-            let ch = hello.get(..n).unwrap_or_default();
-            let hi = match parse_client_hello(ch) {
-                Some(v) => v,
-                None => return,
-            };
-            let srv = server_offer();
-            let conf = server_confirm(&stealth_key(&TEST_PSK), &hi.session_id, &srv.x_pk);
-            let sh = build_server_hello(&srv.x_pk, &conf, &hi.session_id, &hi.kem_ct);
-            let a = match server_accept(srv, &keys, HandshakeInput { ek_id: hi.ek_id, client_x_pk: &hi.x_pk, kem_ct: &hi.kem_ct, client_hello: ch, server_hello: &sh, now: 0 }) {
-                Ok(v) => v,
-                Err(_) => return,
-            };
-            if s.write_all(&sh).await.is_err() {
-                return;
-            }
-            let mut server_session = a.session;
-            let assign = match make_assign_frame(&mut server_session, new_cid, new_ip, Ipv6Addr::new(0xfd00, 0x6b65, 0x7374, 0, 0, 0, 0, 9)) {
-                Ok(v) => v,
-                Err(_) => return,
-            };
-            if s.write_all(&assign).await.is_err() {
-                return;
-            }
-            let mh = match read_tls_frame(&mut s).await {
-                Ok(v) => v,
-                Err(_) => return,
-            };
-            let _ = mh;
-            let fh = match read_tls_frame(&mut s).await {
-                Ok(v) => v,
-                Err(_) => return,
-            };
-            let fseq = u64::from_be_bytes(fh.get(11..19).unwrap_or(&[0; 8]).try_into().unwrap_or([0; 8]));
-            let fl = match fh.get(9..11) {
-                Some(v) => u16::from_be_bytes([v[0], v[1]]) as usize,
-                None => return,
-            };
-            let fct = match fh.get(19..19 + fl) {
-                Some(v) => v.to_vec(),
-                None => return,
-            };
-            let mut full = bytes::BytesMut::with_capacity(kestrel_crypto::HEADROOM + fct.len());
-            full.resize(kestrel_crypto::HEADROOM, 0);
-            full.extend_from_slice(&fct);
-            if server_session.open(fseq, &fseq.to_be_bytes(), &mut full).is_err() {
-                return;
-            }
-            let plain = full.get(kestrel_crypto::HEADROOM..).unwrap_or_default().to_vec();
-            if extract_addrs(&plain).map(|(src, dst)| (src.to_string(), dst.to_string())) != Some(("10.0.0.9".into(), "10.0.0.1".into())) {
-                return;
-            }
+            let (s, _) = err(listener.accept().await);
+            let (hs, mut s) = err(stealth.handle(s).await);
+            let mut server_session = hs.expect("handshake").accepted.session;
+            let assign = err(make_assign_frame(&mut server_session, new_cid, new_ip, Ipv6Addr::new(0xfd00, 0x6b65, 0x7374, 0, 0, 0, 0, 9)));
+            err(s.write_all(&assign).await);
+            let (r, mut w) = s.into_split();
+            let mut rx = spawn_tcp_reader(r);
+            assert!(matches!(rx.recv().await, Some(TcpMsg::Migration(..))));
+            let Some(TcpMsg::Frame(fr)) = rx.recv().await else { panic!("data frame") };
+            let mut plain = BytesMut::from(fr.ciphertext.as_slice());
+            err(server_session.open_raw(fr.seq, &fr.seq.to_be_bytes(), &mut plain));
+            assert_eq!(extract_addrs(&plain).map(|(src, dst)| (src.to_string(), dst.to_string())), Some(("10.0.0.9".into(), "10.0.0.1".into())));
             let mut out = kestrel_crypto::alloc(4);
             if let Some(p) = out.get_mut(kestrel_crypto::HEADROOM..) {
                 p.copy_from_slice(b"PONG");
             }
             let out_seq = server_session.tx_seq();
-            if server_session.seal(&out_seq.to_be_bytes(), &mut out).is_err() {
-                return;
-            }
+            err(server_session.seal(&out_seq.to_be_bytes(), &mut out));
             let ct = out.get(kestrel_crypto::HEADROOM..).unwrap_or_default();
-            let _ = write_tcp_frame(&mut s, new_cid, out_seq, ct).await;
+            err(write_tcp_frame(&mut w, new_cid, out_seq, ct).await);
         });
 
         let blackhole: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap_or_else(|_| unreachable!());
@@ -1018,7 +953,7 @@ mod tests {
         err(transport.send(&ip4([10, 0, 0, 9], [10, 0, 0, 1])).await);
         let got = err(transport.recv().await);
         assert_eq!(got, b"PONG");
-        let _ = mock.await;
+        err(mock.await);
     }
 
     #[test]
