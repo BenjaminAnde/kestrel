@@ -1,4 +1,4 @@
-# Kestrel v3.0.3 — Threat Model
+# Kestrel v3.1.0 — Threat Model
 
 ## 1. Assets
 

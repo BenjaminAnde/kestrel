@@ -1,10 +1,11 @@
-# Kestrel v3.0.3 — Protocol Specification
+# Kestrel v3.1.0 — Protocol Specification
 
 ## 1. Scope and Conventions
 
 Kestrel is a Layer-3 (L3) VPN that carries IP packets over a UDP data plane with a custom
-binary-framed TCP control plane. This document describes the v2 wire format. v1.1.x peers are not interoperable
-with v2 peers: the KDF transcript, labels and handshake extensions changed. The key words **MUST**,
+binary-framed TCP control plane. This document describes Wire v3, retained in v3.1.0.
+v1.1.x peers are not interoperable with Wire v3 peers: the KDF transcript, labels and
+handshake extensions changed. The key words **MUST**,
 **MUST NOT**, **SHOULD**, and **MAY** are to be interpreted as described in RFC 2119. All integers
 are big-endian. All KDF/MAC operations use BLAKE3; AEAD uses AES-256-GCM when the CPU
 exposes AES-NI/CLMUL (or ARMv8 AES), and XChaCha20-Poly1305 otherwise.

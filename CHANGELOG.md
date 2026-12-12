@@ -6,41 +6,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v3.0.0
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-13
+
+Closes all confirmed critical P0/P1 findings from `AUDIT_v304.md` across eight
+commits (`aa042d9` through `a9220d3`): seven behavior fixes and one test-setup
+compaction. Wire v3 is retained; the `0600` config requirement introduced in
+v3.0.3 still applies.
+
 ### Fixed
 
-- **V304-UDP:** a successful UDP send no longer starts a three-second backoff
-  before the next packet. The regression verifies prompt transmission and
+- **V304-UDP** (`aa042d9`): a successful UDP send no longer starts a three-second
+  backoff before the next packet. The regression verifies prompt transmission and
   server-side delivery of both datagrams.
-- **V304-TLS:** decode the TLS record length at bytes `3..5`, preserving MTU
-  application frames on TCP fallback. The regression covers empty frames,
+- **V304-TLS** (`d73e018`): decode the TLS record length at bytes `3..5`, preserving
+  MTU application frames on TCP fallback. The regression covers empty frames,
   the old failure boundary, 1340–1400-byte frames, and truncated records.
-- **V304-PONG:** `build_probe_reply` includes the public key hint on the
+- **V304-PONG** (`7a212ea`): `build_probe_reply` includes the public key hint on the
   production Pong path. The regression checks the hint and authenticates the
   returned datagram directly; `reply_probe` sends the same complete datagram.
-- **V304-OWNER:** preserve the UDP cid as an IPv4/IPv6 alias during TCP
+- **V304-OWNER** (`a5f3a88`): preserve the UDP cid as an IPv4/IPv6 alias during TCP
   migration and return ownership when the TCP reader finishes. Release the
   temporary TCP address, protect newer owners from stale cleanup, and bind
   the UDP return address to authenticated probes after a port change.
-- **V304-FEC:** late data retries recovery after reordered parity. Both
+- **V304-FEC** (`4ec7527`): late data retries recovery after reordered parity. Both
   receive paths deliver the current and recovered packets, and confirm a
   group only after the reconstructed data passes AEAD. Parity without
   recovery stays on the FEC path; uplink sends data before its parity.
-- **V304-QUALITY:** evaluate loss after a two-second recovery window and keep
-  unfinished FEC groups across its boundary. Preserve silence detection during
+- **V304-QUALITY** (`cc2ca0a`): evaluate loss after a two-second recovery window
+  and keep unfinished FEC groups across its boundary. Preserve silence detection during
   continuous sends, react immediately to local UDP blocking, and poll the
   monitor on every client tick. One-way keepalives do not count as lost replies.
-- **V304-LOSS-PARSER:** preserve fractional ping loss in combat results instead
-  of replacing values such as `14.5%` with `100%`. Pin the FEC ping locale and
+- **V304-LOSS-PARSER** (`a9220d3`): preserve fractional ping loss in combat results
+  instead of replacing values such as `14.5%` with `100%`. Pin the FEC ping locale and
   cover integer, fractional, missing and repeated summaries in a script test.
 
 ### Changed
 
-- Deduplicate the handshake setup of the two transport failover regressions.
-  Preserve all ten assertions and free 42 test lines for FEC/failback checks.
+- **Test setup compaction** (`2e17d3c`): deduplicate the handshake setup of the
+  two transport failover regressions. Preserve all ten assertions and free 42
+  test lines for FEC/failback checks.
 - Compact repeated socket and TCP handshake setup to fit the production
   failback regression without removing assertions or raising LoC ceilings.
 - Compact TCP reader and socket setup for QualityMonitor regressions while
   retaining assertions and the existing `5200/2250` limits.
+- Remove temporary Pong/probe console diagnostics and synchronize manifests,
+  installer defaults and release documentation with v3.1.0.
 
 ## [3.0.3] - 2026-12-11
 
@@ -212,7 +222,8 @@ First public release.
 - IPv4/IPv6 dual stack and `--auto-route` with rollback on exit.
 - One-line server installer and `kestrel://` connection URIs.
 
-[Unreleased]: https://github.com/BenjaminAnde/kestrel/compare/v3.0.3...HEAD
+[Unreleased]: https://github.com/BenjaminAnde/kestrel/compare/v3.1.0...HEAD
+[3.1.0]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.1.0
 [3.0.3]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.0.3
 [3.0.2]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.0.2
 [3.0.1]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.0.1

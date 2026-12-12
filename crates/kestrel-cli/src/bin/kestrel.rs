@@ -379,10 +379,7 @@ async fn main() {
             }
             Some(out) = net_rx.recv() => {
                 match out {
-                    Ok(RecvEvent::Pong) => {
-                        let t = transport.lock().await;
-                        if verbose { eprintln!("[CLI] main loop: Pong applied, failback_done={}", t.failback_done()); }
-                    }
+                    Ok(RecvEvent::Pong) => {}
                     Ok(RecvEvent::TcpDisconnected) => {
                         // A dead TCP fallback is not a dead session: re-open it
                         // with 0x4D migration so conn_id/IP/ACL stay unchanged.

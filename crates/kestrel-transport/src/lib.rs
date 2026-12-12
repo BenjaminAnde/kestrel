@@ -1583,11 +1583,9 @@ impl ClientTransport {
             if let Some(h) = b.get_mut(..HEADER_LEN) {
                 apply_mask(h, &hmask);
             }
-            // Diagnostic only: state changes exclusively on a valid Pong.
             let mut probe = b.to_vec();
             prepend_hint(&mut probe, &self.hdr_key);
             if let Err(e) = self.send_udp_rebind(&probe, self.server_udp).await {
-                eprintln!("[CLI] probe send_to error: {:?}", e);
                 self.note_probe_blocked();
                 return Err(e);
             }

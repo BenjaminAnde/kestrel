@@ -1,7 +1,8 @@
 # Kestrel v3.0.3 — code review и проверка корректности
 
 База: `361d20c698faec08bc0045e874860823ff1b8d20`, ветка `main`,
-рабочая копия `/home/thomas/kestrel`. Версия и wire format не меняются.
+рабочая копия `/home/thomas/kestrel`. Исправления проверены на v3.0.3;
+итоговая подготовка релиза повышает версию до v3.1.0, сохраняя Wire v3.
 Дата проверки: 2026-12-13. Отчёт обновляется по мере завершения регрессий.
 Локальные коммиты разрешены; push и создание тегов запрещены.
 
@@ -47,7 +48,7 @@ Release-бинарники базы скопированы до production-пр�
 | V304-OWNER | Migration переносит assigned owner с UDP cid на TCP cid. TCP reader cleanup удаляет writer, но не возвращает IPv4/IPv6 owner сохранённой UDP-сессии. | `failback_completes_without_failover_cycle`: production TCP reader, прямой builder Pong, IPv4/IPv6, второй клиент, новый UDP-порт, stale cleanup | Закрыт `a5f3a88`; целевой тест и полный набор прошли; combat `FAIL_COUNT=4`, UDP failback IPv4/IPv6 прошёл |
 | V304-FEC | Uplink parity уходит до восьмого data; `on_data` не запускает recovery после ранней parity. Receive-код при таком recovery подменил бы текущий пакет восстановленным. | `fec_reorder_and_burst_loss` падает до фикса; оба существующих FEC-теста расширены: каждая потеря, обе стороны, early/late parity, доставка всех plaintext и неверный recovery AEAD | Закрыт `4ec7527`; целевые тесты и полный набор прошли; combat `FAIL_COUNT=3`, FEC stage остаётся FAIL до QualityMonitor |
 | V304-QUALITY | `degraded` считает sent/recv до завершения FEC-группы; первая незавершённая отправка уже даёт 100% loss. | `failover_not_triggered_by_fec_recoverable_loss`: две группы, пропуск data, задержанная parity и граница окна; проверки blackhole/local block сохранены | Закрыт `cc2ca0a`; целевой тест и полный набор прошли; combat `FAIL_COUNT=1`, фактический FEC loss 5.5%, ложный FAIL parser |
-| V304-LOSS-PARSER | Integer-only sed теряет дробные проценты и подставляет 100. | `bash scripts/test_combat_loss.sh`: целые, дробные, отсутствующие/неверные значения, последний summary и строгий порог | Целевой тест и полный набор прошли; отдельный combat ожидается |
+| V304-LOSS-PARSER | Integer-only sed теряет дробные проценты и подставляет 100. | `bash scripts/test_combat_loss.sh`: целые, дробные, отсутствующие/неверные значения, последний summary и строгий порог | Закрыт `a9220d3`; целевой тест и полный набор прошли; итоговый release combat приведён ниже |
 
 ## Сверка прежних ID
 
@@ -72,15 +73,17 @@ Release-бинарники базы скопированы до production-пр�
   активным до Pong, ошибки записи или закрытия TCP reader. Проверки
   `idle_tcp_fallback_does_not_emit_disconnect` и
   `udp_eperm_does_not_reconnect_while_tcp_alive` сохранены.
-- Baseline-падения `SLOWLORIS` и `MULTI_CLIENT1_PING` ещё не изолированы от
-  предшествующей деградации FEC; считать их known-flaky netns преждевременно.
+- На baseline падения `SLOWLORIS` и `MULTI_CLIENT1_PING` не были изолированы от
+  предшествующей деградации FEC. После QualityMonitor оба этапа прошли;
+  финальный release-прогон оценивается отдельно по назначенному критерию.
 
-## Следующие проверки
+## Ход исправлений
 
-Owner/cid alias сохранён отдельным коммитом; затем late-data FEC recovery
-с доставкой обоих пакетов и AEAD до `confirm`, затем QualityMonitor с окном
-восстановления FEC. Setup компактизируется без удаления assertions. После исправлений
-проверить `SLOWLORIS` и `MULTI_CLIENT1_PING` тремя combat-прогонами подряд.
+Owner/cid alias сохранён отдельным коммитом; затем завершены late-data FEC recovery
+с доставкой обоих пакетов и AEAD до `confirm` и QualityMonitor с окном
+восстановления FEC. Setup компактизирован без удаления assertions. Для релиза
+v3.1.0 пользователь назначил один итоговый combat-прогон с критерием
+`FAIL_COUNT=0` или `1`; три последовательных прогона не входят в эту проверку.
 
 Выполнена отдельная компакция handshake setup двух transport-тестов:
 `2250 → 2208 test LoC` (−42). Все 10 assertions двух тестов сохранены;
@@ -187,3 +190,35 @@ clippy, fmt, LoC `5165/2247`, fuzz `--locked` и release. Логи:
 `OPT-T17` и `OPT-X15..X20` исключены из оптимизаций.
 Числа из старого отчёта для другого worktree не являются результатами
 этой рабочей копии.
+
+## Итоговая проверка v3.1.0 — 2026-12-13
+
+Все семь подтверждённых P0/P1 пунктов V304 закрыты коммитами `aa042d9`–`a9220d3`;
+отдельный коммит `2e17d3c` уплотняет тестовый setup с сохранением всех assertions.
+Версия workspace, пяти крейтов и отдельного fuzz-крейта — `3.1.0`.
+Внутренние зависимости и оба локальных lockfile синхронизированы без обновления
+сторонних зависимостей; `fuzz/Cargo.lock` сохраняет прежний ignored-статус.
+
+Удалены отладочные сообщения Pong/probe и устаревшая временная пометка.
+Production-код проверен на `dbg!`, отладочные принты и временные комментарии;
+оставшийся CLI-вывод относится к командам, статусу работы и обработке ошибок.
+Тесты и assertions при подготовке релиза не менялись. Финальный объём:
+`5161 prod / 2247 test` при лимитах `5200 / 2250`.
+
+| Проверка | Результат |
+|---|---|
+| `cargo test --workspace --all-targets --locked` | PASS: 94 passed, 0 failed, 0 ignored |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
+| `cargo fmt --all -- --check` | PASS |
+| `./scripts/check_loc.sh` | PASS: 5161/5200 production, 2247/2250 test |
+| `cargo check --manifest-path fuzz/Cargo.toml --bins --locked` | PASS: все семь targets |
+| `cargo build --release --workspace --bins --locked` | PASS: release-бинарники для итогового combat |
+| `bash scripts/test_combat_loss.sh`, shell syntax, согласованность installer/docs | PASS |
+| `sudo bash scripts/combat_test.sh 2>&1 \| tee /tmp/final_combat.log` | PASS: FAIL_COUNT=0, exit 0 |
+
+Логи пяти проверок и release build: `/tmp/opencode/kestrel-v310-*.log`.
+Итоговый combat завершён в `05:02:30` с обычными параметрами:
+`FAIL_COUNT=0`, exit 0. Критерий релизного QA `FAIL_COUNT <= 1` выполнен.
+Полный лог: `/tmp/final_combat.log`. Итоговая проверка подтверждает закрытие
+P0/P1 набора V304 для релиза v3.1.0; прежние результаты отдельных снимков
+сохранены выше как история проверки.
