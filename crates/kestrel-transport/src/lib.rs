@@ -33,7 +33,7 @@ type PreparedSend = (Arc<UdpSocket>, Vec<u8>, SocketAddr);
 /// (conn_id, header, ciphertext, header key, from pre-rekey epoch)
 type Unmasked<'a> = (u64, UdpHeader, &'a [u8], [u8; 32], bool);
 const HOP_INTERVAL: Duration = Duration::from_secs(45);
-const SILENCE_LIMIT: Duration = Duration::from_millis(1500);
+const SILENCE_LIMIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 pub enum TransportError {
@@ -591,31 +591,37 @@ impl Bbr {
     }
 }
 
-/// 2-second sliding quality window.
+/// Request/response heuristic: reserve one FEC group until the 2 s window matures.
 pub struct QualityMonitor {
     sent: u64,
     recv: u64,
     window: Instant,
     last_rx: Instant,
+    waiting: Option<Instant>,
+    loss: f64,
+    blocked: bool,
 }
 impl Default for QualityMonitor {
     fn default() -> Self {
         let now = Instant::now();
-        Self { sent: 0, recv: 0, window: now, last_rx: now }
+        Self { sent: 0, recv: 0, window: now, last_rx: now, waiting: None, loss: 0.0, blocked: false }
     }
 }
 impl QualityMonitor {
     pub fn on_sent(&mut self) {
-        if self.window.elapsed() >= Duration::from_secs(2) {
+        if self.window.elapsed() >= Duration::from_secs(2) && self.sent.is_multiple_of(FEC_GROUP as u64) {
+            self.loss = self.settled_loss();
             self.sent = 0;
             self.recv = 0;
             self.window = Instant::now();
         }
+        self.waiting.get_or_insert_with(Instant::now);
         self.sent = self.sent.saturating_add(1);
     }
     pub fn on_recv(&mut self) {
         self.recv = self.recv.saturating_add(1);
         self.last_rx = Instant::now();
+        self.waiting = None;
     }
     pub fn reset(&mut self) {
         *self = Self::default();
@@ -623,20 +629,19 @@ impl QualityMonitor {
     /// EPERM from send_to means the datagram was dropped by the local firewall:
     /// degrade immediately instead of waiting for the 2 s loss window.
     pub fn note_blocked(&mut self) {
-        self.sent = self.sent.max(1);
-        self.recv = 0;
-        self.window = Instant::now();
+        self.blocked = true;
     }
     pub fn degraded(&self) -> bool {
-        if self.sent == 0 {
-            return false;
-        }
-        let silence = self.last_rx.elapsed() > SILENCE_LIMIT;
-        let loss = (self.sent.saturating_sub(self.recv)) as f64 / self.sent as f64;
-        silence || loss > 0.20
+        self.blocked
+            || self.waiting.is_some_and(|t| t.max(self.last_rx).elapsed() > SILENCE_LIMIT)
+            || self.loss > 0.20
+            || (self.window.elapsed() >= Duration::from_secs(2) && self.settled_loss() > 0.20)
+    }
+    fn settled_loss(&self) -> f64 {
+        if self.sent == 0 { 0.0 } else { self.sent.saturating_sub(self.recv).saturating_sub(FEC_GROUP as u64) as f64 / self.sent as f64 }
     }
     pub fn loss_ratio(&self) -> f64 {
-        if self.sent == 0 { 0.0 } else { (self.sent.saturating_sub(self.recv)) as f64 / self.sent as f64 }
+        self.loss.max(if self.window.elapsed() >= Duration::from_secs(2) { self.settled_loss() } else { 0.0 })
     }
 }
 
@@ -1119,14 +1124,22 @@ impl ClientTransport {
             match res {
                 Ok(_) => {
                     self.last_eperm = None;
+                    self.quality.blocked = false;
+                    self.udp_blocked = false;
                     self.udp_quiet_until = Instant::now();
                     return Ok(());
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    self.quality.note_blocked();
+                    self.udp_blocked = true;
                     self.last_eperm = Some(Instant::now());
+                    if !self.on_tcp() {
+                        return Err(TransportError::Io(e));
+                    }
                     continue;
                 }
                 Err(e) => {
+                    self.quality.note_blocked();
                     self.udp_blocked = true;
                     return Err(TransportError::Io(e));
                 }
@@ -1197,7 +1210,9 @@ impl ClientTransport {
         }
         let fec = self.fec_enc.push(seq, buf.get(HEADER_LEN..).ok_or(TransportError::Length)?);
         self.pacer.wait(buf.len()).await;
-        self.quality.on_sent();
+        if !plain.is_empty() {
+            self.quality.on_sent();
+        }
         self.pacer.on_loss(self.quality.loss_ratio());
         self.pacer.on_sample(self.hopper.baseline.max(Duration::from_millis(1)), buf.len());
         let mut wire = Vec::with_capacity(KEY_HINT_LEN + buf.len());
@@ -1428,7 +1443,7 @@ impl ClientTransport {
     }
 
     pub async fn maybe_failover(&mut self, server_ek: &[u8], cfg: &StealthConfig) -> Result<bool, TransportError> {
-        if self.tcp_write.is_some() || !self.quality.degraded() {
+        if self.tcp_write.is_some() || !(self.udp_blocked || self.quality.degraded()) {
             return Ok(false);
         }
         let stream = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(self.server_tcp)).await.map_err(|_| TransportError::Timeout)??;
@@ -2290,6 +2305,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failover_not_triggered_by_fec_recoverable_loss() {
+        let bind = SocketAddr::from(([127, 0, 0, 1], 0));
+        let listener = ok(tokio::net::TcpListener::bind(bind).await);
+        let (client, server, ek) = pair();
+        let srv = ok(ServerTransport::new(bind));
+        let dest = ok(srv.socket().local_addr());
+        let mut c = ok(ClientTransport::new(bind, dest, ok(listener.local_addr()), 7, client, None));
+        let from = SocketAddr::from(([127, 0, 0, 1], c.probe_source_port()));
+        ok(srv.register(7, from, server));
+        let cfg = StealthConfig { stealth_psk: TEST_PSK, ..Default::default() };
+        for _ in 0..2 {
+            let mut parity = None;
+            for i in 0..FEC_GROUP {
+                c.note_sent();
+                if i == 3 {
+                    c.quality.window = Instant::now() - Duration::from_secs(2);
+                }
+                assert!(!ok(ok(tokio::time::timeout(Duration::from_millis(100), c.maybe_failover(&ek, &cfg)).await)), "failover before FEC recovery, slot {i}");
+                let ((_, data, _), fec) = ok(srv.prepare_send_with_fec(7, &[i as u8]));
+                if i != 3 {
+                    ok(srv.socket().send_to(&data, from).await);
+                }
+                parity = fec;
+            }
+            assert_eq!(c.quality.sent, FEC_GROUP as u64, "unfinished group survives window boundary");
+            let (_, data, _) = parity.expect("parity");
+            ok(srv.socket().send_to(&data, from).await);
+            let mut delivered = Vec::new();
+            for _ in 0..FEC_GROUP {
+                delivered.push(ok(ok(tokio::time::timeout(Duration::from_secs(1), c.recv()).await))[0]);
+                assert!(!ok(c.maybe_failover(&ek, &cfg).await));
+            }
+            delivered.sort();
+            assert_eq!(delivered, (0..FEC_GROUP as u8).collect::<Vec<_>>());
+        }
+        assert!(!c.on_tcp());
+        assert!(tokio::time::timeout(Duration::from_millis(30), listener.accept()).await.is_err());
+    }
+
+    #[tokio::test]
     async fn port_hopping_and_roaming() {
         let (client_s, server_s, _) = pair();
         let srv = ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())).unwrap_or_else(|_| panic!("bind"));
@@ -2314,14 +2369,10 @@ mod tests {
         let server = srv;
         let _ = ok(server.handle_datagram(&raw, from));
         let out = ok(server.handle_datagram(&raw2, from));
-        match out.into_iter().next() {
-            Some((id, addr, p)) => {
-                assert_eq!(id, cid);
-                assert_eq!(addr.port(), primary.port());
-                assert!(p.starts_with(b"roam"));
-            }
-            None => panic!("no decrypt"),
-        }
+        let (id, addr, p) = out.into_iter().next().expect("no decrypt");
+        assert_eq!(id, cid);
+        assert_eq!(addr.port(), primary.port());
+        assert!(p.starts_with(b"roam"));
     }
 
     #[tokio::test]
@@ -2348,22 +2399,13 @@ mod tests {
         let (client_s, server_s, _) = pair();
         let cid = 0x77u64;
         let srv = ok(ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())));
-        let mut c = ok(ClientTransport::new(
-            "127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()),
-            srv.socket().local_addr().unwrap_or_else(|_| unreachable!()),
-            srv.socket().local_addr().unwrap_or_else(|_| unreachable!()),
-            cid,
-            client_s,
-            None,
-        ));
+        let dest = ok(srv.socket().local_addr());
+        let mut c = ok(ClientTransport::new(SocketAddr::from(([127, 0, 0, 1], 0)), dest, dest, cid, client_s, None));
         let c_addr = c.hopper.active().and_then(|s| s.local_addr().ok()).expect("local addr");
         let _ = srv.register(cid, c_addr, server_s);
         assert!(c.recv_once().await.is_none());
         ok(srv.send(cid, b"once!").await);
-        let got = match c.recv_once().await {
-            Some(v) => ok(v),
-            None => panic!("no datagram"),
-        };
+        let got = ok(c.recv_once().await.expect("no datagram"));
         assert_eq!(got, RecvEvent::Data(b"once!".to_vec()));
     }
 
@@ -2373,6 +2415,9 @@ mod tests {
         for _ in 0..10 {
             q.on_sent();
         }
+        assert!(!q.degraded());
+        q.waiting = Some(Instant::now() - Duration::from_secs(3));
+        q.last_rx = Instant::now() - Duration::from_secs(3);
         assert!(q.degraded());
         q.reset();
         assert!(!q.degraded());
@@ -2463,11 +2508,30 @@ mod tests {
     #[test]
     fn quality_detects_degradation() {
         let mut q = QualityMonitor::default();
-        for _ in 0..10 {
+        for _ in 0..32 {
             q.on_sent();
         }
         q.on_recv();
+        assert!(!q.degraded());
+        q.window = Instant::now() - Duration::from_secs(2);
         assert!(q.degraded());
+        q.on_sent();
+        assert!(q.degraded(), "rollover must retain the completed loss window");
+        q.reset();
+        q.last_rx = Instant::now() - Duration::from_secs(5);
+        q.on_sent();
+        assert!(!q.degraded(), "idle before the first send is not a blackhole");
+        q.waiting = Some(Instant::now() - Duration::from_secs(3));
+        q.last_rx = Instant::now() - Duration::from_secs(3);
+        for _ in 1..FEC_GROUP {
+            q.on_sent();
+        }
+        q.window = Instant::now() - Duration::from_secs(2);
+        q.on_sent();
+        assert!(q.degraded(), "continuous sends must not hide a blackhole");
+        q.reset();
+        q.note_blocked();
+        assert!(q.degraded(), "local blocking must trigger immediately");
     }
 
     #[tokio::test]
@@ -2479,70 +2543,37 @@ mod tests {
         let tcp_addr = ok(listener.local_addr());
         let cid: u64 = 0xDEADBEEF12345678;
 
-        tokio::spawn(async move {
-            let (mut s, mut sess) = accept_fallback(listener, kp, cid).await;
-            let mh = match read_tls_frame(&mut s).await {
-                Ok(v) => v,
-                Err(_) => return,
-            };
-            let mlen = match u16_at(&mh, 9) {
-                Some(v) => v as usize,
-                None => return,
-            };
-            let mct = match mh.get(19..19 + mlen) {
-                Some(v) => v.to_vec(),
-                None => return,
-            };
-            let mseq = u64::from_be_bytes(mh.get(11..19).unwrap_or(&[0; 8]).try_into().unwrap_or([0; 8]));
-            let mut mbuf = BytesMut::from(mct.as_slice());
-            if sess.open_raw(mseq, &migrate_aad(cid, mseq), &mut mbuf).is_err() {
-                return;
-            }
-            let fh = match read_tls_frame(&mut s).await {
-                Ok(v) => v,
-                Err(_) => return,
-            };
-            let flen = match u16_at(&fh, 9) {
-                Some(v) => v as usize,
-                None => return,
-            };
-            let fseq = u64::from_be_bytes(fh.get(11..19).unwrap_or(&[0; 8]).try_into().unwrap_or([0; 8]));
-            let fct = match fh.get(19..19 + flen) {
-                Some(v) => v.to_vec(),
-                None => return,
-            };
-            let mut pf = BytesMut::with_capacity(HEADROOM + fct.len());
-            pf.resize(HEADROOM, 0);
-            pf.extend_from_slice(&fct);
-            let plain = match sess.open(fseq, &fseq.to_be_bytes(), &mut pf) {
-                Ok(_) => pf.get(HEADROOM..).unwrap_or_default().to_vec(),
-                Err(_) => return,
-            };
+        let server = tokio::spawn(async move {
+            let (s, mut sess) = accept_fallback(listener, kp, cid).await;
+            let (r, mut w) = s.into_split();
+            let mut rx = spawn_tcp_reader(r);
+            let Some(TcpMsg::Migration(mcid, seq, ct)) = rx.recv().await else { panic!("migration") };
+            assert_eq!(mcid, cid);
+            ok(sess.open_raw(seq, &migrate_aad(cid, seq), &mut BytesMut::from(ct.as_slice())));
+            let Some(TcpMsg::Frame(fr)) = rx.recv().await else { panic!("data frame") };
+            let mut plain = BytesMut::from(fr.ciphertext.as_slice());
+            ok(sess.open_raw(fr.seq, &fr.seq.to_be_bytes(), &mut plain));
             let up: Vec<u8> = plain.iter().map(|b| b.to_ascii_uppercase()).collect();
             let mut out = alloc(up.len());
             if let Some(p) = out.get_mut(HEADROOM..) {
                 p.copy_from_slice(&up);
             }
             let out_seq = sess.tx_seq();
-            let seq = match sess.seal(&out_seq.to_be_bytes(), &mut out) {
-                Ok(v) => v,
-                Err(_) => return,
-            };
+            let seq = ok(sess.seal(&out_seq.to_be_bytes(), &mut out));
             let ct = out.get(HEADROOM..).unwrap_or_default();
-            let _ = write_tcp_frame(&mut s, cid, seq, ct).await;
+            ok(write_tcp_frame(&mut w, cid, seq, ct).await);
         });
 
         let (client_s, _, _) = pair();
         let blackhole: SocketAddr = "127.0.0.1:9".parse().unwrap_or_else(|_| unreachable!());
         let mut c = ok(ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), blackhole, tcp_addr, cid, client_s, None));
-        for _ in 0..10 {
-            c.quality.on_sent();
-        }
+        c.quality.note_blocked();
         assert!(ok(c.maybe_failover(&ek, &cfg).await));
         assert!(c.on_tcp());
         ok(c.send(b"hello").await);
         let got = ok(c.recv().await);
         assert_eq!(got, b"HELLO");
+        ok(server.await);
     }
 
     #[test]
@@ -2578,13 +2609,9 @@ mod tests {
             let _ = dec2.on_data(i as u64, packets.get(i).unwrap_or(&vec![]));
         }
         let rec = dec2.on_fec(h.seq, lens, xor);
-        match rec {
-            Some((seq, p)) => {
-                assert_eq!(seq, 5);
-                assert_eq!(p, *packets.get(5).unwrap_or(&vec![]));
-            }
-            None => panic!("single-loss recovery failed"),
-        }
+        let (seq, p) = rec.expect("single-loss recovery failed");
+        assert_eq!(seq, 5);
+        assert_eq!(p, *packets.get(5).unwrap_or(&vec![]));
     }
 
     #[tokio::test]
@@ -2603,10 +2630,7 @@ mod tests {
         assert_eq!(ok(srv.handle_datagram(&raw, from)).len(), 1);
         let fake: SocketAddr = "127.0.0.1:54321".parse().unwrap_or_else(|_| unreachable!());
         let before = srv.addr_of(cid);
-        let (h, _) = match unmask_header(strip_hint(&raw).unwrap_or_default(), &hkey) {
-            Some(v) => v,
-            None => panic!("header"),
-        };
+        let (h, _) = unmask_header(strip_hint(&raw).unwrap_or_default(), &hkey).expect("header");
         assert_eq!(data_aad(h), data_aad(h)); // AAD is address-independent (NAT-safe)
         assert!(matches!(srv.handle_datagram(&raw, fake), Err(TransportError::Crypto(kestrel_crypto::CryptoError::Replay))));
         assert_eq!(srv.addr_of(cid), before);
@@ -2667,15 +2691,11 @@ mod tests {
             }
         }
         let (out, from) = out.expect("two packets");
-        match out.into_iter().next() {
-            Some((id, addr, plain)) => {
-                assert_eq!(id, cid);
-                assert_eq!(plain, b"nat!");
-                assert_eq!(addr, from); // roaming updated only after successful open
-                assert_ne!(addr, stale);
-            }
-            None => panic!("NAT packet rejected"),
-        }
+        let (id, addr, plain) = out.into_iter().next().expect("NAT packet rejected");
+        assert_eq!(id, cid);
+        assert_eq!(plain, b"nat!");
+        assert_eq!(addr, from); // roaming updated only after successful open
+        assert_ne!(addr, stale);
     }
 
     #[test]
@@ -2731,10 +2751,7 @@ mod tests {
             let mut buf = BytesMut::with_capacity(2048);
             let g = srv.lock().await;
             let (n, from) = ok(g.recv_from(&mut buf).await);
-            let raw = match buf.get(..n).map(|v| v.to_vec()) {
-                Some(v) => v,
-                None => continue,
-            };
+            let raw = buf.get(..n).expect("short datagram").to_vec();
             for out in ok(g.handle_datagram(&raw, from)) {
                 seen.push(out.2);
             }
@@ -2749,17 +2766,12 @@ mod tests {
         a.server_tcp = ok(listener.local_addr());
         tokio::spawn(async move {
             let (mut s, _sess) = accept_fallback(listener, kp, ca).await;
-            let _ = match read_tls_frame(&mut s).await {
-                Ok(v) => v,
-                Err(_) => return,
-            };
+            let _ = ok(read_tls_frame(&mut s).await);
             let _ = s;
         });
 
         let cfg = StealthConfig { stealth_psk: TEST_PSK, ..StealthConfig::default() };
-        for _ in 0..10 {
-            a.quality.on_sent();
-        }
+        a.quality.note_blocked();
         assert!(ok(a.maybe_failover(&ek, &cfg).await));
         assert!(a.on_tcp());
 

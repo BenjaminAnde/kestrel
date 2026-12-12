@@ -100,6 +100,23 @@ Owner/cid alias has a separate fix; QualityMonitor remains open, so isolated
 FEC delivery checks do not establish the final combat outcome.
 The FEC snapshot passes targeted and workspace tests, clippy, fmt, fuzz and
 release at `5150 prod / 2249 test`; combat follows the owner run sequentially.
+FEC commit `4ec7527` combat completes with `FAIL_COUNT=3`: IPv6 on TCP,
+FEC_RECOVERY (74% loss), SLOWLORIS; both multi-client pings pass. Repeated Pong
+and assignments remain while QualityMonitor is open. Artifacts are preserved
+in `/tmp/opencode/kestrel-v304-fec/`; a stable UDP FEC outcome is still pending.
+
+**V304-QUALITY:** the client reserves up to one FEC group from the outstanding
+request/response estimate, waits two seconds before evaluating loss, and only
+rolls the sample at a group boundary. Completed-window loss and unanswered-send
+time survive rollover, so continuous sends cannot erase a blackhole. The CLI
+polls the monitor on every tick; local UDP errors mark it immediately, and a
+successful UDP send clears local blocking. Empty keepalives are one-way and do
+not enter the response estimate. `failover_not_triggered_by_fec_recoverable_loss`
+delivers two groups with a lost slot and delayed parity across window rollover,
+checking all recovered plaintext and absence of a TCP connection. Separate
+checks retain blackhole, sustained-loss, local-block, reset and idle behavior.
+This is a traffic heuristic; sent/received IP packets are not protocol ACKs.
+Full checks pass at `5165 prod / 2247 test`; combat is pending.
 
 **Bloom replay budget (partial CRIT-03 fix):** a 45 s generation now accepts at
 most 2048 replay insertions; further attempts are rejected, counted in

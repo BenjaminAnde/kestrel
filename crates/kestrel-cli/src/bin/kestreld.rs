@@ -622,6 +622,7 @@ mod tests {
         for _ in 0..10 {
             c.note_sent();
         }
+        tokio::time::sleep(Duration::from_millis(2010)).await;
         assert!(ok(c.maybe_failover(&ek, &cfg).await));
         for v6 in [false, true] {
             let p = packet(ip, v6, false);

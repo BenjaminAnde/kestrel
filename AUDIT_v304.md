@@ -45,8 +45,8 @@ Release-бинарники базы скопированы до production-пр�
 | V304-TLS | `unwrap_app_data` читал TLS version `1..3` как длину записи; MTU-кадр 1340 байт отвергался. Длина находится в `3..5`. | `app_data_roundtrip_preserves_mtu_frame`: 0, 768, 769, 770, 1340, 1379, 1400 байт и усечённые записи | Закрыт `d73e018`; полный набор прошёл |
 | V304-PONG | Production `build_probe_reply` возвращал Pong без 8-байтного hint; helper `reply_probe` добавлял его отдельно. Оба пути должны выдавать один полный datagram. | `production_probe_reply_includes_key_hint`: прямой вызов builder, hint и AEAD; `two_clients_isolation_and_full_failback` сохранён | Закрыт `7a212ea`; полный набор прошёл; combat выявил открытый failback-путь |
 | V304-OWNER | Migration переносит assigned owner с UDP cid на TCP cid. TCP reader cleanup удаляет writer, но не возвращает IPv4/IPv6 owner сохранённой UDP-сессии. | `failback_completes_without_failover_cycle`: production TCP reader, прямой builder Pong, IPv4/IPv6, второй клиент, новый UDP-порт, stale cleanup | Закрыт `a5f3a88`; целевой тест и полный набор прошли; combat `FAIL_COUNT=4`, UDP failback IPv4/IPv6 прошёл |
-| V304-FEC | Uplink parity уходит до восьмого data; `on_data` не запускает recovery после ранней parity. Receive-код при таком recovery подменил бы текущий пакет восстановленным. | `fec_reorder_and_burst_loss` падает до фикса; оба существующих FEC-теста расширены: каждая потеря, обе стороны, early/late parity, доставка всех plaintext и неверный recovery AEAD | Целевые тесты и полный набор прошли; `5150 prod / 2249 test`, combat ожидается |
-| V304-QUALITY | `degraded` считает sent/recv до завершения FEC-группы; первая незавершённая отправка уже даёт 100% loss. | `failover_not_triggered_by_fec_recoverable_loss` готовится | Подтверждён трассировкой; регрессия готовится |
+| V304-FEC | Uplink parity уходит до восьмого data; `on_data` не запускает recovery после ранней parity. Receive-код при таком recovery подменил бы текущий пакет восстановленным. | `fec_reorder_and_burst_loss` падает до фикса; оба существующих FEC-теста расширены: каждая потеря, обе стороны, early/late parity, доставка всех plaintext и неверный recovery AEAD | Закрыт `4ec7527`; целевые тесты и полный набор прошли; combat `FAIL_COUNT=3`, FEC stage остаётся FAIL до QualityMonitor |
+| V304-QUALITY | `degraded` считает sent/recv до завершения FEC-группы; первая незавершённая отправка уже даёт 100% loss. | `failover_not_triggered_by_fec_recoverable_loss`: две группы, пропуск data, задержанная parity и граница окна; проверки blackhole/local block сохранены | До фикса запускался TCP handshake; после исправления целевой тест и полный набор прошли, combat ожидается |
 
 ## Сверка прежних ID
 
@@ -150,6 +150,22 @@ fmt, fuzz `--locked`, release и LoC `5150 prod / 2249 test`; результат
 `/tmp/opencode/kestrel-v304-fec-owner-final/`. Повторы, включая восстановленный
 пакет, проходят session replay check, после чего completed-группа подавляет
 повторную доставку. Дополнительных ранних bypass-проверок completed нет.
+
+FEC combat `04:30:47–04:35:47`: `FAIL_COUNT=3` — IPv6 на TCP, FEC_RECOVERY,
+SLOWLORIS. Оба multi-client ping прошли. FEC stage: 52/200, 74% потерь;
+client log — 9 Pong без Crypto errors; server — 12 назначений за прогон.
+Артефакты: `/tmp/opencode/kestrel-v304-fec/`. QualityMonitor ещё не исправлен
+в этом коммите; стабильный UDP FEC по этому combat не подтверждён.
+
+QualityMonitor резервирует одну группу в оценке потерь и сохраняет незавершённую
+группу на границе двухсекундного окна. Оценка завершённого окна и время ожидания
+ответа переживают rollover. CLI проверяет монитор на каждом tick, локальный
+EPERM передаётся сразу; пустые keepalive не ожидают ответного IP-пакета.
+Регрессия проверяет две группы с потерей слота и задержанной parity, доставку
+всех plaintext и отсутствие TCP. Blackhole при непрерывной отправке, idle,
+local block и reset проверены отдельно. Workspace/all-targets tests, clippy,
+fmt, fuzz, release и LoC `5165 prod / 2247 test` прошли; логи:
+`/tmp/opencode/kestrel-v304-quality-final/`. Combat ожидается.
 
 Оптимизации допустимы после зелёного P0/P1, с измерениями до/после.
 Потолки остаются `5200/2250`, цель — `5000/2000`.

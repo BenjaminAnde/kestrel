@@ -417,7 +417,7 @@ async fn main() {
                         continue;
                     }
                 } else { severe_since = None; }
-                if (t.loss_ratio() > 0.20 || t.udp_blocked()) && !t.on_tcp() {
+                if !t.on_tcp() {
                     match tokio::time::timeout(Duration::from_secs(8), t.maybe_failover(&ek, &scfg)).await {
                         Ok(Ok(_)) => {}
                         Ok(Err(e)) => eprintln!("failover: {e:?}"),

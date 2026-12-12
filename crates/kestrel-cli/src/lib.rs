@@ -948,6 +948,7 @@ mod tests {
         for _ in 0..10 {
             transport.note_sent();
         }
+        tokio::time::sleep(Duration::from_millis(2010)).await;
         assert!(err(transport.maybe_failover(&ek, &cfg).await));
         assert!(transport.on_tcp());
         err(transport.send(&ip4([10, 0, 0, 9], [10, 0, 0, 1])).await);
