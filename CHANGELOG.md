@@ -29,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v3.0.0
   unfinished FEC groups across its boundary. Preserve silence detection during
   continuous sends, react immediately to local UDP blocking, and poll the
   monitor on every client tick. One-way keepalives do not count as lost replies.
+- **V304-LOSS-PARSER:** preserve fractional ping loss in combat results instead
+  of replacing values such as `14.5%` with `100%`. Pin the FEC ping locale and
+  cover integer, fractional, missing and repeated summaries in a script test.
 
 ### Changed
 

@@ -46,7 +46,8 @@ Release-бинарники базы скопированы до production-пр�
 | V304-PONG | Production `build_probe_reply` возвращал Pong без 8-байтного hint; helper `reply_probe` добавлял его отдельно. Оба пути должны выдавать один полный datagram. | `production_probe_reply_includes_key_hint`: прямой вызов builder, hint и AEAD; `two_clients_isolation_and_full_failback` сохранён | Закрыт `7a212ea`; полный набор прошёл; combat выявил открытый failback-путь |
 | V304-OWNER | Migration переносит assigned owner с UDP cid на TCP cid. TCP reader cleanup удаляет writer, но не возвращает IPv4/IPv6 owner сохранённой UDP-сессии. | `failback_completes_without_failover_cycle`: production TCP reader, прямой builder Pong, IPv4/IPv6, второй клиент, новый UDP-порт, stale cleanup | Закрыт `a5f3a88`; целевой тест и полный набор прошли; combat `FAIL_COUNT=4`, UDP failback IPv4/IPv6 прошёл |
 | V304-FEC | Uplink parity уходит до восьмого data; `on_data` не запускает recovery после ранней parity. Receive-код при таком recovery подменил бы текущий пакет восстановленным. | `fec_reorder_and_burst_loss` падает до фикса; оба существующих FEC-теста расширены: каждая потеря, обе стороны, early/late parity, доставка всех plaintext и неверный recovery AEAD | Закрыт `4ec7527`; целевые тесты и полный набор прошли; combat `FAIL_COUNT=3`, FEC stage остаётся FAIL до QualityMonitor |
-| V304-QUALITY | `degraded` считает sent/recv до завершения FEC-группы; первая незавершённая отправка уже даёт 100% loss. | `failover_not_triggered_by_fec_recoverable_loss`: две группы, пропуск data, задержанная parity и граница окна; проверки blackhole/local block сохранены | До фикса запускался TCP handshake; после исправления целевой тест и полный набор прошли, combat ожидается |
+| V304-QUALITY | `degraded` считает sent/recv до завершения FEC-группы; первая незавершённая отправка уже даёт 100% loss. | `failover_not_triggered_by_fec_recoverable_loss`: две группы, пропуск data, задержанная parity и граница окна; проверки blackhole/local block сохранены | Закрыт `cc2ca0a`; целевой тест и полный набор прошли; combat `FAIL_COUNT=1`, фактический FEC loss 5.5%, ложный FAIL parser |
+| V304-LOSS-PARSER | Integer-only sed теряет дробные проценты и подставляет 100. | `bash scripts/test_combat_loss.sh`: целые, дробные, отсутствующие/неверные значения, последний summary и строгий порог | Целевой тест и полный набор прошли; отдельный combat ожидается |
 
 ## Сверка прежних ID
 
@@ -165,7 +166,21 @@ EPERM передаётся сразу; пустые keepalive не ожидаю�
 всех plaintext и отсутствие TCP. Blackhole при непрерывной отправке, idle,
 local block и reset проверены отдельно. Workspace/all-targets tests, clippy,
 fmt, fuzz, release и LoC `5165 prod / 2247 test` прошли; логи:
-`/tmp/opencode/kestrel-v304-quality-final/`. Combat ожидается.
+`/tmp/opencode/kestrel-v304-quality-final/`.
+
+QualityMonitor combat `04:39:24–04:44:25`: `FAIL_COUNT=1`. Единственный FAIL:
+старый parser подставляет 100 для фактических 5.5% (189/200). Все L3 IPv4/IPv6,
+SLOWLORIS и multi-client checks прошли. Pcap на FEC stage: 413 UDP datagrams,
+0 TCP/SYN; UDP FEC подтверждён. На остальных stages 4 Pong и 6 назначений;
+handshake на старте, при блокировке UDP, после ACL canaries, в idle и второй
+клиент. Резкое повторное открытие TCP внутри FEC stage отсутствует. Проверка
+позднего FEC/TCP owner не завершена. Логи: `/tmp/opencode/kestrel-v304-quality/`.
+
+Parser-only снимок прошёл fixtures, shell syntax, workspace/all-targets,
+clippy, fmt, LoC `5165/2247`, fuzz `--locked` и release. Логи:
+`/tmp/opencode/kestrel-v304-parser-final/`. Порог FEC не изменён. По команде
+пользователя работа остановлена после parser-коммита: его combat и три
+последовательных прогона не выполнялись; owner/timing остаётся открытым долгом.
 
 Оптимизации допустимы после зелёного P0/P1, с измерениями до/после.
 Потолки остаются `5200/2250`, цель — `5000/2000`.

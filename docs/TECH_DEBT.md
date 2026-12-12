@@ -116,7 +116,21 @@ delivers two groups with a lost slot and delayed parity across window rollover,
 checking all recovered plaintext and absence of a TCP connection. Separate
 checks retain blackhole, sustained-loss, local-block, reset and idle behavior.
 This is a traffic heuristic; sent/received IP packets are not protocol ACKs.
-Full checks pass at `5165 prod / 2247 test`; combat is pending.
+Full checks pass at `5165 prod / 2247 test`. Commit `cc2ca0a` combat gives
+`FAIL_COUNT=1`: the old parser rejects the actual 5.5% FEC loss. All L3,
+SLOWLORIS and multi-client checks pass. FEC stage is UDP throughout (no TCP
+handshake); four Pong transitions and six assignments elsewhere still require
+owner/timing analysis. Artifacts: `/tmp/opencode/kestrel-v304-quality/`.
+
+**V304-LOSS-PARSER:** integer-only parsing treated `14.5%` and `0.5%` as missing
+and used the 100 fallback. `combat_loss.sh` preserves decimals, takes the final
+summary and retains 100 for absent/malformed output; FEC ping runs with the C
+locale. `bash scripts/test_combat_loss.sh` covers parsing and the unchanged
+strict FEC threshold, including 10.5% PASS and 14.5% FAIL at 12% injected loss.
+Targeted fixtures and the complete required suite pass at `5165/2247`.
+Work stopped at the user's request after the parser commit: its combat and
+the three consecutive runs were not performed. Owner/timing analysis remains
+open; SLOWLORIS and multi-client checks have not been classified as known-flaky.
 
 **Bloom replay budget (partial CRIT-03 fix):** a 45 s generation now accepts at
 most 2048 replay insertions; further attempts are rejected, counted in

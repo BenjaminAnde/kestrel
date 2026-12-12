@@ -6,6 +6,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+source "$ROOT/scripts/combat_loss.sh"
 BIN="$ROOT/target/release"
 CLI="${CLI:-$BIN/kestrel}"
 SRV="${SRV:-$BIN/kestreld}"
@@ -449,19 +450,15 @@ fi
 
 # ---------------------------------------------------------------------------
 # Test 8: FEC recovery (DEEP-005)
-# 12% loss is injected on the client egress. XOR-FEC (8+1) recovers at most one
-# packet per group, and because the sender puts the FEC packet before the 8th
-# data packet, in-order it can only rescue slot 7 when the first 7 arrived and
-# the FEC itself survived: expected residual ~11.5%. This is therefore a smoke
-# test (it catches FEC being completely absent/disabled), not a precise metric;
-# a FAIL close to 12% should be read together with the logged summary.
+# Loss is injected on client egress. XOR-FEC (8+1) recovers at most one data
+# packet per group when parity survives, including reordered parity. This is a
+# smoke test; interpret a result close to FEC_LOSS together with the summary.
 # ---------------------------------------------------------------------------
 log "=== TEST 8: FEC recovery (DEEP-005), loss ${FEC_LOSS}%, ${FEC_PINGS} pings ==="
 ip netns exec "$CNS" tc qdisc replace dev "$VETH_CLI" root netem loss "${FEC_LOSS}%"
-PING_OUT=$(ip netns exec "$CNS" ping -c "$FEC_PINGS" -i 0.02 -W 1 10.0.0.1 2>&1 || true)
+PING_OUT=$(ip netns exec "$CNS" env LC_ALL=C ping -c "$FEC_PINGS" -i 0.02 -W 1 10.0.0.1 2>&1 || true)
 ip netns exec "$CNS" tc qdisc del dev "$VETH_CLI" root 2>/dev/null || true
-LOSS=$(printf '%s\n' "$PING_OUT" | sed -n 's/.*, \([0-9]*\)% packet loss.*/\1/p' | tail -1)
-LOSS="${LOSS:-100}"
+LOSS=$(printf '%s\n' "$PING_OUT" | ping_loss_percent)
 log "FEC ping summary: $(printf '%s\n' "$PING_OUT" | grep -E 'packet loss' | tail -1)"
 if awk -v l="$LOSS" -v t="$FEC_LOSS" 'BEGIN { exit !(l < t) }'; then
   mark "FEC_RECOVERY" 1
