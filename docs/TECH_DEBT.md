@@ -63,28 +63,43 @@ The TLS-without-Pong baseline (`d73e018`) passes combat with `FAIL_COUNT=0`;
 logs and diagnostics are in `/tmp/opencode/kestrel-v304-tls/`. UDP FEC
 remains unverified by that run. Pong's targeted test and full static/test
 suite pass at `5131 prod / 2250 test`.
+Pong combat (`7a212ea`) aborts before the final counter: five observed ping
+FAILs, followed by a tunnel stabilization failure. Diagnostics show repeated
+authenticated Pong transitions and new cid assignments. This is expected
+activation of the previously uncovered failback path; the final FAIL_COUNT
+is unavailable. Logs: `/tmp/opencode/kestrel-v304-pong/`.
+Compaction combat also stops after five observed FAILs and FATAL stabilization,
+without a final FAIL_COUNT; diagnostics: `/tmp/opencode/kestrel-v304-compact/`.
 
-Pong combat and the separate compaction combat stop after five observed ping
-FAILs and FATAL tunnel stabilization; neither has a final FAIL_COUNT. Logs and
-diagnostics are preserved in `/tmp/opencode/kestrel-v304-pong/` and
-`/tmp/opencode/kestrel-v304-compact/`. This enables the previously uncovered
-failback path; owner/cid alias remains the active root until its combat runs.
+**V304-OWNER (`a5f3a88`):** the production TCP reader retains the original UDP
+cid as an IPv4/IPv6 ACL alias, releases its temporary TCP address, and restores
+assigned ownership on FIN/error/timeout only if it still owns that assignment.
+A newer migration can resolve the retained UDP alias; stale cleanup cannot
+replace it. Authenticated TCP frames refresh both retained sessions. Probe and
+data receive activate the same alias; authenticated probes update the return
+UDP port. `failback_completes_without_failover_cycle` uses actual TLS/TCP sockets,
+the production reader and `build_probe_reply`, both IP families, a second
+client's ACL, changed UDP source port and stale cleanup. Initial AEAD failure
+was test dispatch of queued probes to data receive, with no rekey/epoch change.
+Shared TCP/socket setup is compacted with all assertions preserved. Targeted
+and workspace tests, clippy, fmt, fuzz and release pass at `5156 prod / 2248 test`;
+combat completes with `FAIL_COUNT=4`: IPv6 on TCP, FEC_RECOVERY, SLOWLORIS,
+MULTI_CLIENT1_PING. IPv4 on TCP and both families after UDP failback pass;
+diagnostics are in `/tmp/opencode/kestrel-v304-owner/`. The regression fails with the former alias removal and
+missing owner restoration. QualityMonitor remains open.
 
-**V304-OWNER:** the production TCP reader retains the original UDP cid as an
-IPv4/IPv6 ACL alias, releases its temporary TCP address, and restores assigned
-ownership on FIN/error/timeout only if it still owns that assignment. A newer
-migration can resolve the retained UDP alias; stale cleanup cannot replace it.
-Authenticated TCP frames refresh both retained sessions. Probe and data receive
-activate the same alias; authenticated probes also update the return UDP port.
-`failback_completes_without_failover_cycle` uses actual TLS/TCP sockets, the
-production reader and `build_probe_reply`, both IP families, a second client's
-ACL, changed UDP source port and stale cleanup. Its initial AEAD failure was
-test dispatch of queued probes to data receive, with no rekey/epoch change.
-Shared TCP/socket test setup is compacted with all assertions preserved.
-Targeted and workspace tests, clippy, fmt, fuzz and release pass at
-`5156 prod / 2248 test`; combat is pending. The same regression fails with
-the former alias removal and missing owner restoration.
-FEC late-data recovery is prepared separately; QualityMonitor remains open.
+**V304-FEC:** `on_data` now retries pending parity. The server returns both
+authenticated packets to its ACL/TUN loop; the client keeps one additional
+plaintext for the next receive. Invalid reconstructed AEAD does not confirm
+the group or discard the current packet. The two existing FEC regressions
+share setup and now cover every single lost slot, reordered data, early/late
+parity, bad reconstructed AEAD and no duplicate plaintext in both directions.
+The decoder's existing bounded eviction remains in force; AEAD stays outside
+the peer write lock. The pre-fix late-data regression fails with `None`.
+Owner/cid alias has a separate fix; QualityMonitor remains open, so isolated
+FEC delivery checks do not establish the final combat outcome.
+The FEC snapshot passes targeted and workspace tests, clippy, fmt, fuzz and
+release at `5150 prod / 2249 test`; combat follows the owner run sequentially.
 
 **Bloom replay budget (partial CRIT-03 fix):** a 45 s generation now accepts at
 most 2048 replay insertions; further attempts are rejected, counted in

@@ -60,7 +60,7 @@ async fn forged_replay_seq_does_not_poison_the_session() {
     let mut buf = BytesMut::with_capacity(2048);
     let (n, from) = ok(srv.recv_from(&mut buf).await);
     let raw = take_raw(&buf, n);
-    assert!(ok(srv.handle_datagram(&raw, from)).is_some());
+    assert_eq!(ok(srv.handle_datagram(&raw, from)).len(), 1);
 
     // Unauthenticated seq=u64::MAX with a garbage tag must fail AEAD and leave
     // the replay window untouched (A-004).
@@ -71,7 +71,7 @@ async fn forged_replay_seq_does_not_poison_the_session() {
     let (n, from) = ok(srv.recv_from(&mut buf).await);
     let raw = take_raw(&buf, n);
     let out = ok(srv.handle_datagram(&raw, from));
-    assert_eq!(out.map(|v| v.2), Some(b"after".to_vec()));
+    assert_eq!(out.into_iter().map(|v| v.2).collect::<Vec<_>>(), [b"after".to_vec()]);
 }
 
 #[tokio::test]

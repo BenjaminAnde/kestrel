@@ -444,7 +444,7 @@ impl FecDecoder {
             *l = payload.len() as u16;
         }
         self.touch(base);
-        None
+        self.try_recover(base)
     }
 
     pub fn on_fec(&mut self, base: u64, lens: [u16; FEC_GROUP], xor: &[u8]) -> Option<(u64, Vec<u8>)> {
@@ -867,6 +867,7 @@ pub struct ClientTransport {
     tcp_rx: Option<mpsc::Receiver<TcpMsg>>,
     tcp_since: Option<Instant>,
     buffer: BytesMut,
+    pending_data: Option<Vec<u8>>,
     udp_blocked: bool,
     /// Suppress UDP sends until the kernel has cleared its cached ICMP/EPERM
     /// route state after a transport switch.
@@ -908,6 +909,7 @@ impl ClientTransport {
             tcp_rx: None,
             tcp_since: None,
             buffer,
+            pending_data: None,
             udp_blocked: false,
             udp_quiet_until: Instant::now(),
             last_eperm: None,
@@ -989,6 +991,7 @@ impl ClientTransport {
         // a half-built FEC group across the failover boundary.
         self.fec_enc = FecEncoder::default();
         self.fec_dec = FecDecoder::default();
+        self.pending_data = None;
         self.udp_quiet_until = Instant::now() + Duration::from_secs(3);
         self.last_data_sent = Instant::now();
         self.quality.reset();
@@ -1192,12 +1195,7 @@ impl ClientTransport {
         if let Some(h) = buf.get_mut(..HEADER_LEN) {
             apply_mask(h, &hmask);
         }
-        if let Some(fec) = self.fec_enc.push(seq, buf.get(HEADER_LEN..).ok_or(TransportError::Length)?) {
-            let base = parse_header(&fec).map(|h| h.seq).ok_or(TransportError::Length)?;
-            let sealed = seal_fec_dg(&self.fec_cipher_tx, &self.fec_salt_tx, &self.hdr_key, self.conn_id, base, &fec)?;
-            self.pacer.wait(sealed.len()).await;
-            self.send_udp_rebind(&sealed, self.server_udp).await?;
-        }
+        let fec = self.fec_enc.push(seq, buf.get(HEADER_LEN..).ok_or(TransportError::Length)?);
         self.pacer.wait(buf.len()).await;
         self.quality.on_sent();
         self.pacer.on_loss(self.quality.loss_ratio());
@@ -1206,6 +1204,12 @@ impl ClientTransport {
         wire.extend_from_slice(&self.hdr_hint);
         wire.extend_from_slice(buf.as_ref());
         self.send_udp_rebind(&wire, self.server_udp).await?;
+        if let Some(fec) = fec {
+            let base = parse_header(&fec).map(|h| h.seq).ok_or(TransportError::Length)?;
+            let sealed = seal_fec_dg(&self.fec_cipher_tx, &self.fec_salt_tx, &self.hdr_key, self.conn_id, base, &fec)?;
+            self.pacer.wait(sealed.len()).await;
+            self.send_udp_rebind(&sealed, self.server_udp).await?;
+        }
         Ok(())
     }
 
@@ -1262,57 +1266,50 @@ impl ClientTransport {
             self.quality.reset();
             return Ok(None);
         }
-        if self.fec_dec.len() > MAX_FEC_GROUPS {
-            self.fec_dec.prune(hdr.seq.saturating_sub((MAX_FEC_GROUPS as u64) * (FEC_GROUP as u64)));
-        }
-        let recovered = hdr.flags & FLAG_FEC != 0;
-        let (fec_rx, fec_salt) = if use_old {
-            let o = self.old_epoch.as_ref().ok_or(TransportError::Length)?;
-            (o.fec_rx.clone(), o.salt_rx)
-        } else {
-            (self.fec_cipher_rx.clone(), self.fec_salt_rx)
-        };
-        let owned: Vec<u8>;
-        let (seq, ct): (u64, &[u8]) = if recovered {
-            let xor = match open_fec(&fec_rx, &fec_salt, hdr, payload) {
+        let session = if use_old { self.old_epoch.as_ref().ok_or(TransportError::Length)?.session.clone() } else { self.session.clone() };
+        let mut plain = None;
+        let rec = if hdr.flags & FLAG_FEC != 0 {
+            let (cipher, salt) = if use_old {
+                let o = self.old_epoch.as_ref().ok_or(TransportError::Length)?;
+                (&o.fec_rx, &o.salt_rx)
+            } else {
+                (&self.fec_cipher_rx, &self.fec_salt_rx)
+            };
+            let xor = match open_fec(cipher, salt, hdr, payload) {
                 Ok(v) => v,
                 Err(_) => return Ok(None),
             };
-            let lens = match parse_lens(payload, 0) {
-                Ok(v) => v,
-                Err(_) => return Ok(None),
-            };
-            let (recovered_seq, v) = match self.fec_dec.on_fec(hdr.seq, lens, &xor) {
-                Some(pair) => pair,
-                None => return Ok(None),
-            };
-            owned = v;
-            (recovered_seq, owned.as_slice())
+            self.fec_dec.on_fec(hdr.seq, parse_lens(payload, 0)?, &xor)
         } else {
-            match self.fec_dec.on_data(hdr.seq, payload) {
-                Some((s, v)) => {
-                    owned = v;
-                    (s, owned.as_slice())
-                }
-                None => (hdr.seq, payload),
+            let mut buf = BytesMut::from(payload);
+            match session.lock().map_err(|_| TransportError::Lock)?.open_raw(hdr.seq, &data_aad(UdpHeader { flags: 0, ..hdr }), &mut buf) {
+                Err(kestrel_crypto::CryptoError::Replay) if self.fec_dec.completed.contains(&FecDecoder::base(hdr.seq)) => return Ok(None),
+                result => result?,
             }
+            plain = Some(buf.to_vec());
+            self.fec_dec.on_data(hdr.seq, payload)
         };
-        let aad = data_aad(UdpHeader { flags: 0, conn_id: hdr.conn_id, seq });
-        let mut buf = BytesMut::from(ct);
-        {
-            let session = if use_old { self.old_epoch.as_ref().ok_or(TransportError::Length)?.session.clone() } else { self.session.clone() };
-            let mut s = session.lock().map_err(|_| TransportError::Lock)?;
-            s.open_raw(seq, &aad, &mut buf)?;
+        if let Some((seq, ct)) = rec {
+            let mut buf = BytesMut::from(ct.as_slice());
+            let aad = data_aad(UdpHeader { flags: 0, conn_id: hdr.conn_id, seq });
+            if session.lock().map_err(|_| TransportError::Lock)?.open_raw(seq, &aad, &mut buf).is_ok() {
+                // Confirm only the group whose reconstructed data passed AEAD.
+                self.fec_dec.confirm(FecDecoder::base(seq));
+                if plain.is_some() {
+                    self.pending_data = Some(buf.to_vec());
+                    self.quality.on_recv();
+                } else {
+                    plain = Some(buf.to_vec());
+                }
+            }
         }
-        if recovered {
-            self.fec_dec.confirm(hdr.seq);
+        if plain.is_some() {
+            if !use_old {
+                self.old_epoch = None;
+            }
+            self.quality.on_recv();
         }
-        if !use_old {
-            self.old_epoch = None;
-        }
-        self.quality.on_recv();
-        let plain = buf.as_ref();
-        Ok(Some(plain.to_vec()))
+        Ok(plain)
     }
 
     /// An idle TCP fallback can return to UDP, but it is NOT a dead path:
@@ -1337,6 +1334,9 @@ impl ClientTransport {
 
     /// One bounded poll: releases the transport lock between idle cycles.
     pub async fn recv_once(&mut self) -> Option<Result<RecvEvent, TransportError>> {
+        if let Some(plain) = self.pending_data.take() {
+            return Some(Ok(RecvEvent::Data(plain)));
+        }
         // Probing lives in the dedicated prober task only. Calling send_probes()
         // here held the transport mutex through the 3 s x 3 backoff sleeps and
         // starved the uplink loop, so ICMP/FEC traffic timed out even while the
@@ -1516,6 +1516,7 @@ impl ClientTransport {
         // The TCP session has its own seq space: drop partial UDP FEC groups.
         self.fec_enc = FecEncoder::default();
         self.fec_dec = FecDecoder::default();
+        self.pending_data = None;
         self.conn_id = new_cid;
         self.session = Arc::new(Mutex::new(sess));
         self.quality.reset();
@@ -1682,17 +1683,17 @@ impl ServerTransport {
         let p = self.peers.read().ok()?;
         p.get(&conn_id).map(|v| v.session.clone())
     }
-    /// Returns (conn_id, peer_addr, plaintext) after AEAD + roaming update.
-    pub fn handle_datagram(&self, raw: &[u8], from: SocketAddr) -> Result<Option<(u64, SocketAddr, Vec<u8>)>, TransportError> {
+    /// Returns current and recovered packets after AEAD + roaming update.
+    pub fn handle_datagram(&self, raw: &[u8], from: SocketAddr) -> Result<Vec<(u64, SocketAddr, Vec<u8>)>, TransportError> {
         let (_, hdr, payload, _, use_old) = match self.unmask_peer(raw) {
             Some(v) => v,
             None => {
-                return Ok(None);
+                return Ok(Vec::new());
             }
         };
         if hdr.flags & FLAG_REKEY != 0 {
             if use_old {
-                return Ok(None);
+                return Ok(Vec::new());
             }
             let shared = self.session(hdr.conn_id).ok_or(TransportError::Length)?;
             let old = {
@@ -1727,73 +1728,66 @@ impl ServerTransport {
                 p.last_seen = Instant::now();
             }
             self.reindex_hint(hdr.conn_id, old_hint, key_hint(&new_key));
-            return Ok(None);
+            return Ok(Vec::new());
         }
-        // Each peer owns its FEC groups: identical base seq from two clients must
-        // never overwrite one another. Drop the lock before open_data() re-locks peers.
-        let keys = {
-            let peers = self.peers.read().map_err(|_| TransportError::Lock)?;
-            let p = peers.get(&hdr.conn_id).ok_or(TransportError::Length)?;
-            if use_old {
-                let o = p.old_epoch.as_ref().filter(|o| o.valid()).ok_or(TransportError::Length)?;
-                (o.fec_rx.clone(), o.salt_rx)
-            } else {
-                (p.fec_cipher_rx.clone(), p.fec_salt_rx)
-            }
-        };
-        let xor = if hdr.flags & FLAG_FEC != 0 {
-            match open_fec(&keys.0, &keys.1, hdr, payload) {
+        let mut out = Vec::with_capacity(2);
+        let is_fec = hdr.flags & FLAG_FEC != 0;
+        let xor = if is_fec {
+            let (cipher, salt) = {
+                let peers = self.peers.read().map_err(|_| TransportError::Lock)?;
+                let p = peers.get(&hdr.conn_id).ok_or(TransportError::Length)?;
+                if use_old {
+                    let o = p.old_epoch.as_ref().filter(|o| o.valid()).ok_or(TransportError::Length)?;
+                    (o.fec_rx.clone(), o.salt_rx)
+                } else {
+                    (p.fec_cipher_rx.clone(), p.fec_salt_rx)
+                }
+            };
+            match open_fec(&cipher, &salt, hdr, payload) {
                 Ok(v) => v,
-                Err(_) => return Ok(None),
+                Err(_) => return Ok(out),
             }
         } else {
+            match self.open_data(hdr.conn_id, hdr.seq, payload, from, use_old) {
+                Ok(Some(packet)) => out.push(packet),
+                Err(TransportError::Crypto(kestrel_crypto::CryptoError::Replay))
+                    if self.peers.read().map_err(|_| TransportError::Lock)?.get(&hdr.conn_id).is_some_and(|p| p.fec.completed.contains(&FecDecoder::base(hdr.seq))) =>
+                {
+                    return Ok(out);
+                }
+                Err(e) => return Err(e),
+                Ok(None) => return Ok(out),
+            }
             Vec::new()
         };
+        // Store authenticated data only; never keep the peer lock across AEAD.
         let rec = {
             let mut peers = self.peers.write().map_err(|_| TransportError::Lock)?;
-            let peer = match peers.get_mut(&hdr.conn_id) {
-                Some(v) => v,
-                None => return Ok(None),
-            };
-            if peer.fec.len() > MAX_FEC_GROUPS {
-                peer.fec.prune(hdr.seq.saturating_sub((MAX_FEC_GROUPS as u64) * (FEC_GROUP as u64)));
-            }
-            if hdr.flags & FLAG_FEC != 0 {
-                let lens = match parse_lens(payload, 0) {
-                    Ok(v) => v,
-                    Err(_) => return Ok(None),
-                };
-                peer.fec.on_fec(hdr.seq, lens, &xor)
-            } else {
-                peer.fec.on_data(hdr.seq, payload)
-            }
+            let peer = peers.get_mut(&hdr.conn_id).ok_or(TransportError::Length)?;
+            if is_fec { peer.fec.on_fec(hdr.seq, parse_lens(payload, 0)?, &xor) } else { peer.fec.on_data(hdr.seq, payload) }
         };
-        let out = match rec {
-            Some((seq, p)) => self.open_data(hdr.conn_id, seq, &p, from, use_old),
-            None => self.open_data(hdr.conn_id, hdr.seq, payload, from, use_old),
-        };
-        let recovered_fec = hdr.flags & FLAG_FEC != 0 && out.as_ref().is_ok_and(|v| v.is_some());
-        if out.as_ref().is_ok_and(|v| v.is_some())
+        if let Some((seq, ct)) = rec
+            && let Ok(Some(packet)) = self.open_data(hdr.conn_id, seq, &ct, from, use_old)
+        {
+            out.push(packet);
+            if let Ok(mut peers) = self.peers.write()
+                && let Some(peer) = peers.get_mut(&hdr.conn_id)
+            {
+                peer.fec.confirm(FecDecoder::base(seq));
+            }
+        }
+        if !out.is_empty()
+            && !use_old
             && let Ok(mut peers) = self.peers.write()
             && let Some(peer) = peers.get_mut(&hdr.conn_id)
         {
-            // Only a successfully recovered FEC group may be sealed. Confirming
-            // on a plain data packet whose seq equals the group base would stop
-            // `on_data` from storing the rest of the group (HIGH-04).
-            if recovered_fec {
-                peer.fec.confirm(hdr.seq);
-            }
-            if !use_old {
-                peer.old_epoch = None;
-            }
+            peer.old_epoch = None;
         }
-        out
+        Ok(out)
     }
     fn open_data(&self, conn_id: u64, seq: u64, ct: &[u8], from: SocketAddr, use_old: bool) -> Result<Option<(u64, SocketAddr, Vec<u8>)>, TransportError> {
         let aad = data_aad(UdpHeader { flags: 0, conn_id, seq });
-        let mut full = BytesMut::with_capacity(HEADROOM + ct.len());
-        full.resize(HEADROOM, 0);
-        full.extend_from_slice(ct);
+        let mut full = BytesMut::from(ct);
         let shared = if use_old {
             let peers = self.peers.read().map_err(|_| TransportError::Lock)?;
             let p = peers.get(&conn_id).ok_or(TransportError::Length)?;
@@ -1806,7 +1800,7 @@ impl ServerTransport {
         };
         {
             let mut s = shared.lock().map_err(|_| TransportError::Lock)?;
-            s.open(seq, &aad, &mut full)?;
+            s.open_raw(seq, &aad, &mut full)?;
         }
         let mut peers = self.peers.write().map_err(|_| TransportError::Lock)?;
         let peer = match peers.get_mut(&conn_id) {
@@ -1823,8 +1817,7 @@ impl ServerTransport {
             }
         }
         peer.last_seen = Instant::now();
-        let plain = full.get(HEADROOM..).unwrap_or_default();
-        Ok(Some((conn_id, peer.addr, plain.to_vec())))
+        Ok(Some((conn_id, peer.addr, full.to_vec())))
     }
     /// Classify a datagram only after removing the header mask: the wire header
     /// is never readable by an unauthenticated sender.
@@ -2123,10 +2116,7 @@ mod tests {
         (c, acc.session, ek)
     }
     fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
-        match r {
-            Ok(v) => v,
-            Err(e) => panic!("{e:?}"),
-        }
+        r.unwrap_or_else(|e| panic!("{e:?}"))
     }
 
     async fn fallback_client(cid: u64) -> (ClientTransport, TcpStream) {
@@ -2154,7 +2144,7 @@ mod tests {
         let mut raw = BytesMut::new();
         for expected in [b"first".as_slice(), b"second"] {
             let (_, from) = ok(ok(tokio::time::timeout(Duration::from_millis(500), srv.recv_from(&mut raw)).await));
-            assert_eq!(ok(srv.handle_datagram(&raw, from)).expect("data").2, expected);
+            assert_eq!(ok(srv.handle_datagram(&raw, from))[0].2, expected);
         }
     }
 
@@ -2225,75 +2215,78 @@ mod tests {
         out
     }
 
-    #[tokio::test]
-    async fn fec_recovers_one_lost_packet() {
-        let (client_s, mut server_s, _) = pair();
-        let cid = 9u64;
-        let mut cli = ok(ClientTransport::new(
-            "127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()),
-            "127.0.0.1:1".parse().unwrap_or_else(|_| unreachable!()),
-            "127.0.0.1:1".parse().unwrap_or_else(|_| unreachable!()),
-            cid,
-            client_s,
-            None,
-        ));
-        let mut enc = FecEncoder::default();
-        let mut fec = Vec::new();
-        for i in 0..8u64 {
-            let mut b = alloc(4);
-            if let Some(p) = b.get_mut(HEADROOM..) {
-                p.copy_from_slice(&[i as u8; 4]);
-            }
-            let seq = ok(server_s.seal(&data_aad(UdpHeader { flags: 0, conn_id: cid, seq: i }), &mut b));
-            let ct = b.get(HEADROOM..).unwrap_or_default();
-            if i != 3 {
-                let _ = cli.fec_dec.on_data(seq, ct);
-            }
-            if let Some(f) = enc.push(seq, ct) {
-                fec = f;
+    async fn fec_recovery_with_reordering(uplink: bool) {
+        let bind = SocketAddr::from(([127, 0, 0, 1], 0));
+        for lost in 0..=FEC_GROUP {
+            for parity_first in [false, true] {
+                let (client_s, server_s, _) = pair();
+                let key = header_key(client_s.master_secret());
+                let srv = ok(ServerTransport::new(bind));
+                let dest = ok(srv.socket().local_addr());
+                let mut c = ok(ClientTransport::new(bind, dest, dest, 7, client_s, None));
+                let from = ok(c.hopper.load(0).expect("primary").local_addr());
+                ok(srv.register(7, from, server_s));
+                let expected: Vec<Vec<u8>> = (0..FEC_GROUP).map(|i| vec![i as u8 + 1; 64 + i]).collect();
+                let mut wire = Vec::new();
+                for plain in &expected {
+                    if uplink {
+                        ok(c.send(plain).await);
+                    } else {
+                        let ((_, dg, _), fec) = ok(srv.prepare_send_with_fec(7, plain));
+                        wire.push(dg);
+                        wire.extend(fec.map(|(_, dg, _)| dg));
+                    }
+                }
+                if uplink {
+                    let mut raw = BytesMut::new();
+                    for _ in 0..=FEC_GROUP {
+                        ok(ok(tokio::time::timeout(Duration::from_secs(1), srv.recv_from(&mut raw)).await));
+                        wire.push(raw.to_vec());
+                    }
+                }
+                wire.sort_by_key(|dg| {
+                    let h = unmask_header(strip_hint(dg).expect("hint"), &key).expect("header").0;
+                    (h.flags & FLAG_FEC != 0, h.seq)
+                });
+                let km = ok(KeyMaterial::new(c.session.lock().expect("session").master_secret(), uplink));
+                let (h, payload) = unmask_header(strip_hint(&wire[FEC_GROUP]).expect("hint"), &key).expect("parity");
+                let mut xor = ok(open_fec(&km.fec_tx, &km.salt_tx, h, payload));
+                xor[0] ^= 1; // Authenticated parity reconstructs data with an invalid AEAD tag.
+                let mut bad = ok(seal_fec(&km.fec_tx, &km.salt_tx, h, &ok(parse_lens(payload, 0)), &xor));
+                mask_raw(&mut bad, &key);
+                let mut order: Vec<usize> = (0..FEC_GROUP).rev().filter(|i| *i != lost).collect();
+                order.insert(if parity_first { 0 } else { order.len() }, FEC_GROUP);
+                if lost < FEC_GROUP {
+                    order.extend(0..=FEC_GROUP); // Repeated data, including the recovered slot, delivers no duplicate.
+                }
+                let mut delivered = Vec::new();
+                for dg in std::iter::once(&bad).chain(order.iter().map(|i| &wire[*i])) {
+                    if uplink {
+                        delivered.extend(ok(srv.handle_datagram(dg, from)).into_iter().map(|v| v.2));
+                    } else {
+                        ok(srv.socket().send_to(dg, from).await);
+                    }
+                }
+                if !uplink {
+                    for _ in 0..FEC_GROUP {
+                        delivered.push(ok(ok(tokio::time::timeout(Duration::from_secs(1), c.recv()).await)));
+                    }
+                    assert!(c.recv_once().await.is_none(), "duplicate after recovery");
+                }
+                delivered.sort();
+                assert_eq!(delivered, expected, "uplink={uplink} lost={lost} parity_first={parity_first}");
             }
         }
-        let hdr = UdpHeader { flags: FLAG_FEC, conn_id: cid, seq: 0 };
-        let km = ok(KeyMaterial::new(server_s.master_secret(), false));
-        let raw = fec.get(HEADER_LEN..).unwrap_or_default();
-        let lens = ok(parse_lens(raw, 0));
-        let sealed = ok(seal_fec(&km.fec_tx, &km.salt_tx, hdr, &lens, raw.get(16..).unwrap_or_default()));
-        assert_eq!(ok(cli.process_payload(hdr, sealed.get(HEADER_LEN..).unwrap_or_default(), false).await), Some(vec![3u8; 4]));
+    }
+
+    #[tokio::test]
+    async fn fec_recovers_one_lost_packet() {
+        fec_recovery_with_reordering(false).await;
     }
 
     #[tokio::test]
     async fn server_fec_recovers_one_lost_packet() {
-        let (mut client_s, server_s, _) = pair();
-        let cid = 0x77u64;
-        let srv = ok(ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())));
-        let srv_addr = ok(srv.socket.local_addr());
-        let _ = srv.register(cid, srv_addr, server_s);
-        let hkey = header_key(client_s.master_secret());
-        let mut enc = FecEncoder::default();
-        let mut fec = Vec::new();
-        for i in 0..8u64 {
-            let mut b = alloc(4);
-            if let Some(p) = b.get_mut(HEADROOM..) {
-                p.copy_from_slice(&[i as u8; 4]);
-            }
-            let seq = ok(client_s.seal(&data_aad(UdpHeader { flags: 0, conn_id: cid, seq: i }), &mut b));
-            let ct = b.get(HEADROOM..).unwrap_or_default().to_vec();
-            let mut raw = vec![0u8; HEADER_LEN];
-            ok(write_header(&mut raw, UdpHeader { flags: 0, conn_id: cid, seq }));
-            raw.extend_from_slice(&ct);
-            mask_raw(&mut raw, &hkey);
-            if i != 3 {
-                assert!(ok(srv.handle_datagram(&raw, srv_addr)).is_some());
-            }
-            if let Some(f) = enc.push(seq, &ct) {
-                fec = f;
-            }
-        }
-        let base = parse_header(&fec).unwrap_or_else(|| unreachable!("fec header")).seq;
-        let km = ok(KeyMaterial::new(client_s.master_secret(), true));
-        let dg = ok(seal_fec_dg(&km.fec_tx, &km.salt_tx, &hkey, cid, base, &fec));
-        let out = ok(srv.handle_datagram(&dg, srv_addr));
-        assert_eq!(out.map(|v| v.2), Some(vec![3u8; 4]));
+        fec_recovery_with_reordering(true).await;
     }
 
     #[tokio::test]
@@ -2321,7 +2314,7 @@ mod tests {
         let server = srv;
         let _ = ok(server.handle_datagram(&raw, from));
         let out = ok(server.handle_datagram(&raw2, from));
-        match out {
+        match out.into_iter().next() {
             Some((id, addr, p)) => {
                 assert_eq!(id, cid);
                 assert_eq!(addr.port(), primary.port());
@@ -2577,7 +2570,9 @@ mod tests {
         }
         assert!(dec.on_fec(h.seq, lens, xor).is_none()); // two missing -> no recovery
         let _ = dec.on_data(3, packets.get(3).unwrap_or(&vec![]));
-        // Still one missing (index 5) and a stale FEC was consumed; verify no panic.
+        // Slots 1 and 5 remain missing: two losses are not recoverable.
+        assert!(dec.on_data(3, &packets[3]).is_none());
+        assert_eq!(dec.on_data(1, &packets[1]), Some((5, packets[5].clone())));
         let mut dec2 = FecDecoder::default();
         for i in [6usize, 2, 0, 4, 7, 3, 1] {
             let _ = dec2.on_data(i as u64, packets.get(i).unwrap_or(&vec![]));
@@ -2605,7 +2600,7 @@ mod tests {
         let mut buf = BytesMut::with_capacity(2048);
         let (n, from) = ok(srv.recv_from(&mut buf).await);
         let raw = buf.get(..n).map(|v| v.to_vec()).expect("short");
-        assert!(ok(srv.handle_datagram(&raw, from)).is_some());
+        assert_eq!(ok(srv.handle_datagram(&raw, from)).len(), 1);
         let fake: SocketAddr = "127.0.0.1:54321".parse().unwrap_or_else(|_| unreachable!());
         let before = srv.addr_of(cid);
         let (h, _) = match unmask_header(strip_hint(&raw).unwrap_or_default(), &hkey) {
@@ -2672,7 +2667,7 @@ mod tests {
             }
         }
         let (out, from) = out.expect("two packets");
-        match out {
+        match out.into_iter().next() {
             Some((id, addr, plain)) => {
                 assert_eq!(id, cid);
                 assert_eq!(plain, b"nat!");
@@ -2740,7 +2735,7 @@ mod tests {
                 Some(v) => v,
                 None => continue,
             };
-            if let Some(out) = ok(g.handle_datagram(&raw, from)) {
+            for out in ok(g.handle_datagram(&raw, from)) {
                 seen.push(out.2);
             }
         }
@@ -2794,7 +2789,7 @@ mod tests {
         let g = srv.lock().await;
         let (n, from) = ok(ok(tokio::time::timeout(Duration::from_secs(2), g.recv_from(&mut buf)).await));
         let raw = buf.get(..n).map(|v| v.to_vec()).expect("short");
-        if let Some(out) = ok(g.handle_datagram(&raw, from)) {
+        for out in ok(g.handle_datagram(&raw, from)) {
             assert_eq!(out.2, b"after");
         }
     }
@@ -2851,7 +2846,7 @@ mod tests {
         prepend_hint(&mut dg, &old_key);
         ok(client.rekey(&input));
         assert_eq!(client.tx_seq(), 0);
-        assert!(ok(st.handle_datagram(&dg, addr)).is_none());
+        assert!(ok(st.handle_datagram(&dg, addr)).is_empty());
         let new_key = st.peers.read().map(|p| p.get(&cid).map(|v| v.hdr_key).unwrap_or([0; 32])).unwrap_or([0; 32]);
         assert_ne!(new_key, old_key);
     }

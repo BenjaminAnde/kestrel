@@ -300,8 +300,8 @@ async fn main() {
                     continue;
                 }
                 let handled = { t_udp.lock().await.handle_datagram(&raw, from) };
-                match handled {
-                    Ok(Some((cid, _, plain))) => {
+                if let Ok(packets) = handled {
+                    for (cid, _, plain) in packets {
                         t_udp.lock().await.touch(cid);
                         // A valid UDP datagram means the client is back in UDP_ACTIVE:
                         // drop its (possibly dead) TCP writer and re-bind the assigned
@@ -318,8 +318,6 @@ async fn main() {
                         }
                         let _ = io_udp.send_packet(&plain).await;
                     }
-                    Ok(None) => {}
-                    Err(_) => {}
                 }
             }
             if tr_udp.lock().await.inactive_since(PEER_TTL).len() > 64 {
@@ -658,7 +656,7 @@ mod tests {
                     activate_udp(&assigned, &allowed, h.conn_id);
                     continue;
                 }
-                if let Some((cid, _, plain)) = ok(t.lock().await.handle_datagram(&raw, from)) {
+                if let Some((cid, _, plain)) = ok(t.lock().await.handle_datagram(&raw, from)).into_iter().next() {
                     activate_udp(&assigned, &allowed, cid);
                     assert_eq!(cid, udp);
                     assert_eq!(plain, p);

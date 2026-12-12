@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v3.0.0
   migration and return ownership when the TCP reader finishes. Release the
   temporary TCP address, protect newer owners from stale cleanup, and bind
   the UDP return address to authenticated probes after a port change.
+- **V304-FEC:** late data retries recovery after reordered parity. Both
+  receive paths deliver the current and recovered packets, and confirm a
+  group only after the reconstructed data passes AEAD. Parity without
+  recovery stays on the FEC path; uplink sends data before its parity.
 
 ### Changed
 
