@@ -1574,9 +1574,9 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "tun"
-version = "0.8.16"
+version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd3085b1f046f8c9166bcd62c41b30a5415383a2b5b0b0a342709f5000fb5865"
+checksum = "5f5befedf8c60733a2f49ecc5265555b2c7b5d3e2eb3ebdb87f91126ad04f7dc"
 dependencies = [
  "bytes",
  "cfg-if",
