@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-The current release is **v3.2.0**, using **Wire v4**. Please reproduce reports
+The current release is **v3.2.5**, using **Wire v4**. Please reproduce reports
 on this version when possible. Older releases should be upgraded; backports
 are not promised. Read the [changelog](../CHANGELOG.md) before upgrading both
 endpoints: Wire v4 is incompatible with Wire v3 (`v3.1.x`), so upgrade both together.
@@ -32,9 +32,9 @@ the closure of seven confirmed V304 P0/P1 findings and the final v3.1.0 checks:
 **94 tests**, **5161 / 5200 production LoC**, **2247 / 2250 test LoC**, and
 combat **`FAIL_COUNT=0`**, exit 0, on 2026-12-13.
 
-The [v3.2.0 verification](../docs/VERIFICATION_V320.md) records current checks
-for migration ownership proofs, in-band TCP rekey, admission quotas and IPv6
-outer endpoints. The [audit archive](../docs/audits/README.md) preserves older
+The [v3.2.5 verification](../docs/VERIFICATION_V325.md) records current checks
+for Wire v4 compatibility, the userspace proxy and deployment packages.
+The [audit archive](../docs/audits/README.md) preserves older
 findings and snapshot-specific verdicts. Shared-PSK impersonation and global
 capacity limits remain; see the [threat model](../THREAT_MODEL.md) and
 [technical debt register](../docs/TECH_DEBT.md).
@@ -46,6 +46,7 @@ In scope:
 - handshake, stealth tag and replay cache
 - data-plane framing, header masking, port hopping and FEC
 - TUN device handling and route / nftables setup
+- SOCKS5 and HTTP CONNECT listeners, tunneled DNS and userspace routing
 - key handling and configuration parsing
 
 Out of scope:

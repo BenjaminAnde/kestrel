@@ -1,6 +1,6 @@
 [package]
 name = "kestrel-fuzz"
-version = "3.2.4"
+version = "3.2.5"
 edition = "2021"
 publish = false
 
@@ -56,8 +56,8 @@ path = "fuzz_targets/fuzz_bloom_replay.rs"
 [dependencies]
 bytes = "1"
 libfuzzer-sys = "0.4"
-kestrel-crypto = { version = "3.2.4", path = "../crates/kestrel-crypto", features = ["test-support"] }
-kestrel-stealth = { version = "3.2.4", path = "../crates/kestrel-stealth" }
-kestrel-transport = { version = "3.2.4", path = "../crates/kestrel-transport" }
-kestrel-tun = { version = "3.2.4", path = "../crates/kestrel-tun" }
+kestrel-crypto = { version = "3.2.5", path = "../crates/kestrel-crypto", features = ["test-support"] }
+kestrel-stealth = { version = "3.2.5", path = "../crates/kestrel-stealth" }
+kestrel-transport = { version = "3.2.5", path = "../crates/kestrel-transport" }
+kestrel-tun = { version = "3.2.5", path = "../crates/kestrel-tun" }
 tokio = { version = "1.54", features = ["test-util"] }

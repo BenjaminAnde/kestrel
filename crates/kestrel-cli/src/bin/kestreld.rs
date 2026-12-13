@@ -361,9 +361,7 @@ fn die<E: std::fmt::Debug>(e: E) -> ! {
 }
 
 fn random_conn_id() -> Result<u64, String> {
-    let mut b = [0u8; 8];
-    getrandom::fill(&mut b).map_err(|e| e.to_string())?;
-    Ok(u64::from_be_bytes(b) | 1)
+    getrandom::u64().map(|n| n | 1).map_err(|e| e.to_string())
 }
 
 struct Control {
@@ -746,7 +744,7 @@ mod tests {
         drop(ok(UnixListener::bind(format!("{}.sock", s.config))));
         s.register(CID, ok(LOCAL.parse()), [1; 4], ok(session_pair()).1).expect("assigned");
         let (status, peers) = (command(&s, "status").await, command(&s, "peers").await);
-        assert!(status["version"] == "3.2.4" && status["peers_active"] == 1 && status["pool_available"] == 252 && status["pool_used"] == 1);
+        assert!(status["version"] == "3.2.5" && status["peers_active"] == 1 && status["pool_available"] == 252 && status["pool_used"] == 1);
         assert!(peers[0]["cid_tag"] == cid_tag(CID) && peers[0]["client_id"] == "01010101" && peers[0]["ipv4"] == "10.0.0.2" && peers[0]["ipv6"] == "fd00:6b65:7374::2");
         s.register(88, ok(LOCAL.parse()), [1; 4], ok(session_pair()).1).expect("temporary");
         assert_eq!(s.adopt(88, CID), Some(ip));
@@ -773,10 +771,10 @@ mod tests {
         assert!(["10.0.0.0/15", "10.0.1.0/25", "10.1.0.0/16"].iter().all(|net| tunnel_net(Some(net), Some(&c.tun_ip)).is_err()));
     }
     async fn handshake(s: &Server, seed: u8, psk: u8, id: u8) -> Option<(kestrel_crypto::Session, kestrel_crypto::Session)> {
-        let (listener, ek) = (ok(TcpListener::bind(LOCAL).await), ok(KemKeypair::from_seed([seed; 64])).ek);
-        let mut client = ok(TcpStream::connect(ok(listener.local_addr())).await);
+        let (mut client, (server, _)) = tcp_pair().await;
+        let ek = ok(KemKeypair::from_seed([seed; 64])).ek;
         let cfg = kestrel_stealth::StealthConfig { stealth_psk: [psk; 32], client_id: [id; 4], ..Default::default() };
-        let (a, b) = tokio::join!(kestrel_transport::client_handshake(&mut client, &ek, &cfg, DEADLINE), s.stealth.handle(ok(listener.accept().await).0));
+        let (a, b) = tokio::join!(kestrel_transport::client_handshake(&mut client, &ek, &cfg, DEADLINE), s.stealth.handle(server));
         Some((a.ok()?, b.ok()?.0?.accepted.session))
     }
     #[tokio::test]
@@ -820,28 +818,27 @@ mod tests {
     fn packet(ip: Ipv4Addr, v6: bool, reply: bool) -> Vec<u8> {
         let assign_v6 = |ip: Ipv4Addr| Ipv6Addr::new(0xfd00, 0x6b65, 0x7374, 0, 0, 0, 0, ip.octets()[3] as u16);
         let (src, dst) = if reply { (Ipv4Addr::new(10, 0, 0, 1), ip) } else { (ip, Ipv4Addr::new(10, 0, 0, 1)) };
-        let (header, src, dst) = if v6 {
-            (vec![0x60, 0, 0, 0, 0, 0, 59, 64], assign_v6(src).octets().to_vec(), assign_v6(dst).octets().to_vec())
+        if v6 {
+            [&[0x60, 0, 0, 0, 0, 0, 59, 64][..], &assign_v6(src).octets(), &assign_v6(dst).octets()].concat()
         } else {
-            (vec![0x45, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0], src.octets().to_vec(), dst.octets().to_vec())
-        };
-        [header, src, dst].concat()
+            [&[0x45, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0][..], &src.octets(), &dst.octets()].concat()
+        }
     }
-
+    async fn tcp_pair() -> (TcpStream, (TcpStream, SocketAddr)) {
+        let listener = ok(TcpListener::bind(LOCAL).await);
+        (ok(TcpStream::connect(ok(listener.local_addr())).await), ok(listener.accept().await))
+    }
     async fn migration_case(legitimate: bool) {
         let (old, new, (s, _), ip) = (7, 77, fixture(), Ipv4Addr::new(10, 0, 0, 2));
         let ((a, a_server), (mut b, b_server)) = (ok(session_pair()), ok(session_pair()));
-        let master = *if legitimate { a.master_secret() } else { b.master_secret() };
-        let listener = ok(TcpListener::bind(LOCAL).await);
-        let mut stream = ok(TcpStream::connect(ok(listener.local_addr())).await);
-        let (peer, addr) = ok(listener.accept().await);
+        let (mut stream, (peer, addr)) = tcp_pair().await;
         let source = if legitimate { "127.0.0.2:1234".parse().expect("changed IP") } else { addr };
         s.register(old, source, [0; 4], a_server).expect("old");
         s.register(new, addr, [0; 4], b_server).expect("new");
         let ((tx, mut rx), t) = (tokio::sync::mpsc::channel(1), s.clone());
         let task = tokio::spawn(async move { t.read_peer(new, peer, |p| std::future::ready(tx.try_send(p).is_ok())).await });
         let seq = b.tx_seq();
-        let proof = kestrel_transport::migration_proof(&master, old, new, seq);
+        let proof = kestrel_transport::migration_proof(if legitimate { a.master_secret() } else { b.master_secret() }, old, new, seq);
         let mut body = alloc(24);
         body[kestrel_crypto::HEADROOM..].copy_from_slice(&[old.to_be_bytes().as_slice(), &proof].concat());
         ok(b.seal(&kestrel_transport::migrate_aad(old, new, seq), &mut body));
@@ -919,20 +916,18 @@ mod tests {
             assert!(!allowed.allows_in(&packet(ip_other, v6, false), udp));
             let p = packet(ip, v6, false);
             ok(c.send(&p).await);
-            loop {
+            let (cid, _, plain) = loop {
                 let (_, from) = ok(ok(timeout(Duration::from_secs(1), t.recv_from(&mut raw)).await));
                 let (probe, packets) = ok(t.receive_datagram(&raw, from));
-                if let Some(h) = probe {
-                    s.activate_udp(h.conn_id);
+                probe.into_iter().for_each(|h| s.activate_udp(h.conn_id));
+                if let Some(data) = packets.into_iter().next() {
+                    break data;
                 }
-                if let Some((cid, _, plain)) = packets.into_iter().next() {
-                    s.activate_udp(cid);
-                    assert_eq!(cid, udp);
-                    assert_eq!(plain, p);
-                    assert!(allowed.allows_in(&plain, cid));
-                    break;
-                }
-            }
+            };
+            s.activate_udp(cid);
+            assert_eq!(cid, udp);
+            assert_eq!(plain, p);
+            assert!(allowed.allows_in(&plain, cid));
             let p = packet(ip, v6, true);
             s.send(udp, Some(&p)).await.expect("UDP reply");
             assert_eq!(ok(c.recv().await), p);

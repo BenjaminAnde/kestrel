@@ -1173,15 +1173,9 @@ mod tests {
     #[test]
     fn property_10k_mutated_packets() {
         let (secret, cache) = (stealth_key(&TEST_PSK), ReplayCache::default());
-        let mut state = 0x9E3779B97F4A7C15u64;
-        let mut random = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
+        let mut rng = fastrand::Rng::with_seed(0x9E3779B97F4A7C15);
         for _ in 0..10_000usize {
-            let v: Vec<u8> = (0..(random() as usize) % 2048).map(|_| random() as u8).collect();
+            let v: Vec<u8> = (0..rng.usize(..2048)).map(|_| rng.u8(..)).collect();
             let _ = parse_client_hello(&v);
             let _ = inspect_first_bytes(&v, &secret, &cache, now_secs());
             let _ = parse_server_hello(&v);

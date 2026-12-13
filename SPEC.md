@@ -1,8 +1,8 @@
-# Kestrel v3.2.0 — Protocol Specification
+# Kestrel v3.2.5 — Protocol Specification
 
-Reviewed **2026-12-13** against the v3.2.0 implementation. This specifies **Wire v4**.
+Reviewed **2026-12-13** against v3.2.5. **Wire v4** is frozen across v3.2.0, v3.2.2, v3.2.4 and v3.2.5.
 See [THREAT_MODEL.md](THREAT_MODEL.md) for trust assumptions and
-[v3.2.0 verification](docs/VERIFICATION_V320.md) for release checks.
+[v3.2.5 verification](docs/VERIFICATION_V325.md) for release checks.
 
 ## 1. Scope and Conventions
 
@@ -431,7 +431,7 @@ IPv4/IPv6 headers are rejected by the shared address parser. The CLI's
 `blocked_packet` is its inverse. TCP record lengths above 16,384 bytes are
 rejected before body allocation, including before authentication.
 
-Client `auto_route` defaults to **true**; disabling it requires the explicit
+In TUN mode, `auto_route` defaults to **true**. Disabling it requires the explicit
 `--no-auto-route` CLI flag. With automatic routing, the client installs split routes (`0.0.0.0/1`,
 `128.0.0.0/1`, `::/1`, `8000::/1`) plus an explicit exception for the server's
 address through the original gateway, and enables forwarding plus an `nftables`
@@ -457,6 +457,23 @@ exception. IPv6 outer transport requires a working original IPv6 default gateway
 For an IPv6 endpoint, the kill-switch also permits ICMPv6 neighbor solicitation
 and advertisement with code 0 and hop limit 255. This keeps gateway/server
 neighbor resolution working when the neighbor cache expires.
+
+### Userspace client
+
+An explicit SOCKS5 or HTTP CONNECT listener replaces the client TUN. The client
+uses the IPv4 and IPv6 addresses from `0x1A` as source addresses on a virtual
+IP interface with MTU 1340. Data frames carry ordinary IP packets. The server
+sees the existing address ownership rules, with no proxy command, hostname
+extension or new transport flag. A TCP fallback retains the original addresses.
+A new assignment on reconnect discards the old sockets and queued packets.
+
+The local frontend accepts SOCKS5 method `0x00` with `CONNECT` or `UDP ASSOCIATE`
+and HTTP/1.1 `CONNECT`. The TCP success response follows the inner handshake.
+UDP uses the TCP peer IP and pins the sender port. SOCKS fragments are discarded.
+Domain queries use the assigned IP stack and configured numeric resolver.
+Allowed destinations must match `allowed_ips` and the destination policy.
+Responses must come from a permitted address and target one of the two assigned
+addresses. No host routes, resolver settings or packet filters are installed.
 
 ## 12. Security Considerations
 

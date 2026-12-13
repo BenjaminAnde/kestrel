@@ -1,4 +1,4 @@
-# Kestrel v3.2.0 — Threat Model
+# Kestrel v3.2.5 — Threat Model
 
 Reviewed **2026-12-13** for **Wire v4**, incompatible with Wire v3 (`v3.1.x`). This model covers Kestrel's own
 handshake, traffic protection and Linux integration. Read it alongside
@@ -102,7 +102,7 @@ signals and `/proc` depends on host permissions.
 
 - **Defenses:** generated configs use `umask 077`; Unix startup requires regular
   non-symlink `0600` files owned by the effective UID or root; config `Debug`
-  redacts secrets. Default client routing
+  redacts secrets. Default TUN client routing
   includes an `nftables` kill-switch and IPv4/IPv6 split routes. `resolvectl`, when
   available, pins DNS to the tunnel. Services restrict capabilities and filesystem
   access, and normal signal/error paths roll back managed state.
@@ -117,8 +117,17 @@ Outer endpoints support IPv4 and bracketed IPv6, with an original-gateway
 `/32` or `/128` exception and matching `ip`/`ip6` kill-switch allowance.
 IPv6 also allows neighbor solicitation/advertisement with code 0 and hop limit
 255 so neighbor resolution survives cache expiry.
-DNS pinning depends on host resolver integration; a blocked resolver may fail
+In TUN mode DNS pinning depends on host resolver integration. A blocked resolver may fail
 instead of resolving outside the tunnel.
+
+The userspace client does not change host routing or enable a host kill-switch.
+Any process that can reach a configured listener can use the tunnel and consume
+its 64 shared slots. Loopback restricts access to the host, including other local
+users. The listeners have no authentication or encryption on the application
+side. A non-loopback bind extends this trust boundary to the reachable network.
+The client limits negotiation to eight seconds and bounds HTTP headers to 8 KiB.
+Established connections can remain open indefinitely. UDP associations pin the
+TCP peer IP and the first accepted UDP source port until the control stream ends.
 
 ### A6 — Supply-chain attacker
 
@@ -177,6 +186,12 @@ Can attempt to substitute installer content, release binaries or dependencies.
    both parent directories from replacement by other users. Short `cid_tag`
    values can collide. Ambiguous kicks fail, and a tag alone conveys no authority.
    The JSON event schema excludes configuration data and raw connection IDs.
+9. **Application → userspace stack.** TCP destinations and UDP datagrams must
+   pass the configured prefix and destination policies. The stack accepts return
+   packets for the assigned addresses. Hostnames supplied to Kestrel use a numeric
+   resolver inside the tunnel. Applications that resolve names themselves can
+   expose those queries on the host. The server and recursive resolver can see
+   DNS traffic. The proxy does not validate DNSSEC or add end-to-end encryption.
 
 ## 5. Out of scope and assurance
 
@@ -190,5 +205,5 @@ Kestrel has undergone **four AI-assisted audits** and has **not received an
 independent human security audit**. Stage 1 preserves the coverage of the
 99-test v3.1.1 baseline and adds migration, TCP/UDP rekey, quota isolation,
 padding, timeout relay and IPv6 regressions. The
-[v3.2.4 verification](docs/VERIFICATION_V324.md) records current counts, checks and
-their scope; [ROADMAP.md](ROADMAP.md) tracks planned assurance work.
+[v3.2.5 verification](docs/VERIFICATION_V325.md) records current counts, checks and
+their scope. [ROADMAP.md](ROADMAP.md) tracks planned assurance work.

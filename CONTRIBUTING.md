@@ -1,6 +1,6 @@
 # Contributing to Kestrel
 
-Kestrel **v3.2.0** is a small, security-sensitive Rust workspace. Keep changes
+Kestrel **v3.2.5** is a small, security-sensitive Rust workspace. Keep changes
 focused, preserve protocol invariants and account for their size before adding
 new subsystems. Start with the [specification](SPEC.md),
 [threat model](THREAT_MODEL.md) and [roadmap](ROADMAP.md).
@@ -35,17 +35,17 @@ sudo bash scripts/combat_test.sh
 
 The required result is **`FAIL_COUNT=0` and exit 0**. A nonzero count is a
 failure; diagnose and record it rather than treating it as an accepted flake.
-The [v3.2.0 verification](docs/VERIFICATION_V320.md) records the 107-test result
+The [v3.2.5 verification](docs/VERIFICATION_V325.md) records the 115-test result
 and current combat evidence. See [RELEASE.md](RELEASE.md) for the full release checks.
 
 ## The split LoC budget
 
 [scripts/check_loc.sh](scripts/check_loc.sh) enforces two separate ceilings:
 
-| Rust code | v3.2.0 current | Enforced ceiling | Headroom |
+| Rust code | v3.2.5 current | Enforced ceiling | Headroom |
 | :--- | ---: | ---: | ---: |
-| Production | **5112** | **5200** | 88 |
-| Tests and fuzz targets | **2149** | **2250** | 101 |
+| Production | **5180** | **5200** | 20 |
+| Tests and fuzz targets | **2238** | **2250** | 12 |
 
 Production counts `crates/*/src/**/*.rs` after subtracting in-file
 `#[cfg(test)]` modules. The test budget includes those modules,
@@ -53,9 +53,8 @@ Production counts `crates/*/src/**/*.rs` after subtracting in-file
 in the measured crate test directories. Markdown, shell, YAML and other non-Rust
 files do not count. Comments and blank lines do not recover code budget.
 
-Stage 1 also meets **5,120 production / 2,150 test LoC** with **8 / 1** lines of
-headroom; these are stricter than the script's current ceilings. Use the default
-limits when reporting a check; environment overrides are not evidence that a change fits. Simplify
+Stage 4 also meets **5,180 production / 2,240 test LoC** with **0 / 2** lines of
+headroom. Use the default limits when reporting a check. Simplify
 duplicated code and fixtures without deleting assertions or weakening checks.
 Apply the repository's rustfmt profile and run the size check before a PR.
 

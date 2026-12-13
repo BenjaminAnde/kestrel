@@ -185,88 +185,29 @@ impl PacketIo for MemoryIo {
 }
 
 #[derive(Debug, Clone, Default)]
-enum Trie {
-    #[default]
-    Empty,
-    Leaf(u64),
-    Branch(Box<Trie>, Box<Trie>, Option<u64>),
+struct Trie {
+    owner: Option<u64>,
+    children: [Option<Box<Trie>>; 2],
 }
 impl Trie {
-    fn insert(&mut self, bits: &[bool], value: u64) {
-        match self {
-            Self::Empty | Self::Leaf(_) => {
-                let Some((b, rest)) = bits.split_first() else {
-                    *self = Self::Leaf(value);
-                    return;
-                };
-                let old = match self {
-                    Self::Leaf(v) => Some(*v),
-                    _ => None,
-                };
-                let mut zero = Trie::Empty;
-                let mut one = Trie::Empty;
-                (if *b { &mut one } else { &mut zero }).insert(rest, value);
-                *self = Self::Branch(Box::new(zero), Box::new(one), old);
-            }
-            Self::Branch(zero, one, here) => {
-                if bits.is_empty() {
-                    *here = Some(value);
-                    return;
-                }
-                if let Some((b, rest)) = bits.split_first() {
-                    if *b {
-                        one.insert(rest, value);
-                    } else {
-                        zero.insert(rest, value);
-                    }
-                }
-            }
-        }
-    }
-    fn lookup(&self, bits: &[bool]) -> Option<u64> {
+    fn lookup(&self, ip: IpAddr) -> Option<u64> {
         let mut node = self;
-        let mut best = match node {
-            Self::Leaf(v) => Some(*v),
-            Self::Branch(_, _, v) => *v,
-            Self::Empty => None,
-        };
-        for b in bits {
-            node = match node {
-                Self::Branch(zero, one, here) => {
-                    if let Some(v) = here {
-                        best = Some(*v);
-                    }
-                    if *b { one.as_ref() } else { zero.as_ref() }
-                }
-                Self::Leaf(v) => {
-                    best = Some(*v);
-                    break;
-                }
-                Self::Empty => break,
-            };
+        let mut best = node.owner;
+        for bit in bits(ip) {
+            let Some(next) = node.children[bit].as_deref() else { break };
+            node = next;
+            best = node.owner.or(best);
         }
-        match node {
-            Self::Leaf(v) => Some(*v),
-            Self::Branch(_, _, here) => here.or(best),
-            Self::Empty => best,
-        }
+        best
     }
 }
 
-fn bits_from(octets: &[u8]) -> Vec<bool> {
-    let mut out = Vec::with_capacity(octets.len() * 8);
-    for o in octets {
-        for i in (0..8).rev() {
-            out.push((o >> i) & 1 == 1);
-        }
-    }
-    out
-}
-fn bits(ip: IpAddr) -> Vec<bool> {
-    match ip {
-        IpAddr::V4(a) => bits_from(&a.octets()),
-        IpAddr::V6(a) => bits_from(&a.octets()),
-    }
+fn bits(ip: IpAddr) -> impl ExactSizeIterator<Item = usize> {
+    let (value, width) = match ip {
+        IpAddr::V4(a) => (u128::from(a.to_bits()), 32usize),
+        IpAddr::V6(a) => (a.to_bits(), 128),
+    };
+    (0..width).rev().map(move |shift| ((value >> shift) & 1) as usize)
 }
 
 /// Cryptokey routing table for IPv4 and IPv6.
@@ -324,12 +265,14 @@ impl AllowedIps {
         let (net, prefix) = cidr.split_once('/').ok_or_else(|| TunError::Format("missing /prefix".into()))?;
         let plen: usize = prefix.parse().map_err(|_| TunError::Format("bad prefix".into()))?;
         let ip: IpAddr = net.parse().map_err(|_| TunError::Format("bad address".into()))?;
-        let mut b = bits(ip);
-        if plen > b.len() {
+        if plen > bits(ip).len() {
             return Err(TunError::Format("unsupported address family".into()));
         }
-        b.truncate(plen);
-        (if ip.is_ipv4() { &mut self.v4 } else { &mut self.v6 }).insert(&b, conn_id);
+        let mut node = if ip.is_ipv4() { &mut self.v4 } else { &mut self.v6 };
+        for bit in bits(ip).take(plen) {
+            node = node.children[bit].get_or_insert_default();
+        }
+        node.owner = Some(conn_id);
         Ok(())
     }
     pub fn longest_match(&self, ip: IpAddr) -> Option<u64> {
@@ -343,7 +286,7 @@ impl AllowedIps {
     }
 
     fn static_match(&self, ip: IpAddr) -> Option<u64> {
-        (if ip.is_ipv4() { &self.v4 } else { &self.v6 }).lookup(&bits(ip))
+        (if ip.is_ipv4() { &self.v4 } else { &self.v6 }).lookup(ip)
     }
     /// Outbound: route by destination address.
     pub fn route_out(&self, packet: &[u8]) -> Option<u64> {
@@ -399,9 +342,9 @@ mod tests {
     #[test]
     fn longest_prefix_match() {
         let mut t = AllowedIps::new();
-        ok(t.add("0.0.0.0/0", 3));
-        ok(t.add("10.0.0.0/8", 1));
-        ok(t.add("10.1.0.0/16", 2));
+        for (net, owner) in [("10.1.0.0/16", 2), ("10.0.0.0/8", 1), ("0.0.0.0/0", 3)] {
+            ok(t.add(net, owner));
+        }
         assert_eq!(["10.1.2.3", "10.2.3.4", "8.8.8.8"].map(|ip| t.longest_match(ok(ip.parse()))), [Some(2), Some(1), Some(3)]);
         assert!(t.add("bad-cidr", 9).is_err());
     }
@@ -422,15 +365,9 @@ mod tests {
 
     #[test]
     fn chaos_5k_mutated_ip_packets() {
-        let mut state = 0xABCD1234EF567890u64;
-        let mut random = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
+        let mut rng = fastrand::Rng::with_seed(0xABCD1234EF567890);
         for _ in 0..5_000usize {
-            let p: Vec<u8> = (0..(random() as usize) % 96).map(|_| random() as u8).collect();
+            let p: Vec<u8> = (0..rng.usize(..96)).map(|_| rng.u8(..)).collect();
             let _ = extract_addrs(&p);
         }
         // Zero IHL / truncated headers are rejected without panic.

@@ -1,4 +1,4 @@
-# Kestrel v3.2.4 — Technical Debt
+# Kestrel v3.2.5 — Technical Debt
 
 Reviewed **2026-12-13**. This register describes current implementation limits
 and deferred engineering work. The [release plan](ROADMAP_V325.md) owns the
@@ -6,9 +6,10 @@ v3.1.1–v3.2.5 sequence; the [optimization register](../ROADMAP.md),
 [protocol specification](../SPEC.md) and
 [threat model](../THREAT_MODEL.md) describe the shipped behavior.
 
-Stage 1 introduced **Wire v4**, incompatible with Wire v3 (`v3.1.x`). Stage 3
-preserves Wire v4 compatibility with v3.2.0 and v3.2.2. The
-[v3.2.4 verification](VERIFICATION_V324.md) records current checks and budgets.
+Stage 1 introduced **Wire v4**, incompatible with Wire v3 (`v3.1.x`). Stage 4
+preserves Wire v4 compatibility with v3.2.0, v3.2.2 and v3.2.4. The
+[v3.2.5 verification](VERIFICATION_V325.md) records current checks and budgets.
+The [v3.2.4 verification](VERIFICATION_V324.md) records Stage 3.
 The [v3.2.2 verification](VERIFICATION_V322.md) records Stage 2.
 All seven confirmed V304 P0/P1 findings remain closed; the
 [v3.1.0 audit](../AUDIT.md) preserves their original verification history.
@@ -54,6 +55,19 @@ architectural concern in the [archived reports](audits/README.md).
 
 ## Transport, resources and lifecycle
 
+- **Proxy scope.** The userspace stack accepts up to 64 active connections
+  across both listeners and has a 16 MiB stack memory budget. This excludes
+  application buffers, Tokio and host sockets. An idle user can occupy a slot.
+  A fresh assignment resets the old flows. A UDP association uses a single
+  client endpoint, and SOCKS fragmentation and BIND are unsupported.
+- **Name resolution.** A/AAAA requests use the configured IP resolver on UDP
+  port 53 through Wire v4. Truncated answers are rejected. There is no TCP DNS
+  retry, DNSSEC validation, parallel address racing or host resolver fallback.
+  Applications must send names to the proxy to avoid local DNS queries.
+- **Deployment.** The OpenWrt archive is manually installed. The MIPS32r2
+  profile needs a nightly standard library and the toolchain's `libatomic`.
+  QEMU checks startup and key generation. Router throughput, memory and
+  firewall4 behavior still require device testing.
 - **IPv6 deployment validation.** IPv4 and bracketed IPv6 outer endpoints,
   family-correct UDP pools/rebinds, original-gateway `/128` exclusions and IPv6
   kill-switch allowances, including bounded neighbor discovery, are implemented
@@ -119,20 +133,22 @@ that were run; it does not establish reliability across every environment.
 ## Size budget and ecosystem scope
 
 The unchanged script ceilings remain **5,200 production / 2,250 test LoC**.
-The measured totals of **5,011 / 2,220** meet the Stage 3 limits of **5,160 / 2,220**.
-The [verification](VERIFICATION_V324.md) records totals and headroom. Future
+The measured totals of **5,180 / 2,238** meet the Stage 4 limits of **5,180 / 2,240**.
+The [verification](VERIFICATION_V325.md) records totals and headroom. Future
 changes must budget implementation and meaningful regressions without raising
 the script limits.
 
-SOCKS5/HTTP CONNECT, HTTPS/WebSocket transport, a GUI and mobile/FFI integrations
-remain future work. The [release plan](ROADMAP_V325.md) schedules ecosystem
-work, field validation and an independent audit. See
+HTTPS/WebSocket transport, a GUI and mobile/FFI integrations remain future work.
+The [release plan](ROADMAP_V325.md) also calls for field validation and an independent audit. See
 [Future Features](../ROADMAP.md#future-features) for the wider proposal register.
 
 ## Resolved findings and superseded claims
 
-| Area | v3.2.4 state |
+| Area | v3.2.5 state |
 | :--- | :--- |
+| Rootless client | SOCKS5 CONNECT, UDP ASSOCIATE and HTTP CONNECT use assigned IPv4/IPv6 addresses, destination ACLs and tunneled DNS without client TUN or system commands |
+| Deployment | Non-root Docker runtime, Linux Compose example and OpenWrt cross-builds for three architectures |
+| Prefix lookup and socket setup | Allocation-free address bit iterator, shared UDP bind and rebind code, unified split-route installation and deletion |
 | `MED-10` | One-second ring buckets reclaim relay records in amortized O(1), with exact 8/10 s per-IP checks, 8192 tracked IPs and 64 global permits. Probe quotas expire on access inside each peer. |
 | Fixed `10.0.0.2..254` pool | `tunnel_cidr` selects `/16` through `/24`. Paired IPv4/IPv6 leases exclude the server, network and broadcast. All 1021 `/22` leases and wraparound are tested. |
 | Control plane and observability | Optional Unix socket, `status`, `peers`, `kick`, live `rotate` or `SIGHUP`, Prometheus `metrics` and `--log-json` with redacted identifiers |
@@ -159,7 +175,7 @@ work, field validation and an independent audit. See
 | `CON-11` failover cancellation | Migration owns the unsplit stream until the complete frame is written; error, timeout or cancellation closes both directions |
 | `LOW-14` socket overflow | Empty pools and overflowing fixed-port ranges fail before socket allocation; ephemeral binds remain distinct |
 | FEC/TCP allocation bounds | 256 KiB retained FEC payload plus 16-group cap per peer; record bodies over 16,384 bytes rejected before allocation |
-| Standalone installation | Built-in v3.2.4 default, URI-compatible `[58300, 58399]`, shell regression in CI |
+| Standalone installation | Built-in v3.2.5 default, URI-compatible `[58300, 58399]`, shell regression in CI |
 | Config permissions and subprocesses | Exact `0600`, effective UID/root ownership, symlink rejection, bounded blocking executor and synchronous rollback |
 
 The [changelog](../CHANGELOG.md) records release-by-release changes. The

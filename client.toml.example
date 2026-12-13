@@ -3,6 +3,9 @@ server_ek_b64 = "<base64url 1184 bytes from: kestrel --genkey>"
 stealth_psk = "<64 hex characters from: kestrel --genkey>"
 client_id = [0, 0, 0, 0]             # optional; assign a distinct id per client
 sni = "cloudflare.com"
+# Enable either listener for a userspace client. TUN and auto_route are then unused.
+# socks5_listen = "127.0.0.1:1080"
+# http_connect_listen = "127.0.0.1:8080"
 tun_name = "kestrel0"
 tun_ip = "10.0.0.2"
 # tunnel_cidr = "10.0.0.0/22"          # match a custom server pool

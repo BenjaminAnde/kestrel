@@ -1,17 +1,27 @@
-# Kestrel v3.2.4 — Optimization and Feature Register
+# Kestrel v3.2.5 — Optimization and Feature Register
 
 Updated **2026-12-13**. This document consolidates the optimization register
 formerly in `OPT.md` and the feature proposals formerly in `IDEA.md`.
 Items below are proposals unless explicitly marked as implemented. The approved
 [v3.1.1–v3.2.5 plan](docs/ROADMAP_V325.md) assigns release scope and acceptance
 criteria. [TECH_DEBT.md](docs/TECH_DEBT.md) describes current limitations.
-The [Stage 3 verification](docs/VERIFICATION_V324.md) records the v3.2.4 checks.
+The [Stage 4 verification](docs/VERIFICATION_V325.md) records the v3.2.5 checks.
 
-| v3.2.4 implementation | Current / ceiling | Headroom |
+| v3.2.5 implementation | Current / ceiling | Headroom |
 | :--- | ---: | ---: |
-| Production Rust LoC | **5011 / 5200** | 189 |
-| Test Rust LoC | **2220 / 2250** | 30 |
-| Stage 3 target | **≤ 5160 / 2220** | 149 / 0 |
+| Production Rust LoC | **5180 / 5200** | 20 |
+| Test Rust LoC | **2238 / 2250** | 12 |
+| Stage 4 target | **≤ 5180 / 2240** | 0 / 2 |
+
+## Stage 4 · v3.2.5 — Implementation complete
+
+The v3.2.5 engineering plan closes with **115 tests** and **11 fuzz targets**.
+The [userspace client](README.md#rootless-client) uses the standard assignment,
+encrypted IP data path and Wire v4 transport. It adds SOCKS5, HTTP CONNECT and
+tunneled DNS. [Docker and OpenWrt](README.md#docker-and-openwrt) packages cover
+the deployment work. The [release checklist](RELEASE.md) describes how to build
+the source and audit packages. The field and independent review milestones
+remain open until their operators provide the WAN captures and audit report.
 
 ## Stage 3 · v3.2.4 — Closed
 
@@ -171,15 +181,14 @@ size check.
 
 ### Clients, deployment and management
 
-- [ ] Provide an official Docker image with documented TUN, capability and
-  network requirements.
-- [ ] Package Kestrel for OpenWrt, choosing the package format for the supported
-  OpenWrt release.
+- [x] Provide a multistage Docker build and a rootless Compose example with
+  documented TUN, capability and network requirements.
+- [x] Package static musl binaries for [OpenWrt](docs/OPENWRT.md) in tarballs.
 - [ ] Build a terminal interface with `ratatui`, or evaluate a desktop UI using
   Tauri or `egui`, for connection state, throughput and server selection.
 - [ ] Investigate native Android/iOS clients and an FFI boundary that preserves
   the core's memory-safety and platform assumptions.
-- [ ] Add SOCKS5 / HTTP CONNECT inbound for a client mode without TUN, including
+- [x] Add SOCKS5 / HTTP CONNECT inbound for a client mode without TUN, including
   RFC 1928 TCP and UDP ASSOCIATE behavior.
 - [x] Add owner-only Unix socket commands for peer inspection, session removal,
   key rotation and statistics in v3.2.4.
@@ -208,6 +217,5 @@ size check.
 ### Suggested order
 
 1. Preserve Wire v4 compatibility and budget for new tests before adding features.
-2. Follow the [approved plan](docs/ROADMAP_V325.md) for ecosystem support,
-   WAN testing and an independent human audit. Use the
-   [release checklist](RELEASE.md) for each release.
+2. Collect 24-hour multi-region WAN results and arrange the independent audit
+   specified in the [approved plan](docs/ROADMAP_V325.md).

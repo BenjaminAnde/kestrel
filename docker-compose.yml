@@ -1,0 +1,12 @@
+services:
+  client:
+    build: .
+    image: kestrel:3.2.5
+    user: "${KESTREL_UID:-10001}:${KESTREL_GID:-10001}"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    network_mode: host
+    volumes:
+      - ./client.toml:/etc/kestrel/client.toml:ro
+    command: ["--config", "/etc/kestrel/client.toml", "--socks5-listen", "127.0.0.1:1080", "--http-connect-listen", "127.0.0.1:8080"]

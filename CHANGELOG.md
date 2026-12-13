@@ -4,12 +4,34 @@ All notable changes to Kestrel are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v3.0.0.html).
 
-Current release verification is in [VERIFICATION_V324.md](docs/VERIFICATION_V324.md).
+Current release verification is in [VERIFICATION_V325.md](docs/VERIFICATION_V325.md).
 The v3.1.0 review is in [AUDIT.md](AUDIT.md), and earlier audit reports
 are in the [archive](docs/audits/README.md). Older entries describe their release
 snapshots and may include plans or findings revised by later reviews.
 
 ## [Unreleased]
+
+## [3.2.5] - 2026-12-13
+
+Wire v4 remains compatible with v3.2.0, v3.2.2 and v3.2.4 in both roles.
+
+### Added
+
+- Rootless `kestrel` with `--socks5-listen` and `--http-connect-listen` or
+  equivalent TOML fields. IPv4, IPv6, tunneled A/AAAA queries, SOCKS5 CONNECT
+  and UDP ASSOCIATE, HTTP/1.1 CONNECT and a shared 64-connection limit.
+- A subprocess regression over the encrypted transport and a separate Linux
+  namespace test for mixed peers, proxy traffic and reconnect.
+- Non-root Docker and Compose deployment and static OpenWrt tarballs for
+  x86_64, AArch64 and little-endian MIPS32r2.
+
+### Changed
+
+- Prefix lookup now walks address bits without allocating a vector. UDP socket
+  setup is shared by client, server and rebind. TUN route installation and
+  cleanup share one set of split routes.
+- The installer pins v3.2.5. The audit package includes versioned sources,
+  a normalized CycloneDX SBOM, test inventory and strict check results.
 
 ## [3.2.4] - 2026-12-13
 
@@ -387,7 +409,12 @@ First public release.
 - IPv4/IPv6 dual stack and `--auto-route` with rollback on exit.
 - One-line server installer and `kestrel://` connection URIs.
 
-[Unreleased]: https://github.com/BenjaminAnde/kestrel/compare/v3.1.0...HEAD
+[Unreleased]: https://github.com/BenjaminAnde/kestrel/compare/v3.2.5...HEAD
+[3.2.5]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.2.5
+[3.2.4]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.2.4
+[3.2.2]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.2.2
+[3.2.0]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.2.0
+[3.1.1]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.1.1
 [3.1.0]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.1.0
 [3.0.3]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.0.3
 [3.0.2]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.0.2

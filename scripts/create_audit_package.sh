@@ -1,68 +1,44 @@
 #!/usr/bin/env bash
-# Kestrel v2 — assemble the auditor package.
-#
-# Produces audit-v2.tar.gz with:
-#   SPEC.md, THREAT_MODEL.md, AUDIT.md, Cargo.toml, Cargo.lock, deny.toml,
-#   SBOM (CycloneDX JSON via cargo sbom), LoC report, cargo test output,
-#   cargo clippy output and combat-test instructions.
+# Reproducible source snapshot, CycloneDX SBOM and checked release evidence.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+out=${KESTREL_AUDIT_OUT:-target/audit-v$version.tar.gz}
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+name=kestrel-v$version
+pkg=$stage/$name
+mkdir -p "$pkg/fuzz" "$(dirname "$out")"
+cp -R crates scripts deploy docs .github "$pkg/"
+cp -R fuzz/Cargo.{toml,lock} fuzz/fuzz_targets "$pkg/fuzz/"
+cp Cargo.{toml,lock} deny.toml rust-toolchain.toml rustfmt.toml .dockerignore Dockerfile docker-compose.yml \
+   LICENSE client.toml.example server.toml.example AUDIT.md BENCHMARKS.md CHANGELOG.md CONTRIBUTING.md README.md RELEASE.md ROADMAP.md SPEC.md THREAT_MODEL.md "$pkg/"
+git rev-parse HEAD > "$pkg/base-commit.txt"
+git status --porcelain --untracked-files=all > "$pkg/working-tree.txt"
+bash scripts/check_loc.sh > "$pkg/loc.txt"
 
-OUT="${KESTREL_AUDIT_OUT:-audit-v2.tar.gz}"
-STAGE="$(mktemp -d)"
-trap 'rm -rf "$STAGE"' EXIT
-
-command -v cargo >/dev/null 2>&1 || { echo "cargo is required" >&2; exit 1; }
-command -v tokei >/dev/null 2>&1 || { echo "tokei is required" >&2; exit 1; }
-
-mkdir -p "$STAGE/kestrel-v2"
-
-for f in SPEC.md THREAT_MODEL.md AUDIT.md Cargo.toml Cargo.lock deny.toml \
-         rust-toolchain.toml .tokei.toml README.md; do
-    if [[ -f "$f" ]]; then cp "$f" "$STAGE/kestrel-v2/"; fi
+# Keep raw logs outside the archive. Durations, absolute paths and worker order vary.
+logs=${KESTREL_AUDIT_LOGS:-target/audit-logs}
+mkdir -p "$logs"
+for check in 'test --workspace --all-targets --locked' 'clippy --workspace --all-targets --locked -- -D warnings' audit 'deny check'; do
+    read -ra args <<< "$check"
+    log=$logs/audit-package-${args[0]}.log
+    cargo "${args[@]}" > "$log" 2>&1 || { tail -n 30 "$log" >&2; exit 1; }
+    echo "PASS cargo $check" >> "$pkg/checks.txt"
 done
-cp -R crates "$STAGE/kestrel-v2/crates"
-cp -R scripts "$STAGE/kestrel-v2/scripts"
-cp -R .github "$STAGE/kestrel-v2/.github"
-cp -R fuzz "$STAGE/kestrel-v2/fuzz"
-if [[ -f scripts/combat_test.sh ]]; then
-    cp scripts/combat_test.sh "$STAGE/kestrel-v2/combat_test.sh"
-fi
-
-# SBOM: CycloneDX JSON for the whole locked workspace.
-if ! command -v cargo-sbom >/dev/null 2>&1; then
-    echo "cargo-sbom is required (cargo install cargo-sbom --locked)" >&2
-    exit 1
-fi
-cargo sbom --output-format cyclone_dx_json_1_6 \
-    > "$STAGE/kestrel-v2/sbom.cdx.json"
-
-# Reproducible evidence.
-git rev-parse HEAD > "$STAGE/kestrel-v2/commit.txt" 2>/dev/null || echo unknown > "$STAGE/kestrel-v2/commit.txt"
-bash scripts/check_loc.sh > "$STAGE/kestrel-v2/loc.txt"
-cargo test --workspace --locked > "$STAGE/kestrel-v2/cargo-test.txt" 2>&1
-cargo clippy --workspace --all-targets --locked -- -D warnings \
-    > "$STAGE/kestrel-v2/cargo-clippy.txt" 2>&1
-cargo audit > "$STAGE/kestrel-v2/cargo-audit.txt" 2>&1 || true
-cargo deny check > "$STAGE/kestrel-v2/cargo-deny.txt" 2>&1 || true
-
-cat > "$STAGE/kestrel-v2/README-AUDIT.txt" <<'EOF'
-Kestrel v2.0.0 auditor package.
-
-Start with THREAT_MODEL.md and SPEC.md (wire format). The LoC budget is split:
-production <= 5000, tests <= 2000 (scripts/check_loc.sh).
-
-Verification performed while building this package:
-  cargo test --workspace --locked
-  cargo clippy --workspace --all-targets --locked -- -D warnings
-  cargo audit / cargo deny (outputs may be empty when tools are unavailable)
-  bash scripts/check_loc.sh
-
-End-to-end adversarial scenarios (require root and a disposable VM):
-  sudo bash scripts/combat_test.sh
-EOF
-
-tar -czf "$OUT" -C "$STAGE" kestrel-v2
-sha256sum "$OUT" > "$OUT.sha256"
-echo "audit package: $OUT"
-cat "$OUT.sha256"
+grep '^test .* \.\.\. ok$' "$logs/audit-package-test.log" | LC_ALL=C sort > "$pkg/tests.txt"
+cargo sbom --output-format cyclone_dx_json_1_6 | python3 -c '
+import json, sys
+bom = json.load(sys.stdin)
+bom.pop("serialNumber", None)
+bom["metadata"].pop("timestamp", None)
+def ordered(value):
+    if isinstance(value, dict):
+        return {k: ordered(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return sorted(map(ordered, value), key=lambda v: json.dumps(v, sort_keys=True))
+    return value
+json.dump(ordered(bom), sys.stdout, sort_keys=True, indent=2)' > "$pkg/sbom.cdx.json"
+tar -C "$stage" --sort=name --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w' \
+    --mtime="@${SOURCE_DATE_EPOCH:-0}" -czf "$out" "$name"
+sha256sum "$out" | tee "$out.sha256"

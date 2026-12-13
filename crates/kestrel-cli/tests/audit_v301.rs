@@ -26,8 +26,7 @@ fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
 
 #[test]
 fn assign_invalid_ip_rejected() {
-    let cid = 0xA5A5_1234_5678_9ABCu64;
-    let good6 = Ipv6Addr::new(0xfd00, 0x6b65, 0x7374, 0, 0, 0, 0, 2);
+    let (cid, good6) = (0xA5A5_1234_5678_9ABCu64, Ipv6Addr::new(0xfd00, 0x6b65, 0x7374, 0, 0, 0, 0, 2));
     for bad in [Ipv4Addr::UNSPECIFIED, Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(100, 100, 100, 200), Ipv4Addr::new(169, 254, 169, 254), Ipv4Addr::new(192, 168, 1, 5), Ipv4Addr::new(8, 8, 8, 8)] {
         assert!(!valid_tunnel_ip(bad), "accepted {bad}");
         let (mut client, mut server) = ok(session_pair());
@@ -44,8 +43,8 @@ fn rekey_frame_loss_survives() {
     let (cid, (mut client, mut server)) = (7, ok(session_pair()));
     let (frame, input) = ok(make_rekey_frame(&mut server, cid));
     // Attempt 1 is dropped on the wire; attempt 2 retransmits the same bytes.
-    let seq = u64::from_be_bytes(frame.get(11..19).and_then(|v| v.try_into().ok()).expect("seq"));
-    let got = ok(parse_rekey_frame(cid, seq, frame.get(19..).expect("ct"), &mut client));
+    let (h, ct) = kestrel_transport::frame_parts(&frame).expect("rekey frame");
+    let got = ok(parse_rekey_frame(cid, h.seq, ct, &mut client));
     assert_eq!(got, input);
 }
 
@@ -68,8 +67,7 @@ fn acl_cgnat_canary_blocked() {
 
 #[test]
 fn ipv4_options_spoof_rejected() {
-    let mut p = vec![0x46, 0, 0, 24, 0, 0, 0, 0, 64, 1, 0, 0];
-    p.extend_from_slice(&[10, 0, 0, 2, 10, 0, 0, 3, 169, 254, 169, 254]); // options, real src, real dst
+    let mut p = [0x46, 0, 0, 24, 0, 0, 0, 0, 64, 1, 0, 0, 10, 0, 0, 2, 10, 0, 0, 3, 169, 254, 169, 254]; // options, real src, real dst
     assert!(kestrel_tun::extract_addrs(&p).is_none());
     let acl = ok(build_allowed(&["0.0.0.0/0".into(), "::/0".into()], 7));
     for malformed in [p.as_slice(), &p[..19], &[0x60; 39], &[]] {
@@ -85,8 +83,7 @@ fn ipv4_options_spoof_rejected() {
 #[test]
 fn config_debug_does_not_leak_secrets() {
     let mut server: ServerConfig = ok(toml::from_str(include_str!("../../../server.toml.example")));
-    server.stealth_psk = "DEADBEEFDEADBEEF".into();
-    server.server_seed_hex = "CAFEBABECAFEBABE".into();
+    (server.stealth_psk, server.server_seed_hex) = ("DEADBEEFDEADBEEF".into(), "CAFEBABECAFEBABE".into());
     server.rotation_keys.push(RotationKeyConfig { seed_hex: "BADSEEDBADSEED".into(), valid_from: 0, valid_until: 1 });
     let d = format!("{server:?}");
     assert!(!d.contains("DEADBEEF"), "PSK leaked: {d}");
@@ -96,12 +93,10 @@ fn config_debug_does_not_leak_secrets() {
 
     let mut client = ok(kestrel_cli::ConnectionUri::parse(&ok(kestrel_cli::genkey("127.0.0.1", 58321, "cloudflare.com")).uri)).into_client_config("1.1.1.1:443");
     client.stealth_psk = "DEADBEEFDEADBEEF".into();
-    let d = format!("{client:?}");
-    assert!(!d.contains("DEADBEEF"), "PSK leaked: {d}");
+    assert!(!format!("{client:?}").contains("DEADBEEF"), "PSK leaked: {client:?}");
 
     let stealth = kestrel_stealth::StealthConfig { stealth_psk: [0xAB; 32], ..Default::default() };
-    let d = format!("{stealth:?}");
-    assert!(!d.contains("171"), "stealth PSK bytes leaked: {d}");
+    assert!(!format!("{stealth:?}").contains("171"), "stealth PSK bytes leaked: {stealth:?}");
 }
 
 #[test]

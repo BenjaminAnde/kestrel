@@ -1,15 +1,14 @@
-# rust:1.85 is too old for ml-kem 0.3 (MSRV 1.87); use 1.100 to keep the lockfile buildable.
-FROM rust:1.100-alpine AS builder
-RUN apk add --no-cache musl-dev openssl-dev pkgconfig
+FROM rust:1.100-alpine AS build
+RUN apk add --no-cache musl-dev
 WORKDIR /src
-COPY . .
-RUN cargo build --release --target x86_64-unknown-linux-musl -p kestrel-cli --bin kestreld \
-    && cp target/x86_64-unknown-linux-musl/release/kestreld /out/kestreld
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --release --locked -p kestrel-cli --bins --features blake3/pure
 
-FROM alpine:3.21
-RUN apk add --no-cache iproute2 nftables ca-certificates \
-    && mkdir -p /etc/kestrel
-COPY --from=builder /out/kestreld /usr/local/bin/kestreld
-# Run with: docker run --network host --cap-add NET_ADMIN \
-#   -v $(pwd)/server.toml:/etc/kestrel/server.toml:ro ghcr.io/benjaminande/kestrel:v3.0.0
-ENTRYPOINT ["/usr/local/bin/kestreld", "--config", "/etc/kestrel/server.toml"]
+FROM alpine:3.23 AS runtime
+RUN apk add --no-cache coreutils iproute2 nftables procps-ng \
+    && addgroup -S -g 10001 kestrel && adduser -S -D -H -G kestrel -u 10001 kestrel
+COPY --from=build /src/target/release/kestrel /src/target/release/kestreld /usr/local/bin/
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/kestrel"]
+CMD ["--help"]

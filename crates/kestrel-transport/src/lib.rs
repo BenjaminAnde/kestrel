@@ -780,6 +780,14 @@ pub struct PortHopper {
     schedule: Option<([u16; 2], [u8; 32])>,
     slot: u64,
 }
+fn udp_socket(bind: SocketAddr) -> std::io::Result<UdpSocket> {
+    let s = socket2::Socket::new(socket2::Domain::for_address(bind), socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    s.set_recv_buffer_size(SOCK_BUF)?;
+    s.set_send_buffer_size(SOCK_BUF)?;
+    s.bind(&bind.into())?;
+    s.set_nonblocking(true)?;
+    UdpSocket::from_std(s.into())
+}
 impl PortHopper {
     pub fn new(bind: SocketAddr, count: usize) -> Result<Self, TransportError> {
         if count == 0 || (bind.port() != 0 && count > usize::from(u16::MAX - bind.port()) + 1) {
@@ -787,14 +795,8 @@ impl PortHopper {
         }
         let mut socks = Vec::with_capacity(count);
         for i in 0..count {
-            let s = socket2::Socket::new(socket2::Domain::for_address(bind), socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
-            s.set_recv_buffer_size(SOCK_BUF)?;
-            s.set_send_buffer_size(SOCK_BUF)?;
             let port = if bind.port() == 0 { 0 } else { bind.port().checked_add(u16::try_from(i).map_err(|_| TransportError::Length)?).ok_or(TransportError::Length)? };
-            s.bind(&socket2::SockAddr::from(SocketAddr::new(bind.ip(), port)))?;
-            s.set_nonblocking(true)?;
-            let std: std::net::UdpSocket = s.into();
-            socks.push(Arc::new(RwLock::new(Arc::new(UdpSocket::from_std(std)?))));
+            socks.push(Arc::new(RwLock::new(Arc::new(udp_socket(SocketAddr::new(bind.ip(), port))?))));
         }
         Ok(Self { socks, active: 0, last_hop: Instant::now(), baseline: Duration::from_millis(50), schedule: None, slot: 0 })
     }
@@ -1105,27 +1107,10 @@ impl ClientTransport {
         let old_port = self.hopper.load(0).and_then(|s| s.local_addr().ok()).map(|a| a.port());
         let bind = SocketAddr::new(if self.server_udp.is_ipv6() { std::net::Ipv6Addr::UNSPECIFIED.into() } else { std::net::Ipv4Addr::UNSPECIFIED.into() }, 0);
         for _ in 0..8 {
-            let raw = match socket2::Socket::new(socket2::Domain::for_address(bind), socket2::Type::DGRAM, Some(socket2::Protocol::UDP)) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            let _ = raw.set_recv_buffer_size(SOCK_BUF);
-            let _ = raw.set_send_buffer_size(SOCK_BUF);
-            if raw.bind(&socket2::SockAddr::from(bind)).is_err() || raw.set_nonblocking(true).is_err() {
-                continue;
-            }
-            let new = match UdpSocket::from_std(raw.into()) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            let new_port = match new.local_addr() {
-                Ok(a) => a.port(),
-                Err(_) => continue,
-            };
-            if old_port == Some(new_port) {
-                continue;
-            }
-            if self.hopper.store(0, new) {
+            if let Ok(new) = udp_socket(bind)
+                && new.local_addr().is_ok_and(|a| old_port != Some(a.port()))
+                && self.hopper.store(0, new)
+            {
                 return;
             }
         }
@@ -1591,16 +1576,10 @@ fn remove_hints(index: &mut HashMap<[u8; KEY_HINT_LEN], Vec<u64>>, cid: u64, hin
 
 impl ServerTransport {
     pub fn new(bind: SocketAddr) -> Result<Self, TransportError> {
-        let s = socket2::Socket::new(socket2::Domain::for_address(bind), socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
-        s.set_recv_buffer_size(SOCK_BUF)?;
-        s.set_send_buffer_size(SOCK_BUF)?;
-        s.bind(&socket2::SockAddr::from(bind))?;
-        s.set_nonblocking(true)?;
-        let std: std::net::UdpSocket = s.into();
         Ok(Self {
             peers: Arc::new(RwLock::new(HashMap::new())),
             key_index: RwLock::new(HashMap::new()),
-            socket: Arc::new(UdpSocket::from_std(std)?),
+            socket: Arc::new(udp_socket(bind)?),
             totals: Traffic::default(),
             controls: Mutex::new(Vec::new()),
         })
@@ -2550,25 +2529,13 @@ mod tests {
 
     #[test]
     fn property_10k_mutated_packets() {
-        let mut dec = FecDecoder::default();
-        let mut state = 0xD1B54A32D192ED03u64;
-        fn random(state: &mut u64) -> u64 {
-            *state ^= *state << 13;
-            *state ^= *state >> 7;
-            *state ^= *state << 17;
-            *state
-        }
+        let (mut dec, mut rng) = (FecDecoder::default(), fastrand::Rng::with_seed(0xD1B54A32D192ED03));
         for i in 0..10_000u64 {
-            let v: Vec<u8> = (0..(random(&mut state) as usize) % 2048).map(|_| random(&mut state) as u8).collect();
+            let v: Vec<u8> = (0..rng.usize(..2048)).map(|_| rng.u8(..)).collect();
             let _ = parse_header(&v);
             let _ = ServerTransport::is_probe(&v, &[0u8; 32]);
             let _ = dec.on_data(i, &v);
-            let mut lens = [0u16; FEC_GROUP];
-            for l in lens.iter_mut() {
-                *l = (state & 0xFFFF) as u16;
-                state >>= 1;
-            }
-            let _ = dec.on_fec(i, lens, &v);
+            let _ = dec.on_fec(i, std::array::from_fn(|_| rng.u16(..)), &v);
             let _ = kestrel_tun::extract_addrs(&v);
             if i % 512 == 0 {
                 dec.prune(i.saturating_sub(512));
