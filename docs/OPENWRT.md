@@ -1,4 +1,4 @@
-# OpenWrt deployment for Kestrel v3.2.5
+# OpenWrt deployment for Kestrel v3.2.6
 
 Build on a Linux workstation with Rustup, GNU tar, binutils (`readelf`),
 `sha256sum` and the toolchain pinned in `rust-toolchain.toml`. Check the router
@@ -38,11 +38,11 @@ The script builds `std` and `panic_unwind` from source. The custom target in
 `target/openwrt/` enables 64-bit atomic operations for counters and the network
 stack through GCC's `libatomic.a`. GCC's `libgcc_eh.a` supplies the unwind ABI.
 Use the matching SDK and test under load on the intended router. The
-[verification record](VERIFICATION_V325.md) describes the QEMU smoke tests.
+[verification record](VERIFICATION.md#v325) describes the QEMU smoke tests.
 
 The script builds both executables with `--locked` and portable BLAKE3,
 rejects ELF interpreters and dynamic library dependencies, and prints the
-SHA-256 of `target/kestrel-v3.2.5-openwrt-<target>.tar.gz`. A custom
+SHA-256 of `target/kestrel-v3.2.6-openwrt-<target>.tar.gz`. A custom
 `CARGO_TARGET_DIR` changes the output directory. This is a tar installation,
 so the package manager does not track the files.
 
@@ -54,7 +54,7 @@ router's SHA-256 with the build output before extraction.
 
 ```bash
 chmod 600 client.toml
-scp target/kestrel-v3.2.5-openwrt-aarch64-unknown-linux-musl.tar.gz root@router:/tmp/kestrel.tar.gz
+scp target/kestrel-v3.2.6-openwrt-aarch64-unknown-linux-musl.tar.gz root@router:/tmp/kestrel.tar.gz
 scp client.toml root@router:/tmp/kestrel-client.toml
 ssh root@router
 sha256sum /tmp/kestrel.tar.gz

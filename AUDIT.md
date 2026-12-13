@@ -1,248 +1,264 @@
-# Kestrel v3.1.0 — code review и проверка корректности
+# Kestrel v3.2.6 — единый аудит и вердикт выпуска
 
-Дата итоговой проверки: **2026-12-13**. Релиз сохраняет **Wire v3**.
-Этот отчёт ранее назывался `AUDIT_v304.md`; идентификаторы `V304-*`
-сохранены для сопоставления с коммитами и регрессионными тестами.
+> Сводный документ для релиза **v3.2.6 / Wire v4**. Он объединяет release/QA
+> review, crypto/system review и краткую историю проверок v3.0.1 и v3.1.0.
+> Статусы и метрики относятся к текущему рабочему дереву; исходники Rust в
+> рамках уборки не менялись.
 
-| Итоговая метрика v3.1.0 | Результат |
+## 1. Паспорт релиза и вердикт
+
+### 1.1. Паспорт
+
+| Поле | Значение |
 |---|---|
-| Production Rust LoC | **5161 / 5200** — резерв 39 строк |
-| Test Rust LoC | **2247 / 2250** — резерв 3 строки |
-| Workspace tests | **94 passed, 0 failed, 0 ignored** |
-| Combat QA в netns/veth | **FAIL_COUNT=0**, exit 0 |
-| Подтверждённые P0/P1 V304 | Все семь закрыты |
+| Релиз | `v3.2.6`, Wire v4 |
+| Версия workspace | `3.2.6`, edition 2024, Rust 1.100.0 |
+| Совместимость | v3.2.0–v3.2.5 в обеих ролях; Wire v3 (`v3.1.x`) требует обновления обоих концов |
+| Production Rust LoC | **5178 / 5200** |
+| Test Rust LoC + fuzz | **2250 / 2250** |
+| Тесты workspace | **115 / 115**, ошибок нет |
+| Fuzz targets | 11, все цели компилируются |
+| `WIRE_VERSION` | 4; сохранены 13 меток `Kestrel-v4/*` |
+| `unsafe` в коде проекта | 0; действует `#![forbid(unsafe_code)]` |
+| Production convenience panics | 0 `.unwrap()`, `.expect()`, `todo!()`, `unimplemented!()` |
+| Решение | **GO для проверенного Linux/netns сценария; готово к подготовке commit/push** |
 
-Проект прошёл **четыре аудита с использованием ИИ**; независимого аудита
-человеком не было. Итоговые команды и результаты приведены в
-[финальной проверке](#итоговая-проверка-v310--2026-12-13).
-Предыдущие отчёты: [2026-12-11](docs/audits/AUDIT.md) и
-[2026-12-10](docs/audits/AUDIT2026.md). Оставшиеся ограничения перечислены
-в [TECH_DEBT.md](docs/TECH_DEBT.md), планы — в [ROADMAP.md](ROADMAP.md).
+### 1.2. Сводная матрица
 
-## История проверки и промежуточные снимки
+| Группа | Количество | Состояние в v3.2.6 |
+|---|---:|---|
+| CRITICAL | 0 | Не обнаружено в текущем срезе |
+| HIGH-01 | 1 | Исправлено ограничением admission и фазированным maintenance |
+| MED-01…05 | 5 | Исправлены; подтверждены тестами и проверкой кода |
+| LOW-01…10 | 10 | 8 исправлены; `LOW-01` и `LOW-08` намеренно отложены в Wire v5 |
+| MEDIUM-01…04 | 4 | Исправлены в скриптах, CI и QA |
+| LOW-01…06 (сборка/QA) | 6 | Исправлены или закрыты документированием |
+| INFO-01…06 | 6 | Учтены в документации, шаблонах и упаковке |
 
-Следующие разделы сохраняют исходные версии, измерения и неуспешные прогоны
-как историю исправлений; они не заменяют итоговые метрики v3.1.0 выше.
-База: `361d20c698faec08bc0045e874860823ff1b8d20`, ветка `main`,
-рабочая копия `/home/thomas/kestrel` (на момент проверки — v3.0.3).
-Пути `/tmp/...` ниже — локальные артефакты исходной проверки, не файлы
-репозитория и не общедоступные свидетельства.
+**Вердикт.** Wire v4 не менялся: формула начального stealth-тега сохранена
+для совместимости, а `ek_id` связывается полным transcript hash. Локальный
+приёмочный прогон дал `FAIL_COUNT=0`, 115 тестов и значения LoC выше. Не следует
+выдавать этот результат за независимый human-аудит или WAN/DPI-кампанию: такие
+ограничения перечислены в [`docs/VERIFICATION.md`](docs/VERIFICATION.md) и
+[`docs/TECH_DEBT.md`](docs/TECH_DEBT.md).
 
-## Область проверки
+## 2. Карта связей, сборки и доверия
 
-Инвентаризация `git ls-files`: 60 tracked-файлов. Прочитаны Rust-модули,
-интеграционные тесты, manifests, lockfile, семь fuzz targets, scripts, deploy,
-CI и документация. Утверждения старых отчётов проверяются по текущему коду.
-Исходные незакоммиченные регрессии сохранены в
-`/tmp/opencode/kestrel-initial.patch`; прежний черновик этого отчёта сохранён
-в `/tmp/opencode/kestrel-original-audit-v304.md`.
+### 2.1. Граф сборки
 
-## Измеренный baseline
+Прямые зависимости workspace и отдельного fuzz workspace:
 
-Release-бинарники базы скопированы до production-правок в
-`/tmp/opencode/kestrel-baseline/`. Полный combat с этими бинарниками:
-`03:33:59–03:39:28`, `FAIL_COUNT=3`:
+```mermaid
+flowchart LR
+    CLI["kestrel-cli: kestrel / kestreld / proxy"] --> T[kestrel-transport]
+    CLI --> U[kestrel-tun]
+    CLI --> S[kestrel-stealth]
+    CLI --> K[kestrel-crypto]
+    T --> S
+    T --> K
+    S --> K
+    U --> K
+    T -. test-support .-> U
+    F["fuzz workspace"] --> T
+    F --> S
+    F --> K
+    F --> U
+```
 
-| Проверка | Наблюдение |
-|---|---|
-| `FEC_RECOVERY` | 200 pings, 18 ответов, 91% потерь при netem 12% |
-| `SLOWLORIS` | Ping существующего туннеля не прошёл |
-| `MULTI_CLIENT1_PING` | Первый клиент не получил ответы; второй прошёл |
-| IPv4/IPv6 до блокировки, на TCP и после снятия блокировки | Прошли; задержки IPv6 доходили до 4,6 с |
-| ACL canaries, keepalive, SIGTERM rollback | Прошли |
+Основной workspace исключает `fuzz/`; у fuzz есть собственный `Cargo.toml` и
+`Cargo.lock`. CI форматирует и компилирует оба графа с `--locked`. Пакет аудита
+собирается [`scripts/create_audit_package.sh`](scripts/create_audit_package.sh)
+и содержит исходники, lock-файлы, документацию, проверки и нормализованный SBOM.
 
-Лог: `/tmp/opencode/kestrel-baseline/combat.log`; диагностика сохранена в
-`/tmp/opencode/kestrel-baseline/diagnostics/`. Эти три падения не доказывают
-три независимых корня. Успешный ping после снятия блокировки также не
-доказывает завершение TCP→UDP failback.
+### 2.2. Data plane
 
-Исходный LoC без новых регрессий: `5131 prod / 2239 test`.
-Три входные регрессии увеличивали тестовый объём до `2265`, выше потолка 2250.
-Дедупликация setup пяти TCP-тестов сохраняет проверки и освобождает бюджет.
+```text
+TUN / SOCKS5 / HTTP CONNECT
+  -> OsTun::recv_packet или proxy::Network::recv
+  -> valid_packet_in -> extract_addrs -> AllowedIps::route_out
+  -> ClientTransport::send
+       -> Session::seal (directional AEAD, replay-safe sequence)
+       -> masked UDP header -> key_hint -> FecEncoder -> pacer -> UDP
+  -> ServerTransport::receive_datagram
+       -> key lookup -> unmask -> AEAD/FEC -> AllowedIps::allows_in
+       -> OsTun::send_packet или userspace TCP/IP stack
+```
 
-## Подтверждённые bugs
+Серверный UDP-приём использует восемь буферов по 2048 байт, отбрасывает
+`MSG_TRUNC`, ограничивает один FEC-декодер 16 группами и 256 KiB полезных
+буферов. TCP fallback использует TLS-shaped records, bounded reader и отдельную
+эпоху; TCP и UDP не делят необработанные буферы.
 
-| ID | Корень и ожидаемое поведение | Регрессионный тест | Статус |
+### 2.3. Control и state plane
+
+```text
+TCP listener -> StealthServer::handle
+  -> bounded ClientHello -> PSK tag / replay filter / quotas
+  -> X25519 + ML-KEM -> transcript confirmation -> assign frame
+  -> Server::register -> IpPool + AllowedIps + transport peer
+
+UDP/TCP data -> Session (check -> AEAD -> commit)
+  -> rekey 0x52 / authenticated ACK 0x09 -> current + grace epoch
+  -> migration 0x4D -> old-master proof -> owner/lease transfer
+  -> maintenance/reap -> bounded polling and stale cleanup
+```
+
+Клиентские состояния: `Config → Handshake → Assigned → UDP_ACTIVE`, переход в
+`TCP_FALLBACK` при деградации UDP, возврат через authenticated Pong, затем
+`Reconnect` или `Stopping`. Реконнект является отдельным retry-состоянием и не
+останавливает обработку forwarding, probes и signals.
+
+### 2.4. Границы доверия
+
+| Граница | Защита | Остаток |
+|---|---|---|
+| Сеть → TCP parser | лимит записи, таймаут, bounded fallback, PSK-tag до decapsulation | длины, timing и endpoint видимы пассивному наблюдателю |
+| UDP header → peer | `key_hint`, masking, replay check, AEAD | стабильный 8-байтовый hint коррелирует эпоху |
+| Plaintext → TUN | `extract_addrs`, `AllowedIps`, forbidden destinations | extension headers намеренно fail-closed; общая PSK-модель остаётся риском |
+| Config/URI → процесс | `0600`, non-symlink, `O_NOFOLLOW`, descriptor check, redacted Debug | parent directories должны быть защищены оператором |
+| Process → OS | RouteGuard, nft kill-switch, sysctl/DNS rollback, systemd cleanup | SIGKILL/OOM требует внешнего cleanup hook |
+| Artifact → recipient | lock-файлы, SHA-256, cosign, SBOM, target-specific provenance | публикация и независимая проверка остаются действиями владельца релиза |
+
+## 3. Единый реестр находок
+
+Статус каждой строки выражен явно. Одинаковые номера `LOW-*` в двух исходных
+аудитах помечены областью (`crypto/system` и `build/QA`), чтобы не терять
+источник и не объединять разные дефекты.
+
+### 3.1. Crypto/system audit
+
+| ID | Находка | Статус v3.2.6 | Файл или доказательство |
 |---|---|---|---|
-| V304-UDP | Успешный UDP send устанавливал паузу 3 с перед следующим пакетом. Активный UDP должен отправлять следующий пакет без backoff. | `active_udp_second_send_is_prompt`: timeout 500 мс и получение обоих пакетов сервером | Закрыт `aa042d9`; отдельный combat `FAIL_COUNT=0` |
-| V304-TLS | `unwrap_app_data` читал TLS version `1..3` как длину записи; MTU-кадр 1340 байт отвергался. Длина находится в `3..5`. | `app_data_roundtrip_preserves_mtu_frame`: 0, 768, 769, 770, 1340, 1379, 1400 байт и усечённые записи | Закрыт `d73e018`; полный набор прошёл |
-| V304-PONG | Production `build_probe_reply` возвращал Pong без 8-байтного hint; helper `reply_probe` добавлял его отдельно. Оба пути должны выдавать один полный datagram. | `production_probe_reply_includes_key_hint`: прямой вызов builder, hint и AEAD; `two_clients_isolation_and_full_failback` сохранён | Закрыт `7a212ea`; полный набор прошёл; combat выявил открытый failback-путь |
-| V304-OWNER | Migration переносит assigned owner с UDP cid на TCP cid. TCP reader cleanup удаляет writer, но не возвращает IPv4/IPv6 owner сохранённой UDP-сессии. | `failback_completes_without_failover_cycle`: production TCP reader, прямой builder Pong, IPv4/IPv6, второй клиент, новый UDP-порт, stale cleanup | Закрыт `a5f3a88`; целевой тест и полный набор прошли; combat `FAIL_COUNT=4`, UDP failback IPv4/IPv6 прошёл |
-| V304-FEC | Uplink parity уходит до восьмого data; `on_data` не запускает recovery после ранней parity. Receive-код при таком recovery подменил бы текущий пакет восстановленным. | `fec_reorder_and_burst_loss` падает до фикса; оба существующих FEC-теста расширены: каждая потеря, обе стороны, early/late parity, доставка всех plaintext и неверный recovery AEAD | Закрыт `4ec7527`; целевые тесты и полный набор прошли; combat `FAIL_COUNT=3`, FEC stage остаётся FAIL до QualityMonitor |
-| V304-QUALITY | `degraded` считает sent/recv до завершения FEC-группы; первая незавершённая отправка уже даёт 100% loss. | `failover_not_triggered_by_fec_recoverable_loss`: две группы, пропуск data, задержанная parity и граница окна; проверки blackhole/local block сохранены | Закрыт `cc2ca0a`; целевой тест и полный набор прошли; combat `FAIL_COUNT=1`, фактический FEC loss 5.5%, ложный FAIL parser |
-| V304-LOSS-PARSER | Integer-only sed теряет дробные проценты и подставляет 100. | `bash scripts/test_combat_loss.sh`: целые, дробные, отсутствующие/неверные значения, последний summary и строгий порог | Закрыт `a9220d3`; целевой тест и полный набор прошли; итоговый release combat приведён ниже |
+| `HIGH-01` | Агрегатное исчерпание памяти/CPU валидированным клиентом | **ИСПРАВЛЕНО в v3.2.6** | `crates/kestrel-cli/src/bin/kestreld.rs`, `crates/kestrel-transport/src/lib.rs`: лимит 1024 записей до выделения и 8 фаз maintenance |
+| `MED-01` | Три replay подряд вызывали reconnect | **ИСПРАВЛЕНО в v3.2.6** | `crates/kestrel-cli/src/bin/kestrel.rs`: Replay не входит в AEAD retry counter |
+| `MED-02` | Истёкшая old-эпоха оставляла pending rekey | **ИСПРАВЛЕНО в v3.2.6** | `crates/kestrel-transport/src/lib.rs`: pending очищается после grace; новый rekey возможен |
+| `MED-03` | Производные ключи и PQ-временные буферы не очищались явно | **ИСПРАВЛЕНО в v3.2.6** | `crates/kestrel-crypto/src/lib.rs`: zeroizing session builder, KDF и ML-KEM buffers |
+| `MED-04` | PSK клиента оставался в `ClientConfig` после drop | **ИСПРАВЛЕНО в v3.2.6** | `crates/kestrel-cli/src/lib.rs`: cleanup PSK и redacted Debug |
+| `MED-05` | `reconnect().await` блокировал select/forwarding | **ИСПРАВЛЕНО в v3.2.6** | `crates/kestrel-cli/src/bin/kestrel.rs`: retry/backoff обслуживается как отдельное состояние |
+| `LOW-01` | `ek_id` не включён в начальный Wire v4 stealth-tag | **ОТЛОЖЕНО в Wire v5** | `crates/kestrel-stealth/src/lib.rs`; v4 formula сохранена для v3.2.0–v3.2.5, план в `docs/TECH_DEBT.md` |
+| `LOW-02` | Data flags не должны приниматься как неаутентифицированный вариант | **ИСПРАВЛЕНО в v3.2.6** | `crates/kestrel-transport/src/lib.rs`: recovery получает `flags: 0`, nonzero data flags дают `Format` |
+| `LOW-03` | Replay TCP control закрывал peer | **ИСПРАВЛЕНО в v3.2.6** | `crates/kestrel-cli/src/bin/kestreld.rs`: replay-control non-fatal |
+| `LOW-04` | Окно mode socket и проверка только UID | **ИСПРАВЛЕНО в v3.2.6** | `crates/kestrel-cli/src/bin/kestreld.rs`: mode до публикации, UID+GID peer credentials |
+| `LOW-05` | TOCTOU между проверкой и чтением конфига | **ИСПРАВЛЕНО в v3.2.6** | `crates/kestrel-cli/src/lib.rs`: `O_NOFOLLOW`, metadata открытого descriptor и чтение из него |
+| `LOW-06` | IPv6 extension headers и IPv4-compatible destination обходили ACL | **ИСПРАВЛЕНО в v3.2.6** | `crates/kestrel-tun/src/lib.rs`, `crates/kestrel-cli/src/lib.rs`: whitelist `next_header` `6 | 17 | 58`, `to_ipv4()` для ACL |
+| `LOW-07` | Внешний proxy bind и UDP ASSOCIATE без достаточной привязки | **ИСПРАВЛЕНО в v3.2.6** | `crates/kestrel-cli/src/proxy.rs`: loopback default, explicit `KESTREL_PROXY_EXTERNAL=1`, peer IP/port pin |
+| `LOW-08` | Открытый стабильный `key_hint` коррелирует сессию | **ОТЛОЖЕНО в Wire v5** | `crates/kestrel-transport/src/lib.rs`; новый lookup/ephemeral hint требует версии провода |
+| `LOW-09` | PSK до валидации мог попасть в `sed`-подстановку URI | **ИСПРАВЛЕНО в v3.2.6** | `scripts/install.sh`: hex validation до replacement |
+| `LOW-10` | `adopt()` мог терять временный IP TCP link | **ИСПРАВЛЕНО в v3.2.6** | `crates/kestrel-cli/src/bin/kestreld.rs`: owner transfer, lease release и pool accounting |
 
-## Сверка прежних ID
+Положительные свойства этого аудита: transcript binding, directional AEAD/FEC,
+`check → AEAD → commit`, bounded relay, replay window, отсутствие собственного
+`unsafe`, redacted secrets, signed installer, SBOM/provenance и документированный
+shared-PSK residual.
 
-| ID | Фактическое состояние базы |
+### 3.2. Build/QA audit
+
+| ID | Находка | Статус v3.2.6 | Файл или доказательство |
+|---|---|---|---|
+| `MEDIUM-01` | Один `recv()` мог получить неполный SOCKS5 reply | **ИСПРАВЛЕНО в v3.2.6** | `scripts/test_proxy.py`: дочитывание до полного размера с общим deadline, EOF и timeout |
+| `MEDIUM-02` | Две архитектуры перезаписывали provenance | **ИСПРАВЛЕНО в v3.2.6** | `.github/workflows/release.yml`: `<artifact>.provenance.json`, четыре subjects и SHA-256 |
+| `MEDIUM-03` | Тест status был привязан к literal версии | **ИСПРАВЛЕНО в v3.2.6** | `crates/kestrel-cli/src/bin/kestreld.rs`: `env!("CARGO_PKG_VERSION")`; оба binary имеют `--version` |
+| `MEDIUM-04` | `child.kill()` обрывал LLVM profile клиента | **ИСПРАВЛЕНО в v3.2.6** | `crates/kestrel-cli/tests/proxy.rs`: SIGTERM и успешный `wait()` |
+| `LOW-01` (QA) | `KESTREL_MBPS` не задаёт client pacing | **ИСПРАВЛЕНО в v3.2.6** | `README.md`, `server.toml.example`, `scripts/install.sh`: legacy server field явно описан |
+| `LOW-02` (QA) | Отдельный fuzz workspace расходился с fmt и budget | **ИСПРАВЛЕНО в v3.2.6** | `fuzz/`, `CONTRIBUTING.md`, workflow: отдельный fmt и общий test budget |
+| `LOW-03` (QA) | Lock-файлы имели разные версии общих зависимостей | **ИСПРАВЛЕНО в v3.2.6** | `Cargo.lock`, `fuzz/Cargo.lock`: согласованные Linux package versions |
+| `LOW-04` (QA) | `test_netns.sh` удалял namespace раньше ручной команды | **ИСПРАВЛЕНО в v3.2.6** | `scripts/test_netns.sh`: команда выполняется внутри lifetime namespace |
+| `LOW-05` (QA) | `MULTI_ASSIGN` парсил старый формат лога | **ИСПРАВЛЕНО в v3.2.6** | `scripts/combat_test.sh`: IPv4 берётся из `ip -j -4 addr` второго TUN |
+| `LOW-06` (QA) | Audit package был неполным и ссылался на exact commit неверно | **ИСПРАВЛЕНО в v3.2.6** | `scripts/create_audit_package.sh`, `.github/workflows/release.yml`: полный tracked source set и commit links |
+| `INFO-01` | Feature-gated test support не был описан в split accounting | **ИСПРАВЛЕНО в v3.2.6** | `CONTRIBUTING.md`: зафиксирована граница первого `#[cfg(test)]` |
+| `INFO-02` | Binary version нельзя было получить без config | **ИСПРАВЛЕНО в v3.2.6** | `crates/kestrel-cli/src/bin/kestrel.rs`, `kestreld.rs`: `#[command(version)]` |
+| `INFO-03` | Generated и packaged systemd units отличались | **ИСПРАВЛЕНО в v3.2.6** | `scripts/install.sh`, `deploy/kestreld.service`: согласованы `ExecStartPre` и `KillSignal` |
+| `INFO-04` | Inventory package не включал служебные исходные файлы | **ИСПРАВЛЕНО в v3.2.6** | `scripts/create_audit_package.sh`: `.gitignore`, `.tokei.toml`, audit и verification docs |
+| `INFO-05` | SBOM root name зависел от каталога checkout | **ИСПРАВЛЕНО в v3.2.6** | `scripts/create_audit_package.sh`: нормализованное имя компонента `kestrel` |
+| `INFO-06` | Issue/PR templates содержали устаревшие бюджеты | **ИСПРАВЛЕНО в v3.2.6** | `.github/ISSUE_TEMPLATE/feature_request.yml`, `.github/PULL_REQUEST_TEMPLATE.md`, `CONTRIBUTING.md` |
+
+## 4. Жизненный цикл, Wire v4 и асинхронность
+
+### 4.1. Клиент/сервер
+
+| Фаза | Клиент | Сервер |
+|---|---|---|
+| Handshake | ClientHello, confirm, ServerHello, assign, создание transport | bounded listener, PSK/replay/quota, decapsulation, регистрация peer |
+| Assigned | TUN/proxy, ACL, UDP send/receive, probes | UDP batch, FEC, ACL и outbound к TUN |
+| Failover | quality monitor → TCP handshake → migration proof | проверка old-master proof, owner/lease transfer, TCP reader |
+| Rekey | `0x52`, retries, ACK, current/grace epochs | symmetric control, hint index, expiry pending state |
+| Reconnect | backoff в отдельном retry state, новая assignment | старый peer/lease cleanup и новый CID |
+| Stop | SIGINT/SIGTERM, RouteGuard/drop, cleanup hook | socket unlink, forwarding/nft cleanup, stale peer reap |
+
+### 4.2. Симметрия Wire v4
+
+| Параметр | Отправитель | Получатель | Итог |
+|---|---|---|---|
+| Directional keys/salts | `initiator=true/false` | зеркальная роль | PASS |
+| Nonce/sequence | `Session::seal` | replay check → open → commit | PASS |
+| UDP hint/header | old/current epoch lookup | unmask и candidate collision handling | PASS; `LOW-08` — Wire v5 |
+| Data AAD | `flags=0`, CID, sequence | восстановленный header с `flags=0` | PASS; nonzero flags reject |
+| FEC | 8 data + parity, directional key | `on_data`/`on_fec`, recovered sequence | PASS в обеих ролях |
+| Migration | new-session AEAD + old-master proof | constant-time proof и ownership | PASS |
+| Rekey | `0x52` + authenticated `0x09` | retry/overlap/current+grace | PASS; total loss может потребовать reconnect |
+
+### 4.3. Асинхронность и владение
+
+- write locks peer registry освобождаются перед AEAD и I/O;
+- `OsTun` reader/writer разделены, TCP writer сериализуется отдельным mutex;
+- blocking `ip`/`nft`/`sysctl`/`resolvectl` выполняются через `spawn_blocking` и
+  GNU `timeout`;
+- reconnect/backoff, probes, forwarding и signal futures не блокируют друг друга;
+- FEC и TCP record buffers имеют bounded ownership, а старые epochs и секреты
+  очищаются при переходе или drop.
+
+## 5. Инструментальный анализ
+
+| Инструмент | Результат v3.2.6 |
 |---|---|
-| CRIT-01 | AAD `new_cid || seq`, old cid читается из plaintext. Регрессия `migration_with_distinct_cids_works` сохранена. Проверка владения старой сессией по source IP остаётся слабой за общим NAT. |
-| CRIT-02 | `resync_allowed` вызывается в начале клиентского цикла; утверждение прежнего черновика об отсутствии resync неверно. Серверный owner при failback — отдельный V304-OWNER. |
-| CRIT-03 | Бюджет Bloom 2048 вставок/45 с и penalty реализованы; `bloom_budget_prevents_saturation` сохранён. Общий PSK и глобальный бюджет остаются ограничением. |
-| HIGH-04 | Подтверждение FEC-группы выполняется после AEAD recovery; `server_fec_recovers_one_lost_packet` сохранён. Ordering и доставка позднего data требуют V304-FEC. |
-| HIGH-05 | TCP rekey отложен до UDP; regression `rekey_in_tcp_is_deferred` сохранена. Полного TCP rekey нет. |
-| HIGH-06 | Debug конфигураций редактирует секреты; соответствующая регрессия сохранена. |
-| HIGH-07 | На базе installer default соответствовал v3.0.3; итоговый default — v3.1.0, версия сверяется в CI. |
-| MED-08 | Hint reindex реализован; `server_rekey_reindex_hint` сохранён. |
-| OPT-X22 / HIGH-01 | Оба `die()` вызывают `run_panic_undo()`. Повторный фикс не требуется. |
-
-## Что НЕ подтвердилось
-
-- `resync_allowed` уже вызывается в начале каждой итерации клиентского цикла;
-  его отсутствие после reconnect кодом не подтверждается.
-- Оба `die()` вызывают `run_panic_undo()` перед `process::exit`.
-- Idle TCP сам по себе не порождает `TcpDisconnected`: живой fallback остаётся
-  активным до Pong, ошибки записи или закрытия TCP reader. Проверки
-  `idle_tcp_fallback_does_not_emit_disconnect` и
-  `udp_eperm_does_not_reconnect_while_tcp_alive` сохранены.
-- На baseline падения `SLOWLORIS` и `MULTI_CLIENT1_PING` не были изолированы от
-  предшествующей деградации FEC. После QualityMonitor оба этапа прошли;
-  финальный release-прогон оценивается отдельно по назначенному критерию.
-
-## Ход исправлений
-
-Owner/cid alias сохранён отдельным коммитом; затем завершены late-data FEC recovery
-с доставкой обоих пакетов и AEAD до `confirm` и QualityMonitor с окном
-восстановления FEC. Setup компактизирован без удаления assertions. Для релиза
-v3.1.0 пользователь назначил один итоговый combat-прогон с критерием
-`FAIL_COUNT=0` или `1`; три последовательных прогона не входят в эту проверку.
-
-Выполнена отдельная компакция handshake setup двух transport-тестов:
-`2250 → 2208 test LoC` (−42). Все 10 assertions двух тестов сохранены;
-общий setup читает ClientHello полностью до разбора.
-Оба целевых теста и полный обязательный набор прошли; результаты в
-`/tmp/opencode/kestrel-v304-compact-final/`. Combat компакции завершён отдельно:
-пять наблюдаемых ping FAIL, FATAL стабилизации, финального FAIL_COUNT нет.
-Лог и diagnostics: `/tmp/opencode/kestrel-v304-compact/`.
-
-## Проверки и ограничения результата
-
-Для отдельного снимка V304-UDP выполнены workspace/all-targets tests, clippy с
-`-D warnings`, fmt, LoC и release build: все прошли, LoC `5131 / 2231`.
-Fuzz `--locked` также прошёл после копирования существующего игнорируемого
-`fuzz/Cargo.lock` в снимок. Lockfile не изменён.
-Отдельная UDP-регрессия прошла за 20 мс. Combat на копии соответствующих
-release-бинарников завершён `03:40:00–03:44:56`: `FAIL_COUNT=0`. FEC,
-SLOWLORIS и оба клиента прошли. Production Pong ещё не исправлен в этом
-снимке: прохождение FEC ping stage может использовать TCP и не доказывает
-корректность XOR-FEC на UDP.
-
-**FAIL_COUNT=0 на aa042d9 достигнут без production Pong; клиент мог оставаться
-на TCP; FEC-путь этим прогоном НЕ подтверждён.**
-
-После рабочих исправлений V304-TLS/V304-PONG полный workspace suite,
-clippy, fmt, fuzz и release build прошли. Последний LoC — `5131 / 2250`.
-Результаты отдельных combat приведены ниже; счётчик сам по себе не доказывает
-работу UDP FEC.
-
-Отдельный TLS-снимок относительно `aa042d9` прошёл целевой тест и полный набор:
-workspace/all-targets tests, clippy, fmt, LoC `5131 / 2240`, fuzz `--locked`,
-release build. Результаты: `/tmp/opencode/kestrel-v304-tls-final/`.
-Combat «TLS без Pong» (`d73e018`) завершён `03:49:44–03:54:41`:
-`FAIL_COUNT=0`; лог, release-бинарники и diagnostics сохранены в
-`/tmp/opencode/kestrel-v304-tls/`. FEC-путь этим прогоном НЕ подтверждён.
-
-Отдельный Pong-снимок прошёл прямую регрессию и полный набор:
-workspace/all-targets tests, clippy, fmt, LoC `5131 / 2250`, fuzz `--locked`,
-release build. Логи: `/tmp/opencode/kestrel-v304-pong-final/`.
-Combat с Pong сравнивается с TLS-снимком; возможный рост анализируется как
-ожидаемое включение ранее не покрытого пути (`/tmp/combat-analysis.md`).
-
-Pong combat `03:55:37–04:02:03` остановился до итогового FAIL_COUNT:
-пять наблюдаемых ping FAIL и FATAL стабилизации туннеля. Client log содержит
-повторные успешные Pong/failback, server log — новые cid и назначения.
-Это ожидаемое включение ранее не покрытого пути; Pong сохраняется.
-Лог и diagnostics: `/tmp/opencode/kestrel-v304-pong/`. FEC/slowloris/multi
-stages не выполнены. Компакция `2e17d3c` `04:02:45–04:09:12` дала тот же
-незавершённый результат.
-
-Owner-регрессия проходит через production reader и прямой `build_probe_reply`,
-без нового failover/reconnect после Pong. Проверяются IPv4/IPv6, сохранённый UDP
-cid, освобождение временного TCP IP, второй клиент, stale cleanup и новый
-UDP-порт. Начальная AEAD-ошибка относится к тестовой обработке оставшихся probe
-через data receive; rekey не выполнялся. Owner-снимок прошёл полный набор при
-`5156 prod / 2248 test`; логи: `/tmp/opencode/kestrel-v304-owner-final/`.
-Та же регрессия с прежним удалением alias и без возврата owner падает на UDP ACL.
-
-Owner combat `04:23:49–04:28:52`: `FAIL_COUNT=4` — IPv6 на TCP, FEC_RECOVERY,
-SLOWLORIS, MULTI_CLIENT1_PING. IPv4 на TCP и оба семейства после failback
-прошли. FEC: 1/200 ответов, 99.5% потерь; parser округлил результат до fallback
-100, что не изменило FAIL. Diagnostics: `/tmp/opencode/kestrel-v304-owner/`.
-До multi-client stage — 8 Pong/failback и 10 назначений; преждевременный
-QualityMonitor остаётся открытым корнем. Сначала проверяется отдельный FEC.
-
-FEC-снимок поверх owner прошёл workspace/all-targets tests, clippy `-D warnings`,
-fmt, fuzz `--locked`, release и LoC `5150 prod / 2249 test`; результаты:
-`/tmp/opencode/kestrel-v304-fec-owner-final/`. Повторы, включая восстановленный
-пакет, проходят session replay check, после чего completed-группа подавляет
-повторную доставку. Дополнительных ранних bypass-проверок completed нет.
-
-FEC combat `04:30:47–04:35:47`: `FAIL_COUNT=3` — IPv6 на TCP, FEC_RECOVERY,
-SLOWLORIS. Оба multi-client ping прошли. FEC stage: 52/200, 74% потерь;
-client log — 9 Pong без Crypto errors; server — 12 назначений за прогон.
-Артефакты: `/tmp/opencode/kestrel-v304-fec/`. QualityMonitor ещё не исправлен
-в этом коммите; стабильный UDP FEC по этому combat не подтверждён.
-
-QualityMonitor резервирует одну группу в оценке потерь и сохраняет незавершённую
-группу на границе двухсекундного окна. Оценка завершённого окна и время ожидания
-ответа переживают rollover. CLI проверяет монитор на каждом tick, локальный
-EPERM передаётся сразу; пустые keepalive не ожидают ответного IP-пакета.
-Регрессия проверяет две группы с потерей слота и задержанной parity, доставку
-всех plaintext и отсутствие TCP. Blackhole при непрерывной отправке, idle,
-local block и reset проверены отдельно. Workspace/all-targets tests, clippy,
-fmt, fuzz, release и LoC `5165 prod / 2247 test` прошли; логи:
-`/tmp/opencode/kestrel-v304-quality-final/`.
-
-QualityMonitor combat `04:39:24–04:44:25`: `FAIL_COUNT=1`. Единственный FAIL:
-старый parser подставляет 100 для фактических 5.5% (189/200). Все L3 IPv4/IPv6,
-SLOWLORIS и multi-client checks прошли. Pcap на FEC stage: 413 UDP datagrams,
-0 TCP/SYN; UDP FEC подтверждён. На остальных stages 4 Pong и 6 назначений;
-handshake на старте, при блокировке UDP, после ACL canaries, в idle и второй
-клиент. Резкое повторное открытие TCP внутри FEC stage отсутствует. Проверка
-позднего FEC/TCP owner не завершена. Логи: `/tmp/opencode/kestrel-v304-quality/`.
-
-Parser-only снимок прошёл fixtures, shell syntax, workspace/all-targets,
-clippy, fmt, LoC `5165/2247`, fuzz `--locked` и release. Логи:
-`/tmp/opencode/kestrel-v304-parser-final/`. Порог FEC не изменён. По команде
-пользователя работа остановлена после parser-коммита: его combat и три
-последовательных прогона не выполнялись; owner/timing остаётся открытым долгом.
-
-Оптимизации допустимы после зелёного P0/P1, с измерениями до/после.
-Потолки остаются `5200/2250`, цель — `5000/2000`.
-`OPT-T17` и `OPT-X15..X20` исключены из обычной чистки; причины и исходные
-ID сохранены в [ROADMAP.md](ROADMAP.md#planned-optimizations-loc-reduction).
-Числа из старого отчёта для другого worktree не являются результатами
-этой рабочей копии.
-
-## Итоговая проверка v3.1.0 — 2026-12-13
-
-Все семь подтверждённых P0/P1 пунктов V304 закрыты коммитами `aa042d9`–`a9220d3`;
-отдельный коммит `2e17d3c` уплотняет тестовый setup с сохранением всех assertions.
-Версия workspace, пяти крейтов и отдельного fuzz-крейта — `3.1.0`.
-Внутренние зависимости и оба локальных lockfile синхронизированы без обновления
-сторонних зависимостей; `fuzz/Cargo.lock` сохраняет прежний ignored-статус.
-
-Удалены отладочные сообщения Pong/probe и устаревшая временная пометка.
-Production-код проверен на `dbg!`, отладочные принты и временные комментарии;
-оставшийся CLI-вывод относится к командам, статусу работы и обработке ошибок.
-Тесты и assertions при подготовке релиза не менялись. Финальный объём:
-`5161 prod / 2247 test` при лимитах `5200 / 2250`.
-
-| Проверка | Результат |
-|---|---|
-| `cargo test --workspace --all-targets --locked` | PASS: 94 passed, 0 failed, 0 ignored |
-| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
+| `bash scripts/check_loc.sh` | **5178 / 5200 production**, **2250 / 2250 test** |
+| `cargo test --workspace --locked` | **115 / 115**, 0 failed, 0 ignored |
 | `cargo fmt --all -- --check` | PASS |
-| `./scripts/check_loc.sh` | PASS: 5161/5200 production, 2247/2250 test |
-| `cargo check --manifest-path fuzz/Cargo.toml --bins --locked` | PASS: все семь targets |
-| `cargo build --release --workspace --bins --locked` | PASS: release-бинарники для итогового combat |
-| `bash scripts/test_combat_loss.sh`, shell syntax, согласованность installer/docs | PASS |
-| `sudo bash scripts/combat_test.sh 2>&1 \| tee /tmp/final_combat.log` | PASS: FAIL_COUNT=0, exit 0 |
+| `cargo fmt --manifest-path fuzz/Cargo.toml --all --check` | PASS |
+| `cargo audit` | 0 известных уязвимостей |
+| `cargo deny check` | advisories, bans, licenses, sources PASS |
+| `shellcheck scripts/*.sh` | PASS |
+| `cargo llvm-cov` | **84,20% line coverage** по workspace Rust sources |
+| Fuzz compile | 11/11 targets |
+| Wire/network QA | `FAIL_COUNT=0`, mixed Wire v4 и rootless proxy PASS |
 
-Логи пяти проверок и release build: `/tmp/opencode/kestrel-v310-*.log`.
-Итоговый combat завершён в `05:02:30` с обычными параметрами:
-`FAIL_COUNT=0`, exit 0. Текущий [release checklist](RELEASE.md) требует
-нулевой счётчик; этот прогон удовлетворяет ему без допуска на flake.
-Полный лог: `/tmp/final_combat.log`. Итоговая проверка подтверждает закрытие
-P0/P1 набора V304 для релиза v3.1.0; прежние результаты отдельных снимков
-сохранены выше как история проверки.
+Метрика LoC использует неизменённый `scripts/check_loc.sh`; запас production
+составляет 22 строки, test budget исчерпан. Ни один временный capture, log или
+PoC не является частью репозитория.
+
+## 6. Непокрытые стыки и cargo-fuzz
+
+| Стык | Почему важен | Предложение |
+|---|---|---|
+| FEC × old epoch | reorder и rekey могут пересекаться | `fuzz_rekey_transport_interleave`: data/FEC/ACK/grace operations |
+| replay admission × concurrent handshake | read-before-insert может дать гонку | `fuzz_quota_generation_race`: 256 concurrent ClientHello |
+| adopt × kick/remove/reap | ownership и lease должны оставаться согласованными | `fuzz_pool_lifecycle`: register/adopt/disconnect/kick/reap |
+| RouteGuard × panic/cancellation | rollback зависит от порядка OS-команд | stateful harness с injected command failures |
+| IPv6 ACL × extension chain | whitelist сейчас fail-closed, будущие расширения опасны | `fuzz_acl_extension_headers`: effective destination invariant |
+| proxy parser × forbidden destination | hostname, IPv4/IPv6 и partial reads | `fuzz_proxy_request`: no forbidden connect, bounded bytes |
+| control JSON × unknown command | ответ и размер должны быть bounded | `fuzz_control_json`: ≤4096 bytes, no panic |
+| config drop × secret lifetime | zeroization трудно наблюдать обычным тестом | allocator/canary test и проверка `Drop` contracts |
+
+Кампании следует запускать на всех 11 существующих целях и новых stateful
+targets с corpus для `0x1A`, `0x4D`, `0x52`, FEC lens/sequence, IPv6 headers и
+4096-байтовых control messages. Длительный WAN, ARM и независимый human-аудит
+остаются отдельными задачами.
+
+## 7. История ранних аудитов
+
+| Срез | Wire | Метрики | Главное решение |
+|---|---:|---|---|
+| v3.0.1 (`ed5ed9b`, 2026-12-10) | 3 | 71 тест, 4979 / 1968 LoC | NOT PRODUCTION READY: migration, FEC, reconnect ownership, Bloom и release metadata имели блокирующие замечания |
+| v3.0.2 (`c03dc65`, 2026-12-11) | 3 | 76 тестов, 4998 / 1972 LoC | P0 wave: закрыты основные V304 defects, добавлены PoC и bounded cleanup; остатки перенесены в следующий цикл |
+| v3.1.0 | 3 | 94 теста, 5161 / 2247 LoC | Закрыты семь подтверждённых V304 P0/P1; combat `FAIL_COUNT=0` |
+| v3.1.1 | 3 | 99 тестов, 4925 / 1999 LoC | Дефрагментация, FEC/resource limits, IHL, config permissions, bounded system commands |
+| v3.2.0 | 4 | 107 тестов, 5112 / 2149 LoC | Wire v4, migration proof, TCP/UDP rekey ACK, IPv6 outer endpoint |
+| v3.2.2 | 4 | 109 тестов, 4815 / 2199 LoC | Batch UDP, borrowed buffers, FEC/fuzz/Miri и asymmetric traffic |
+| v3.2.4 | 4 | 114 тестов, 5011 / 2220 LoC | Unix control socket, live KEM/PSK rotation, metrics, `/16` pool |
+| v3.2.5 | 4 | 115 тестов, 5180 / 2238 LoC | Rootless SOCKS5/HTTP, Docker, OpenWrt и audit package |
+| **v3.2.6** | **4** | **115 тестов, 5178 / 2250 LoC** | Исправления release/crypto/system/QA; два Wire v5 residuals явно зарегистрированы |
+
+Подробный приёмочный протокол и компактные summaries всех промежуточных
+релизов находятся в [`docs/VERIFICATION.md`](docs/VERIFICATION.md). Коммит и
+push не выполнялись; после финальных команд рабочее дерево можно передать на
+обычный review/commit/push процесс.

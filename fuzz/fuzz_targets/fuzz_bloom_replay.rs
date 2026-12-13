@@ -14,7 +14,9 @@ libfuzzer_sys::fuzz_target!(|ops: &[u8]| tokio::runtime::Builder::new_current_th
             let hash = session_id_hash(&hello);
             let allowed = filter.allow_client(hello.client_id, &quotas);
             // A fresh generation fits exactly 32 complete clients (64 admissions + one rejection each).
-            if op >= 128 { assert_eq!(allowed, i < 32 * 65 && i % 65 < 64 && !filter.budget_exhausted()); }
+            if op >= 128 {
+                assert_eq!(allowed, i < 32 * 65 && i % 65 < 64 && !filter.budget_exhausted());
+            }
             assert_eq!(!filter.seen(hash) && !filter.budget_exhausted(), filter.insert_if_new(hash));
             assert!(!filter.insert_if_new(hash));
         }

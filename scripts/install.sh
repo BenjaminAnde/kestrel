@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-# Kestrel v3.2.5 — one-liner VPS installer for Linux (x86_64 / aarch64).
+# Kestrel v3.2.6 — one-liner VPS installer for Linux (x86_64 / aarch64).
 #
-#   curl -fsSL https://raw.githubusercontent.com/BenjaminAnde/kestrel/v3.2.5/scripts/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/BenjaminAnde/kestrel/v3.2.6/scripts/install.sh | sudo bash
 #
-# Overrides: KESTREL_REPO=owner/repo KESTREL_VERSION=v3.2.5 KESTREL_HOST=1.2.3.4
-#            KESTREL_PORT=58321 KESTREL_SNI=cloudflare.com KESTREL_MBPS=200
+# Overrides: KESTREL_REPO=owner/repo KESTREL_VERSION=v3.2.6 KESTREL_HOST=1.2.3.4
+#            KESTREL_PORT=58321 KESTREL_SNI=cloudflare.com
+# KESTREL_MBPS populates a legacy server field only. Configure pacing on the client.
 set -euo pipefail
 
 REPO="${KESTREL_REPO:-BenjaminAnde/kestrel}"
 # Standalone `curl | bash` has no Cargo.toml; keep the fallback in sync with
 # the workspace version (CI job `installer-version` checks both).
-VERSION_DEFAULT=v3.2.5
+VERSION_DEFAULT=v3.2.6
 VERSION="${KESTREL_VERSION:-$VERSION_DEFAULT}"
 SNI="${KESTREL_SNI:-cloudflare.com}"
 PORT="${KESTREL_PORT:-58321}"
@@ -105,8 +106,9 @@ EK="$(printf '%s\n' "$KEY_OUTPUT" | awk -F' = ' '/^server_ek_b64 = /{print $2; e
 PSK="$(printf '%s\n' "$KEY_OUTPUT" | awk -F' = ' '/^server_stealth_psk_hex = /{print $2; exit}')"
 URI="$(printf '%s\n' "$KEY_OUTPUT" | awk -F' = ' '/^uri = /{print $2; exit}')"
 if [[ -n "${KESTREL_STEALTH_PSK:-}" ]]; then
+    [[ "$KESTREL_STEALTH_PSK" =~ ^[0-9a-fA-F]{64}$ && ! "$KESTREL_STEALTH_PSK" =~ ^0+$ ]] || die "invalid KESTREL_STEALTH_PSK (expected 64 hex characters, nonzero)"
     PSK="$KESTREL_STEALTH_PSK"
-    URI="$(printf '%s' "$URI" | sed "s#^kestrel://\([^@]*\)@#kestrel://\1:${PSK}@#")"
+    URI="kestrel://${EK}:${PSK}@${URI#*@}"
 fi
 [[ "$SEED" =~ ^[0-9a-fA-F]{128}$ ]] || die "failed to generate server_seed_hex"
 [[ "$PSK" =~ ^[0-9a-fA-F]{64}$ ]] || die "failed to generate stealth_psk"
@@ -145,6 +147,8 @@ Wants=network-online.target
 Type=simple
 User=root
 Group=root
+KillSignal=SIGINT
+ExecStartPre=/sbin/sysctl -w net.ipv4.ip_forward=1
 ExecStart=${PREFIX}/bin/kestreld --config ${CONF_DIR}/server.toml
 ExecReload=/bin/kill -HUP \$MAINPID
 ExecStopPost=${PREFIX}/bin/kestreld --cleanup

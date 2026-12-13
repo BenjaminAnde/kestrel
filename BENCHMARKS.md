@@ -100,4 +100,4 @@ The release gate is **`FAIL_COUNT=0` and exit 0** from combat QA. The local
 scenario set includes ACL isolation, keepalive, FEC, slowloris, multiple clients,
 active probing, UDP blockade with TCP failover/failback and rollback.
 See [RELEASE.md](RELEASE.md) and
-[Stage 2 verification](docs/VERIFICATION_V322.md).
+[Stage 2 verification](docs/VERIFICATION.md#v322).

@@ -1,9 +1,9 @@
-# Kestrel v3.2.5 — Release Checklist
+# Kestrel v3.2.6 — Release Checklist
 
 Release date: **2026-12-13**. This checklist describes maintainer validation
-for **v3.2.5 / Wire v4**. The [verification record](docs/VERIFICATION_V325.md)
-contains the checks actually run. The [v3.1.0 audit](AUDIT.md) preserves the
-previous security review. Checklist items below do not imply that every
+for **v3.2.6 / Wire v4**. The [verification record](docs/VERIFICATION.md)
+contains the checks actually run. The [unified audit](AUDIT.md) covers the
+release and security reviews. Checklist items below do not imply that every
 optional drill was performed.
 
 ## Source and documentation
@@ -11,7 +11,7 @@ optional drill was performed.
 - [ ] Review the intended commit and confirm that only release changes are
   included. Record the full commit hash with the validation logs.
 - [ ] Check that the workspace, five crates, fuzz crate, installer default,
-  README install URL and current documentation agree on v3.2.5.
+  README install URL and current documentation agree on v3.2.6.
 - [ ] Review [CHANGELOG.md](CHANGELOG.md), [SPEC.md](SPEC.md),
   [THREAT_MODEL.md](THREAT_MODEL.md) and [TECH_DEBT.md](docs/TECH_DEBT.md).
   Retain historical version numbers in the changelog and archived audits.
@@ -27,6 +27,7 @@ Run in order and stop on failure. Keep command output and exit status.
 ```bash
 cargo fmt --all
 cargo fmt --all -- --check
+cargo fmt --manifest-path fuzz/Cargo.toml --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --all-targets --locked
 bash scripts/check_loc.sh
@@ -39,9 +40,8 @@ shellcheck scripts/*.sh
 cargo build --release --workspace --bins --locked
 ```
 
-- [ ] Confirm all **115** workspace tests pass and default LoC ceilings remain
-  **production ≤ 5200 / tests ≤ 2250**, with Stage 4 also satisfying
-  **production ≤ 5180 / tests ≤ 2240**. Preserve the 114-test baseline's coverage
+- [ ] Confirm all workspace tests pass and default LoC ceilings remain
+  **production ≤ 5200 / tests ≤ 2250**. Preserve the v3.2.5 baseline's coverage
   and do not override limits to pass a release.
 - [ ] Keep both the workspace and fuzz lockfiles in the release and verify the
   locked commands in a fresh checkout.
@@ -63,8 +63,9 @@ cargo build --release --workspace --bins --locked
   containing `kestrel` and `kestreld` from previous releases as optional arguments.
 
 ```bash
-sudo -n bash scripts/combat_test.sh > target/combat-v325.log 2>&1
-sudo -n python3 scripts/test_proxy.py /path/to/v3.2.4/bin
+sudo -n bash scripts/combat_test.sh > /tmp/opencode/combat-v326.log 2>&1
+sudo -n python3 scripts/test_proxy.py
+sudo -n python3 scripts/test_proxy.py /path/to/v3.2.5/release
 ```
 
 The required result is **`FAIL_COUNT=0` and exit 0**. A nonzero result fails
@@ -84,11 +85,11 @@ when investigating timing-dependent failures.
 
 ## Audit package
 
-Install `cargo-sbom` and run the package script in the validated checkout.
+Install `cargo-sbom` 0.10.0 and run the package script in the validated checkout.
 
 ```bash
 bash scripts/create_audit_package.sh
-sha256sum -c target/audit-v3.2.5.tar.gz.sha256
+sha256sum -c target/audit-v3.2.6.tar.gz.sha256
 ```
 
 - [ ] Inspect `base-commit.txt` and `working-tree.txt` against the release commit.
@@ -106,23 +107,24 @@ workflow. After publication, verify the following artifacts for both Linux
 
 | Artifact | Expected name (`<arch>` is `x86_64` or `aarch64`) |
 | :--- | :--- |
-| Binaries and runtime files | `kestrel-v3.2.5-linux-<arch>.tar.gz` |
-| SHA-256 checksum | `kestrel-v3.2.5-linux-<arch>.sha256` |
-| Keyless signature bundle | `kestrel-v3.2.5-linux-<arch>.tar.gz.bundle` |
-| CycloneDX SBOM | `kestrel-v3.2.5-linux-<arch>.sbom.json` |
-| Build provenance | `provenance.json` |
+| Binaries and runtime files | `kestrel-v3.2.6-linux-<arch>.tar.gz` |
+| SHA-256 checksum | `kestrel-v3.2.6-linux-<arch>.sha256` |
+| Keyless signature bundle | `kestrel-v3.2.6-linux-<arch>.tar.gz.bundle` |
+| CycloneDX SBOM | `kestrel-v3.2.6-linux-<arch>.sbom.json` |
+| Build provenance | `kestrel-v3.2.6-linux-<arch>.provenance.json` |
 
-- [ ] Confirm the release workflow passed. Inspect provenance subjects and
-  target/ref metadata for the artifacts being distributed.
+- [ ] Confirm the release workflow passed. Check both provenance files for the
+  correct target and ref, four distinct subjects and matching SHA-256 digests.
+  Check both `--version` outputs against the tag on each architecture.
 - [ ] On a clean host, download the archive, checksum and bundle. For x86_64:
 
 ```bash
-sha256sum -c kestrel-v3.2.5-linux-x86_64.sha256
+sha256sum -c kestrel-v3.2.6-linux-x86_64.sha256
 cosign verify-blob \
-  --bundle kestrel-v3.2.5-linux-x86_64.tar.gz.bundle \
-  --certificate-identity 'https://github.com/BenjaminAnde/kestrel/.github/workflows/release.yml@refs/tags/v3.2.5' \
+  --bundle kestrel-v3.2.6-linux-x86_64.tar.gz.bundle \
+  --certificate-identity 'https://github.com/BenjaminAnde/kestrel/.github/workflows/release.yml@refs/tags/v3.2.6' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-  kestrel-v3.2.5-linux-x86_64.tar.gz
+  kestrel-v3.2.6-linux-x86_64.tar.gz
 ```
 
 - [ ] Repeat verification for aarch64 and smoke-test the documented server/client
@@ -132,7 +134,7 @@ cosign verify-blob \
 
 ## Compatibility
 
-v3.2.5 preserves compatibility with v3.2.0, v3.2.2 and v3.2.4 on Wire v4.
+v3.2.6 preserves compatibility with v3.2.0–v3.2.5 on Wire v4.
 Wire v3 (`v3.1.x`) requires upgrading both sides. See [SPEC.md](SPEC.md)
 for the versioned identity extension, v4 KDF labels, migration ownership proof
 and authenticated rekey ACK. Never retag a published release; use a new version

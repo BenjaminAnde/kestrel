@@ -16,6 +16,7 @@ use tokio::net::TcpStream;
 use tokio::signal::unix::{SignalKind, signal};
 
 #[derive(Parser)]
+#[command(version)]
 struct Args {
     #[arg(long)]
     config: Option<String>,
@@ -84,31 +85,6 @@ async fn establish(server: SocketAddr, ek: &[u8], scfg: &kestrel_stealth::Stealt
         let _ = transport.send_probes().await;
     }
     Ok((transport, tunnel_ip, ip6))
-}
-
-async fn reconnect(transport: &mut ClientTransport, server: SocketAddr, ek: &[u8], scfg: &kestrel_stealth::StealthConfig, cfg: &ClientConfig, device: &mut Device, verbose: bool) {
-    let mut backoff = Duration::from_secs(1);
-    loop {
-        tokio::time::sleep(backoff).await;
-        match establish(server, ek, scfg, cfg, verbose).await {
-            Ok((t, ip4, ip6)) => {
-                *transport = t;
-                match device {
-                    Device::Tun(tun) => {
-                        tun.reconfigure_net(ip4).await.unwrap_or_else(|e| die(e));
-                        tun.reconfigure_v6(ip6).await.unwrap_or_else(|e| die(e));
-                    }
-                    Device::Proxy(net) => net.reset(ip4, ip6).unwrap_or_else(|e| die(e)),
-                }
-                eprintln!("kestrel reconnected");
-                return;
-            }
-            Err(e) => {
-                eprintln!("reconnect: {e}");
-                backoff = kestrel_cli::reconnect_backoff(backoff);
-            }
-        }
-    }
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
@@ -196,12 +172,40 @@ async fn main() {
     let mut term = signal(SignalKind::terminate()).ok();
     let mut usr1 = signal(SignalKind::user_defined1()).ok();
     let mut crypto_errs = 0u32;
+    // Keep one retry future across select iterations. The old data path remains usable until assignment.
+    let reconnect = || async {
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            tokio::time::sleep(backoff).await;
+            match establish(server, &ek, &scfg, &cfg, verbose).await {
+                Ok(link) => return link,
+                Err(e) => eprintln!("reconnect: {e}"),
+            }
+            backoff = kestrel_cli::reconnect_backoff(backoff);
+        }
+    };
+    let mut retry = std::pin::pin!(reconnect());
+    let mut reconnecting = false;
     loop {
         resync_in(&mut cid, &mut allowed, transport.conn_id, transport.tunnel_cidr).unwrap_or_else(|e| die(e));
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = terminated(&mut term) => break,
-            _ = terminated(&mut usr1) => reconnect(&mut transport, server, &ek, &scfg, &cfg, &mut device, verbose).await,
+            _ = terminated(&mut usr1) => reconnecting = true,
+            (next, ip4, ip6) = &mut retry, if reconnecting => {
+                match &mut device {
+                    Device::Tun(tun) => {
+                        tun.reconfigure_net(ip4).await.unwrap_or_else(|e| die(e));
+                        tun.reconfigure_v6(ip6).await.unwrap_or_else(|e| die(e));
+                    }
+                    Device::Proxy(net) => net.reset(ip4, ip6).unwrap_or_else(|e| die(e)),
+                }
+                transport = next;
+                retry.set(reconnect());
+                reconnecting = false;
+                crypto_errs = 0;
+                eprintln!("kestrel reconnected");
+            }
             n = async { match &mut device {
                 Device::Tun(tun) => tun.recv_packet(&mut tun_buf).await.unwrap_or_else(|e| die(e)),
                 Device::Proxy(net) => net.recv(&mut tun_buf).await.unwrap_or_else(|e| die(e)),
@@ -212,7 +216,7 @@ async fn main() {
                 if let Err(e) = result {
                     eprintln!("send: {e:?}");
                     if transport.on_tcp() { transport.leave_tcp_fallback(); }
-                    else if transport.udp_blocked() {
+                    else if !reconnecting && transport.udp_blocked() {
                         attempt_failover(&mut transport, &ek, &scfg).await;
                     }
                 }
@@ -220,8 +224,10 @@ async fn main() {
             input = transport.wait_input(&mut udp_buf) => {
                 let out = match input { Ok(input) => transport.handle_input(input).await, Err(e) => Err(e) };
                 match out {
-                    Ok(None | Some(RecvEvent::Pong | RecvEvent::TcpDisconnected)) => {}
+                    Ok(None | Some(RecvEvent::TcpDisconnected)) => {}
+                    Ok(Some(RecvEvent::Pong)) => crypto_errs = 0,
                     Ok(Some(RecvEvent::Data(p))) => {
+                        crypto_errs = 0;
                         if !valid_packet_in(&p, transport.tunnel_cidr) { continue; }
                         match &device {
                             Device::Proxy(net) => net.input(&p),
@@ -231,11 +237,11 @@ async fn main() {
                     }
                     Err(e) => {
                         eprintln!("recv: {e:?}");
-                        if matches!(e, TransportError::Crypto(kestrel_crypto::CryptoError::Aead | kestrel_crypto::CryptoError::Replay)) {
+                        if matches!(e, TransportError::Crypto(kestrel_crypto::CryptoError::Aead)) {
                             crypto_errs += 1;
                         } else { crypto_errs = 0; }
                         if matches!(e, TransportError::Timeout) || crypto_errs >= 3 {
-                            reconnect(&mut transport, server, &ek, &scfg, &cfg, &mut device, verbose).await;
+                            reconnecting = true;
                             crypto_errs = 0;
                         }
                     }
@@ -245,11 +251,9 @@ async fn main() {
                 transport.maybe_hop(Duration::from_millis(50));
                 if let Err(e) = transport.maybe_rekey_send().await {
                     eprintln!("rekey: {e:?}");
-                    if matches!(e, TransportError::Timeout) {
-                        reconnect(&mut transport, server, &ek, &scfg, &cfg, &mut device, verbose).await;
-                    }
+                    reconnecting |= matches!(e, TransportError::Timeout);
                 }
-                attempt_failover(&mut transport, &ek, &scfg).await;
+                if !reconnecting { attempt_failover(&mut transport, &ek, &scfg).await; }
             }
             _ = probes.tick() => {
                 if transport.on_tcp() {

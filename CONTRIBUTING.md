@@ -1,6 +1,6 @@
 # Contributing to Kestrel
 
-Kestrel **v3.2.5** is a small, security-sensitive Rust workspace. Keep changes
+Kestrel **v3.2.6** is a small, security-sensitive Rust workspace. Keep changes
 focused, preserve protocol invariants and account for their size before adding
 new subsystems. Start with the [specification](SPEC.md),
 [threat model](THREAT_MODEL.md) and [roadmap](ROADMAP.md).
@@ -17,6 +17,7 @@ cargo build --workspace --locked
 cargo test --workspace --all-targets --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo fmt --all -- --check
+cargo fmt --manifest-path fuzz/Cargo.toml --all --check
 bash scripts/check_loc.sh
 ```
 
@@ -35,17 +36,17 @@ sudo bash scripts/combat_test.sh
 
 The required result is **`FAIL_COUNT=0` and exit 0**. A nonzero count is a
 failure; diagnose and record it rather than treating it as an accepted flake.
-The [v3.2.5 verification](docs/VERIFICATION_V325.md) records the 115-test result
+The [v3.2.6 verification](docs/VERIFICATION.md) records the 115-test result
 and current combat evidence. See [RELEASE.md](RELEASE.md) for the full release checks.
 
 ## The split LoC budget
 
 [scripts/check_loc.sh](scripts/check_loc.sh) enforces two separate ceilings:
 
-| Rust code | v3.2.5 current | Enforced ceiling | Headroom |
+| Rust code | v3.2.6 current | Enforced ceiling | Headroom |
 | :--- | ---: | ---: | ---: |
-| Production | **5180** | **5200** | 20 |
-| Tests and fuzz targets | **2238** | **2250** | 12 |
+| Production | **5178** | **5200** | 22 |
+| Tests and fuzz targets | **2250** | **2250** | 0 |
 
 Production counts `crates/*/src/**/*.rs` after subtracting in-file
 `#[cfg(test)]` modules. The test budget includes those modules,
@@ -53,8 +54,9 @@ Production counts `crates/*/src/**/*.rs` after subtracting in-file
 in the measured crate test directories. Markdown, shell, YAML and other non-Rust
 files do not count. Comments and blank lines do not recover code budget.
 
-Stage 4 also meets **5,180 production / 2,240 test LoC** with **0 / 2** lines of
-headroom. Use the default limits when reporting a check. Simplify
+The script splits each source file at the first literal `#[cfg(test)]` marker.
+Feature-gated helpers above it, including `session_pair` under `test-support`,
+count as production. Use the default limits when reporting a check. Simplify
 duplicated code and fixtures without deleting assertions or weakening checks.
 Apply the repository's rustfmt profile and run the size check before a PR.
 

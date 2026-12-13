@@ -9,17 +9,17 @@ description.workspace = true
 
 [dev-dependencies]
 fastrand = "2"
-kestrel-crypto = { version = "3.2.5", path = "../kestrel-crypto", features = ["test-support"] }
+kestrel-crypto = { version = "3.2.6", path = "../kestrel-crypto", features = ["test-support"] }
 tokio = { version = "1.54", features = ["test-util"] }
-kestrel-tun = { version = "3.2.5", path = "../kestrel-tun" }
+kestrel-tun = { version = "3.2.6", path = "../kestrel-tun" }
 
 [dependencies]
 blake3 = "1"
 bytes = "1"
 getrandom = "0.4"
 ipnet = "2"
-kestrel-crypto = { version = "3.2.5", path = "../kestrel-crypto" }
-kestrel-stealth = { version = "3.2.5", path = "../kestrel-stealth" }
+kestrel-crypto = { version = "3.2.6", path = "../kestrel-crypto" }
+kestrel-stealth = { version = "3.2.6", path = "../kestrel-stealth" }
 socket2 = "0.6"
 zeroize = "1"
 tokio = { version = "1.54", features = ["net", "io-util", "sync", "time", "macros", "rt"] }

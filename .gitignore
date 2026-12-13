@@ -3,9 +3,12 @@
 **/target/
 **/*.rs.bk
 
-# Combat test artifacts
+# Combat test and temporary artifacts
 /.combat/
 /diagnostics/
+*.tmp
+*.bak
+*.orig
 *.pcap
 *.log
 cli_nft.txt
@@ -34,9 +37,6 @@ Thumbs.db
 # Local env
 .env
 .env.local
-
-# Independent audit report (input, not a release artifact — never commit)
-AUDIT2026.md
 
 # Generated benchmark output
 bench-results.json

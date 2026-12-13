@@ -1,11 +1,11 @@
-# Kestrel v3.2.5 — Wire v4 userspace client.
+# Kestrel v3.2.6 — Wire v4 userspace client.
 [workspace]
 resolver = "2"
 members = ["crates/kestrel-crypto", "crates/kestrel-stealth", "crates/kestrel-transport", "crates/kestrel-tun", "crates/kestrel-cli"]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "3.2.5"
+version = "3.2.6"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/BenjaminAnde/kestrel"

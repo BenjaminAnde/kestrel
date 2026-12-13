@@ -1,31 +1,39 @@
-# Kestrel v3.2.5 — Technical Debt
+# Kestrel v3.2.6 — Technical Debt
 
 Reviewed **2026-12-13**. This register describes current implementation limits
-and deferred engineering work. The [release plan](ROADMAP_V325.md) owns the
+and deferred engineering work. The [release plan](../ROADMAP.md) owns the
 v3.1.1–v3.2.5 sequence; the [optimization register](../ROADMAP.md),
 [protocol specification](../SPEC.md) and
 [threat model](../THREAT_MODEL.md) describe the shipped behavior.
 
-Stage 1 introduced **Wire v4**, incompatible with Wire v3 (`v3.1.x`). Stage 4
-preserves Wire v4 compatibility with v3.2.0, v3.2.2 and v3.2.4. The
-[v3.2.5 verification](VERIFICATION_V325.md) records current checks and budgets.
-The [v3.2.4 verification](VERIFICATION_V324.md) records Stage 3.
-The [v3.2.2 verification](VERIFICATION_V322.md) records Stage 2.
+Stage 1 introduced **Wire v4**, incompatible with Wire v3 (`v3.1.x`). The
+[v3.2.6 verification](VERIFICATION.md) records current checks, budgets,
+compatibility with v3.2.0–v3.2.5 and the disposition of both v3.2.5 reviews.
+Historical stage summaries are retained below in `VERIFICATION.md`.
 All seven confirmed V304 P0/P1 findings remain closed; the
-[v3.1.0 audit](../AUDIT.md) preserves their original verification history.
+[unified audit](../AUDIT.md) preserves their original verification history.
+
+## Planned Wire v5
+
+These IDs refer to the crypto/system register in [AUDIT.md](../AUDIT.md). Both require a versioned
+wire change and remain open.
+
+| Finding | Wire v4 behavior | Wire v5 work |
+| --- | --- | --- |
+| `LOW-01` | The initial tag covers timestamp, nonce, version, client ID and key share. `ek_id` selects a key before the full transcript is checked. Changing this selector can disrupt setup. | Bind the selector in the initial tag on both ends. A v4 server would reject that tag from an upgraded client. Keep a single v4 formula until both peers support a new wire version. |
+| `LOW-08` | The clear eight-byte `key_hint` is stable for one epoch, including across port and address changes. | Revisit the lookup format and assess correlation, lookup cost and collision handling together. |
 
 ## Protocol and authentication
 
 | Limitation | Current mitigation | Remaining work |
 | :--- | :--- | :--- |
 | Shared stealth PSK (`CRIT-03` trust residual) | PSK-authenticated `client_id`, personal attempt quotas/optional allowlist, two Bloom generations, 45-second rotation and global admission/insertion safeguards | Personal PSKs remain optional future work; a shared-PSK holder can impersonate another ID or exhaust global capacity across allowed IDs |
-| Bounded rekey availability | In-band UDP/TCP requests, authenticated `0x09` ACK, identical retries and RTT-adaptive overlap; simultaneous requests favor the client | Beyond 3–30 s overlap, missing every valid ACK still requires reconnect; validate high-RTT WAN behavior |
+| Bounded rekey availability | In-band UDP/TCP requests, authenticated `0x09` ACK, identical retries and RTT-adaptive overlap. An expired pending request no longer blocks later epochs. | Losing every request for the 3–30 s overlap can still leave peers on different epochs and require reconnect. Validate high-RTT WAN behavior. |
 | Replay membership false positives | Bounded Bloom filter instead of an unbounded per-handshake map | Measure admission behavior under realistic concurrent load; valid fresh handshakes can be sent to the decoy |
 | Credential retirement | The old PSK is accepted for 60 seconds under the newly loaded KEM set and allowlist. An established tunnel keeps its session keys. | Distribute changes before expiry and kick sessions that require immediate revocation. A valid credential can reconnect. |
 
-The identifiers above come from historical reviews. “Closed V304 P0/P1” refers
-to the seven findings in the [current audit](../AUDIT.md), rather than every
-architectural concern in the [archived reports](audits/README.md).
+The identifiers in this table come from historical reviews; their disposition is
+recorded in the unified audit.
 
 ## Traffic shape and observability
 
@@ -49,8 +57,8 @@ architectural concern in the [archived reports](audits/README.md).
   and DNS-rebinding checks apply to automatic SNI selection.
 - **Traffic correlation.** Packet sizes, timing and endpoints remain observable.
   No global traffic-analysis resistance or anonymity guarantee is claimed.
-- **Local operator access.** The optional `0600` socket checks UID. A process
-  with the daemon UID can inspect addresses and client IDs and invoke management
+- **Local operator access.** The optional `0600` socket checks UID and GID. A process
+  with both matching credentials can inspect addresses and client IDs and invoke management
   commands. A 32-bit `cid_tag` can collide. `kick` refuses ambiguous matches.
 
 ## Transport, resources and lifecycle
@@ -59,7 +67,9 @@ architectural concern in the [archived reports](audits/README.md).
   across both listeners and has a 16 MiB stack memory budget. This excludes
   application buffers, Tokio and host sockets. An idle user can occupy a slot.
   A fresh assignment resets the old flows. A UDP association uses a single
-  client endpoint, and SOCKS fragmentation and BIND are unsupported.
+  client endpoint, and SOCKS fragmentation and BIND are unsupported. External
+  binds require `KESTREL_PROXY_EXTERNAL=1`. Listeners lack authentication and
+  port zero pins the first valid UDP source at the TCP peer IP (`LOW-07`).
 - **Name resolution.** A/AAAA requests use the configured IP resolver on UDP
   port 53 through Wire v4. Truncated answers are rejected. There is no TCP DNS
   retry, DNSSEC validation, parallel address racing or host resolver fallback.
@@ -81,21 +91,21 @@ architectural concern in the [archived reports](audits/README.md).
   changed ports, IPv4/IPv6, a second client and stale cleanup. Longer stress
   runs combining delayed FEC, repeated failover and concurrent ownership changes
   remain useful. The two zero-failure v3.2.4 combat runs cover the local harness.
-- **Aggregate peer resources.** FEC now enforces independent limits of 16 groups
-  and 256 KiB of retained payload per peer; TCP record bodies are capped at
-  16,384 bytes before allocation. These do not bound all per-peer metadata,
-  queued packets or total memory across connections. Measure aggregate memory
-  with many peers.
+- **Aggregate peer resources.** The server admits 1,024 transport entries
+  including TCP aliases. Each decoder retains at most 16 groups and 256 KiB of
+  payload. The resulting upper bound of 256 MiB applies only to decoder payload.
+  TCP record bodies are capped at 16,384 bytes before allocation. Measure RSS,
+  queues and CPU at capacity. Admission can still exhaust the available slots.
 - **Pool occupancy.** `/16` permits 65,533 leases. A near-full cyclic search
   may visit every host and migration needs a temporary free lease. The
-  `status` command reports occupancy. The 180-second idle reaper runs every
-  30 seconds. Load tests with thousands of simultaneous peers remain open.
+  `status` command reports address occupancy independently of the registration
+  limit. The 180-second idle reaper runs every 30 seconds.
 - **Prefix configuration.** Wire v4 carries addresses without a prefix length.
   A custom CIDR must also be configured in the client TOML. The standard `/24`
   supports the original URI workflow and older clients.
 - **First UDP reply.** The server confirms a new UDP address with two
   authenticated data packets within five seconds or an authenticated probe.
-  The [Stage 3 mixed-version checks](VERIFICATION_V324.md) lost the first
+  The [Stage 3 mixed-version checks](VERIFICATION.md#v324) lost the first
   ping reply after startup on every pair, including the v3.2.2 control pair.
 - **Socket scheduling (`B-021`).** Data and probes use the primary UDP socket;
   the pool's active index is not a promise of multipath scheduling. Empty pools
@@ -107,10 +117,9 @@ architectural concern in the [archived reports](audits/README.md).
   through `spawn_blocking` under GNU coreutils `timeout --signal=KILL 8s`.
   Synchronous Drop/panic rollback also has an eight-second deadline per command;
   multiple undo operations can add up to a longer shutdown.
-- **Config path races.** Unix loading rejects symlinks, non-regular files,
-  modes other than `0600`, and owners other than the effective UID or root.
-  Metadata validation and reading remain separate operations: protect parent
-  directories against replacement by other users.
+- **Config paths.** Unix loading uses `O_NOFOLLOW` and validates the opened file
+  before reading from it. Protect parent directories and the file against writes
+  by other users. The final-component check does not secure the directory tree.
 
 ## Assurance and measurements
 
@@ -133,19 +142,30 @@ that were run; it does not establish reliability across every environment.
 ## Size budget and ecosystem scope
 
 The unchanged script ceilings remain **5,200 production / 2,250 test LoC**.
-The measured totals of **5,180 / 2,238** meet the Stage 4 limits of **5,180 / 2,240**.
-The [verification](VERIFICATION_V325.md) records totals and headroom. Future
+The measured totals of **5,178 / 2,250** leave **22 / 0** lines of headroom.
+The [verification](VERIFICATION.md) records the comparison with v3.2.5. Future
 changes must budget implementation and meaningful regressions without raising
 the script limits.
 
 HTTPS/WebSocket transport, a GUI and mobile/FFI integrations remain future work.
-The [release plan](ROADMAP_V325.md) also calls for field validation and an independent audit. See
+The [release plan](../ROADMAP.md) also calls for field validation and an independent audit. See
 [Future Features](../ROADMAP.md#future-features) for the wider proposal register.
 
 ## Resolved findings and superseded claims
 
-| Area | v3.2.5 state |
+The first seven rows use the crypto/system identifiers from [AUDIT.md](../AUDIT.md). The
+[release review](../AUDIT.md) has a separate numbering scheme.
+
+| Area | v3.2.6 state |
 | :--- | :--- |
+| `HIGH-01` | Atomic admission cap before allocation and eight maintenance phases, one per 50 ms tick. Failed registrations and retired aliases release slots. |
+| `MED-01`, `MED-02`, `MED-05` | Replay errors do not trigger the AEAD retry threshold. Grace expiry retires pending retries. Reconnect and backoff are polled alongside forwarding and signals. |
+| `MED-03`, `MED-04` | Initial derivation and rekey share a zeroizing session builder. ML-KEM secrets, KDF buffers and client PSK have explicit cleanup. |
+| `LOW-02`, `LOW-03`, `LOW-10` | Both directions restore zero flags for reconstructed data. Nonzero data flags fail. The TCP reader ignores replay errors on controls. Migration releases its temporary lease and wraparound reuses free addresses. |
+| `LOW-04`, `LOW-05` | Linux socket mode before bind, UID/GID checks and descriptor-based config loading. |
+| `LOW-06` | `extract_addrs` accepts only TCP (`6`), UDP (`17`) and ICMPv6 (`58`) in the IPv6 `next_header` field. All other values return `None`. For IPv4-compatible destinations `::a.b.c.d`, `forbidden` uses `to_ipv4()` and blocks the destination if the IPv4 ACL blocks `a.b.c.d`. |
+| `LOW-07`, `LOW-09` | Loopback defaults and validated installer PSK replacement. Proxy trust limitations are documented above. |
+| Release review `MEDIUM-01`–`MEDIUM-04` | Bounded SOCKS reply reads, per-target provenance, package-derived status version and graceful test-client shutdown with LLVM coverage. |
 | Rootless client | SOCKS5 CONNECT, UDP ASSOCIATE and HTTP CONNECT use assigned IPv4/IPv6 addresses, destination ACLs and tunneled DNS without client TUN or system commands |
 | Deployment | Non-root Docker runtime, Linux Compose example and OpenWrt cross-builds for three architectures |
 | Prefix lookup and socket setup | Allocation-free address bit iterator, shared UDP bind and rebind code, unified split-route installation and deletion |
@@ -175,9 +195,9 @@ The [release plan](ROADMAP_V325.md) also calls for field validation and an indep
 | `CON-11` failover cancellation | Migration owns the unsplit stream until the complete frame is written; error, timeout or cancellation closes both directions |
 | `LOW-14` socket overflow | Empty pools and overflowing fixed-port ranges fail before socket allocation; ephemeral binds remain distinct |
 | FEC/TCP allocation bounds | 256 KiB retained FEC payload plus 16-group cap per peer; record bodies over 16,384 bytes rejected before allocation |
-| Standalone installation | Built-in v3.2.5 default, URI-compatible `[58300, 58399]`, shell regression in CI |
+| Standalone installation | Built-in v3.2.6 default, URI-compatible `[58300, 58399]`, shell regression in CI |
 | Config permissions and subprocesses | Exact `0600`, effective UID/root ownership, symlink rejection, bounded blocking executor and synchronous rollback |
 
 The [changelog](../CHANGELOG.md) records release-by-release changes. The
-[audit archive](audits/README.md) preserves the original findings and verdicts
-for their reviewed snapshots.
+[unified audit](../AUDIT.md) preserves the original findings and verdicts for
+their reviewed snapshots.

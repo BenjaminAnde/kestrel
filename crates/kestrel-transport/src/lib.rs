@@ -105,7 +105,7 @@ pub fn write_header(out: &mut [u8], h: UdpHeader) -> Result<(), TransportError> 
     Ok(())
 }
 
-/// AAD for data datagrams covers only the wire header (flags || conn_id || seq).
+/// Wire v4 data AAD is 0 || conn_id || seq. Only the data path requires flags = 0.
 ///
 /// It deliberately does NOT include the peer's SocketAddr: a client behind NAT
 /// or using PortHopper has a different local address from the one the server
@@ -198,7 +198,10 @@ fn seal_udp(shared: &Mutex<Session>, flags: u8, conn_id: u64, plain: &[u8]) -> R
 }
 
 fn decrypt_data(session: &Mutex<Session>, h: UdpHeader, mut buf: Vec<u8>) -> Result<Vec<u8>, TransportError> {
-    let len = session.lock().map_err(|_| TransportError::Lock)?.open_slice(h.seq, &data_aad(UdpHeader { flags: 0, ..h }), &mut buf)?;
+    if h.flags != 0 {
+        return Err(TransportError::Format);
+    }
+    let len = session.lock().map_err(|_| TransportError::Lock)?.open_slice(h.seq, &data_aad(h), &mut buf)?;
     buf.truncate(len);
     Ok(buf)
 }
@@ -220,13 +223,13 @@ pub fn seal_tcp(shared: &Mutex<Session>, plain: &[u8]) -> Result<(u64, BytesMut)
 /// unauthenticated on-path packet can no longer poison a recovery group.
 fn fec_cipher(master: &[u8; 32], initiator: bool) -> Result<Cipher, TransportError> {
     let ctx = if initiator { "Kestrel-v4/fec-c2s" } else { "Kestrel-v4/fec-s2c" };
-    let key = blake3::derive_key(ctx, master);
+    let key = Zeroizing::new(blake3::derive_key(ctx, master));
     Ok(Cipher::new(&key)?)
 }
 
 fn fec_salt(master: &[u8; 32], initiator: bool) -> [u8; 16] {
     let ctx = if initiator { "Kestrel-v4/fec-salt-c2s" } else { "Kestrel-v4/fec-salt-s2c" };
-    blake3::derive_key(ctx, master).first_chunk().copied().unwrap_or_default()
+    Zeroizing::new(blake3::derive_key(ctx, master)).first_chunk().copied().unwrap_or_default()
 }
 
 /// All key material for one epoch. `initiator = true` is the client (c2s tx).
@@ -321,14 +324,12 @@ impl Epoch {
     pub fn poll(&mut self, shared: &Mutex<Session>, cid: u64) -> Result<Option<EpochControl>, TransportError> {
         if self.old.as_ref().is_some_and(|o| !o.valid()) {
             self.old = None;
-        }
-        if self.pending.is_some() && self.old.is_none() {
-            return Err(TransportError::Timeout);
+            self.pending = None;
         }
         if self.pending.is_none() && self.old.is_none() && shared.lock().map_err(|_| TransportError::Lock)?.needs_rekey() {
-            let (frame, input) = make_rekey_frame(&mut *shared.lock().map_err(|_| TransportError::Lock)?, cid)?;
+            let (frame, input) = make_rekey_frame(&mut *shared.lock().map_err(|_| TransportError::Lock)?, cid).map(|(frame, key)| (frame, Zeroizing::new(key)))?;
             self.old = Some(OldEpoch::capture(shared, &self.keys, self.overlap())?);
-            self.rotate(shared, &Zeroizing::new(input))?;
+            self.rotate(shared, &input)?;
             let now = EpochInstant::now();
             self.pending = Some(PendingRekey { frame, started: now, next: now, retried: false });
         }
@@ -361,7 +362,7 @@ impl Epoch {
         if !duplicate {
             let current = if old { Err(kestrel_crypto::CryptoError::Replay) } else { parse_rekey_frame(h.conn_id, h.seq, ct, &mut *shared.lock().map_err(|_| TransportError::Lock)?) };
             let (input, previous) = match current {
-                Ok(input) => (input, false),
+                Ok(input) => (Zeroizing::new(input), false),
                 Err(e) => {
                     let Some(o) = self.old.as_ref().filter(|o| o.valid()) else { return Err(e.into()) };
                     let input = Zeroizing::new(parse_rekey_frame(h.conn_id, h.seq, ct, &mut *o.session.lock().map_err(|_| TransportError::Lock)?)?);
@@ -371,10 +372,9 @@ impl Epoch {
                         }
                         return Ok(None);
                     } // Client proposal wins collisions.
-                    (*input, true)
+                    (input, true)
                 }
             };
-            let input = Zeroizing::new(input);
             if !previous {
                 self.old = Some(OldEpoch::capture(shared, &self.keys, self.overlap())?);
             }
@@ -1332,7 +1332,7 @@ impl ClientTransport {
             self.fec_dec.on_data(hdr.seq, payload)
         };
         if let Some((seq, ct)) = rec
-            && let Ok(recovered) = decrypt_data(&session, UdpHeader { seq, ..hdr }, ct)
+            && let Ok(recovered) = decrypt_data(&session, UdpHeader { seq, flags: 0, ..hdr }, ct)
         {
             self.fec_dec.confirm(FecDecoder::base(seq));
             FEC_RECOVERED.fetch_add(1, Ordering::Relaxed);
@@ -1697,7 +1697,7 @@ impl ServerTransport {
             }
         };
         if let Some((seq, ct)) = rec
-            && let Ok(Some(packet)) = self.open_data(UdpHeader { seq, ..hdr }, ct, from, false)
+            && let Ok(Some(packet)) = self.open_data(UdpHeader { seq, flags: 0, ..hdr }, ct, from, false)
         {
             out.push(packet);
             FEC_RECOVERED.fetch_add(1, Ordering::Relaxed);
@@ -1982,10 +1982,6 @@ mod tests {
     const TEST_PSK: [u8; 32] = [5u8; 32];
     const BIND: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0));
 
-    fn strip_hint(raw: &[u8]) -> Option<&[u8]> {
-        raw.get(KEY_HINT_LEN..)
-    }
-
     fn pair() -> (Session, Session) {
         ok(kestrel_crypto::session_pair())
     }
@@ -2009,8 +2005,7 @@ mod tests {
     }
 
     fn packet(session: &mut Session, flags: u8, cid: u64, plain: &[u8]) -> Vec<u8> {
-        let key = header_key(session.master_secret());
-        let hdr = UdpHeader { flags, conn_id: cid, seq: session.tx_seq() };
+        let (key, hdr) = (header_key(session.master_secret()), UdpHeader { flags, conn_id: cid, seq: session.tx_seq() });
         let (_, b) = ok(seal_payload(session, &data_aad(hdr), plain));
         ok(finish_udp(b, hdr, &key)).into()
     }
@@ -2021,15 +2016,12 @@ mod tests {
     }
 
     async fn fallback_client(cid: u64) -> (ClientTransport, TcpStream) {
-        let (s, _) = pair();
-        let (st, peer) = tcp_pair().await;
+        let ((s, _), (st, peer)) = (pair(), tcp_pair().await);
         let (r, w) = st.into_split();
         let a = ok(peer.local_addr());
         let mut c = ok(ClientTransport::new(BIND, a, a, cid, s, None));
         c.install_tcp_fallback(r, w);
-        c.tcp_since = Some(Instant::now() - Duration::from_secs(60));
-        c.last_eperm = Some(Instant::now() - Duration::from_secs(10));
-        c.udp_quiet_until = Instant::now();
+        (c.tcp_since, c.last_eperm, c.udp_quiet_until) = (Some(Instant::now() - Duration::from_secs(60)), Some(Instant::now() - Duration::from_secs(10)), Instant::now());
         (c, peer)
     }
 
@@ -2062,7 +2054,7 @@ mod tests {
         let srv = server_peer(7, server_s);
         let reply = srv.build_probe_reply(UdpHeader { flags: FLAG_PROBE, conn_id: 7, seq: 0 }).expect("Pong");
         assert_eq!(reply.get(..KEY_HINT_LEN), Some(key_hint(&header_key(client_s.master_secret())).as_slice()));
-        let (h, p) = unmask_header(strip_hint(&reply).expect("hint"), &header_key(client_s.master_secret())).expect("Pong header");
+        let (h, p) = unmask_header(&reply[KEY_HINT_LEN..], &header_key(client_s.master_secret())).expect("Pong header");
         ok(client_s.open_raw(h.seq, &data_aad(UdpHeader { flags: FLAG_PROBE, ..h }), &mut BytesMut::from(p)));
     }
 
@@ -2092,8 +2084,7 @@ mod tests {
         for lost in 0..=FEC_GROUP {
             for parity_first in [false, true] {
                 let (mut c, srv) = transports(7);
-                let key = c.epoch.keys.hdr;
-                let from = ok(c.hopper.load(0).expect("primary").local_addr());
+                let (key, from) = (c.epoch.keys.hdr, ok(c.hopper.load(0).expect("primary").local_addr()));
                 let expected: Vec<Vec<u8>> = (0..FEC_GROUP).map(|i| vec![i as u8 + 1; 64 + i]).collect();
                 let mut wire = Vec::new();
                 for plain in &expected {
@@ -2111,11 +2102,11 @@ mod tests {
                     }
                 }
                 wire.sort_by_key(|dg| {
-                    let h = unmask_header(strip_hint(dg).expect("hint"), &key).expect("header").0;
+                    let h = unmask_header(&dg[KEY_HINT_LEN..], &key).expect("header").0;
                     (h.flags & FLAG_FEC != 0, h.seq)
                 });
                 let km = ok(KeyMaterial::new(c.session.lock().expect("session").master_secret(), uplink));
-                let (h, payload) = unmask_header(strip_hint(&wire[FEC_GROUP]).expect("hint"), &key).expect("parity");
+                let (h, payload) = unmask_header(&wire[FEC_GROUP][KEY_HINT_LEN..], &key).expect("parity");
                 let (lens, mut xor) = ok(open_fec(&km.fec_tx, &km.salt_tx, h, payload));
                 xor[0] ^= 1; // Authenticated parity reconstructs data with an invalid AEAD tag.
                 let mut bad = ok(seal_fec(&km.fec_tx, &km.salt_tx, h, &lens, &xor));
@@ -2123,7 +2114,8 @@ mod tests {
                 let mut order: Vec<usize> = (0..FEC_GROUP).rev().filter(|i| *i != lost).collect();
                 order.insert(if parity_first { 0 } else { order.len() }, FEC_GROUP);
                 if lost < FEC_GROUP {
-                    order.extend(0..=FEC_GROUP); // Repeated data, including the recovered slot, delivers no duplicate.
+                    // Replay the recovered slot only after the receiver has proved recovery.
+                    order.extend((0..=FEC_GROUP).filter(|&i| i != lost));
                 }
                 let mut delivered = Vec::new();
                 for dg in std::iter::once(bad.as_slice()).chain(order.iter().map(|i| wire[*i].as_ref())) {
@@ -2137,7 +2129,13 @@ mod tests {
                     for _ in 0..FEC_GROUP {
                         delivered.push(ok(ok(tokio::time::timeout(Duration::from_secs(1), c.recv()).await)));
                     }
+                    if lost < FEC_GROUP {
+                        ok(srv.socket().send_to(&wire[lost], from).await);
+                    }
                     assert!(c.recv_once().await.is_none(), "duplicate after recovery");
+                } else if lost < FEC_GROUP {
+                    assert_eq!(srv.totals.fec.load(Ordering::Relaxed), 1);
+                    assert!(ok(srv.handle_datagram(&wire[lost], from)).is_empty());
                 }
                 delivered.sort();
                 assert_eq!(delivered, expected, "uplink={uplink} lost={lost} parity_first={parity_first}");
@@ -2158,8 +2156,7 @@ mod tests {
 
     #[tokio::test]
     async fn reused_udp_buffer_survives_fec_eviction_and_recovery() {
-        let (mut client, server) = transports(7);
-        let (mut raw, mut expected) = ([0; UDP_BUFFER_LEN], Vec::new());
+        let ((mut client, server), (mut raw, mut expected)) = (transports(7), ([0; UDP_BUFFER_LEN], Vec::new()));
         for seq in 0..128 {
             let data = vec![seq; 1900 - usize::from(seq % 7)];
             let ((_, dg, _), fec) = ok(server.prepare_send_with_fec(7, &data));
@@ -2215,8 +2212,7 @@ mod tests {
 
     #[tokio::test]
     async fn port_hopping_and_roaming() {
-        let cid: u64 = 0x1122334455667788;
-        let (mut c, srv) = transports(cid);
+        let (cid, (mut c, srv)) = (0x1122334455667788u64, transports(0x1122334455667788));
         let p0 = c.active_port();
         assert!(c.maybe_hop(Duration::from_millis(400)));
         assert_ne!(p0, c.active_port());
@@ -2245,8 +2241,7 @@ mod tests {
 
     #[tokio::test]
     async fn recv_once_is_bounded_and_delivers() {
-        let cid = 0x77u64;
-        let (mut c, srv) = transports(cid);
+        let (cid, (mut c, srv)) = (0x77u64, transports(0x77));
         assert!(c.recv_once().await.is_none());
         ok(srv.send(cid, b"once!").await);
         assert_eq!(ok(c.recv_once().await.expect("no datagram")), RecvEvent::Data(b"once!".to_vec()));
@@ -2267,7 +2262,7 @@ mod tests {
 
     #[tokio::test]
     async fn valid_probe_touches_peer_last_seen() {
-        let ((mut client_s, server_s), cid) = (pair(), 0x1234u64);
+        let (cid, (mut client_s, server_s)) = (0x1234u64, pair());
         let srv = server_peer(cid, server_s);
         ok(srv.peers.write()).get_mut(&cid).expect("peer").last_seen = Instant::now() - Duration::from_secs(200);
         assert!(srv.inactive_since(Duration::from_secs(180)).contains(&cid));
@@ -2321,8 +2316,7 @@ mod tests {
 
     #[tokio::test]
     async fn ipv6_outer_udp_pool_and_rebind() {
-        let (a, b) = pair();
-        let srv = ok(ServerTransport::new("[::1]:0".parse().expect("IPv6")));
+        let ((a, b), srv) = (pair(), ok(ServerTransport::new("[::1]:0".parse().expect("IPv6"))));
         let dest = ok(srv.socket().local_addr());
         let mut c = ok(ClientTransport::new(([0, 0, 0, 0], 0).into(), dest, dest, 7, a, None));
         c.rebind_primary_socket();
@@ -2462,8 +2456,7 @@ mod tests {
 
     #[test]
     fn fec_reorder_and_burst_loss() {
-        let (mut enc, mut dec) = (FecEncoder::default(), FecDecoder::default());
-        let packets: Vec<Vec<u8>> = (0..8u64).map(|i| vec![i as u8 + 1; 64]).collect();
+        let (mut enc, mut dec, packets): (_, _, Vec<Vec<u8>>) = (FecEncoder::default(), FecDecoder::default(), (0..8u64).map(|i| vec![i as u8 + 1; 64]).collect());
         let f = packets.iter().enumerate().find_map(|(i, p)| enc.push(i as u64, p)).expect("no fec");
         let h = parse_header(&f).expect("fec header");
         let (lens, xor) = (ok(parse_lens(&f, HEADER_LEN)), &f[HEADER_LEN + 16..]);
@@ -2482,15 +2475,14 @@ mod tests {
 
     #[tokio::test]
     async fn replayed_packet_cannot_hijack_address() {
-        let cid = 0xC1C2C3C4C5C6C7C8u64;
-        let (mut c, srv) = transports(cid);
+        let (cid, (mut c, srv)) = (0xC1C2C3C4C5C6C7C8u64, transports(0xC1C2C3C4C5C6C7C8));
         let hkey = c.epoch.keys.hdr;
         ok(c.send(b"legit").await);
         let (raw, from) = datagram(&srv).await;
         assert_eq!(ok(srv.handle_datagram(&raw, from)).len(), 1);
         let fake: SocketAddr = "127.0.0.1:54321".parse().unwrap_or_else(|_| unreachable!());
         let before = srv.addr_of(cid);
-        let (h, _) = unmask_header(strip_hint(&raw).unwrap_or_default(), &hkey).expect("header");
+        let (h, _) = unmask_header(&raw[KEY_HINT_LEN..], &hkey).expect("header");
         assert_eq!(data_aad(h), data_aad(h)); // AAD is address-independent (NAT-safe)
         assert!(matches!(srv.handle_datagram(&raw, fake), Err(TransportError::Crypto(kestrel_crypto::CryptoError::Replay))));
         assert_eq!(srv.addr_of(cid), before);
@@ -2498,20 +2490,19 @@ mod tests {
 
     #[tokio::test]
     async fn spoofed_probe_without_valid_tag_is_not_answered() {
-        let ((_, server_s), cid) = (pair(), 0x5151u64);
+        let (cid, (_, server_s)) = (0x5151u64, pair());
         let hkey = header_key(server_s.master_secret());
         let srv = server_peer(cid, server_s);
         let mut raw = vec![0u8; HEADER_LEN + 16];
         ok(write_header(&mut raw, UdpHeader { flags: FLAG_PROBE, conn_id: cid, seq: u64::MAX }));
         mask_raw(&mut raw, &hkey);
-        assert!(ServerTransport::is_probe(strip_hint(&raw).unwrap_or_default(), &hkey).is_some());
+        assert!(ServerTransport::is_probe(&raw[KEY_HINT_LEN..], &hkey).is_some());
         assert!(srv.check_probe(&raw).is_none());
     }
 
     #[tokio::test]
     async fn nat_rewritten_source_is_accepted_and_addr_updated_after_open() {
-        let cid = 0x1234567887654321u64;
-        let (c, srv) = transports(cid);
+        let (cid, (c, srv)) = (0x1234567887654321u64, transports(0x1234567887654321));
         let (srv_addr, stale) = (ok(srv.socket().local_addr()), ok("127.0.0.1:40000".parse()));
         ok(srv.peers.write()).get_mut(&cid).expect("peer").addr = stale;
         let nat_sock = ok(UdpSocket::bind("127.0.0.1:0").await);
@@ -2545,8 +2536,7 @@ mod tests {
 
     #[tokio::test]
     async fn two_clients_isolation_and_full_failback() {
-        let ((b_s, b_srv_s), ca, cb) = (pair(), 0xA000000000000001u64, 0xB000000000000002u64);
-        let (mut a, srv) = transports(ca);
+        let ((b_s, b_srv_s), ca, cb, (mut a, srv)) = (pair(), 0xA000000000000001u64, 0xB000000000000002u64, transports(0xA000000000000001));
         let srv_addr = ok(srv.socket.local_addr());
         ok(srv.register(cb, srv_addr, b_srv_s));
         let srv = Arc::new(srv);
@@ -2599,8 +2589,7 @@ mod tests {
 
     #[test]
     fn handshake_session_direction_roundtrip() {
-        let (mut client_s, mut server_s) = pair();
-        let plain = [0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 1, 10, 0, 0, 2, 10, 0, 0, 1, 0, 0];
+        let ((mut client_s, mut server_s), plain) = (pair(), [0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 1, 10, 0, 0, 2, 10, 0, 0, 1, 0, 0]);
         let aad = data_aad(UdpHeader { flags: 0, conn_id: 42, seq: server_s.tx_seq() });
         let (seq, b) = ok(seal_payload(&mut server_s, &aad, &plain));
         let mut buf = BytesMut::from(&b[HEADROOM..]);
@@ -2610,14 +2599,14 @@ mod tests {
 
     #[tokio::test]
     async fn process_payload_returns_decrypted_ipv4() {
-        let cid = 42u64;
-        let (mut c, srv) = transports(cid);
+        let (cid, (mut c, srv)) = (42u64, transports(42));
         let sink = c.hopper.load(0).expect("primary");
         let payload = [0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 1, 10, 0, 0, 2, 10, 0, 0, 1, 0, 0];
         ok(srv.send(cid, &payload).await);
         let mut raw = [0u8; 2048];
         let (n, _) = ok(sink.recv_from(&mut raw).await);
-        let (hdr, p) = unmask_header(strip_hint(&raw[..n]).unwrap_or_default(), &c.epoch.keys.hdr).expect("bad header");
+        let (hdr, p) = unmask_header(&raw[KEY_HINT_LEN..n], &c.epoch.keys.hdr).expect("bad header");
+        assert!(matches!(decrypt_data(&c.session, UdpHeader { flags: FLAG_PROBE, ..hdr }, p.to_vec()), Err(TransportError::Format)));
         let out = ok(c.process_payload(hdr, p, false).await).expect("no plaintext");
         assert_eq!(out.get(..2), Some(&[0x45, 0x00][..]));
         assert_eq!(out.as_slice(), &payload);
@@ -2625,8 +2614,7 @@ mod tests {
 
     #[tokio::test]
     async fn rekey_datagram_rotates_server_epoch() {
-        let (mut client, server) = pair();
-        let (cid, addr) = (0xABCDEFu64, ([127, 0, 0, 1], 4242).into());
+        let ((mut client, server), cid, addr) = (pair(), 0xABCDEFu64, ([127, 0, 0, 1], 4242).into());
         let st = server_peer(cid, server);
         let old_key = ok(ok(st.epoch(cid)).lock()).keys.hdr;
         client.set_tx_seq(REKEY_THRESHOLD);
@@ -2641,9 +2629,7 @@ mod tests {
 
     #[test]
     fn fec_cross_direction_must_fail() {
-        let m = [7u8; 32];
-        let lens = [8u16; FEC_GROUP];
-        let hdr = UdpHeader { flags: FLAG_FEC, conn_id: 1, seq: 0 };
+        let (m, lens, hdr) = ([7u8; 32], [8u16; FEC_GROUP], UdpHeader { flags: FLAG_FEC, conn_id: 1, seq: 0 });
         let (tx, rx) = (ok(fec_cipher(&m, true)), ok(fec_cipher(&m, false)));
         let (st, sr) = (fec_salt(&m, true), fec_salt(&m, false));
         for (cipher, salt, same) in [(&tx, &st, true), (&rx, &sr, false)] {
@@ -2654,20 +2640,18 @@ mod tests {
 
     #[test]
     fn header_mask_roundtrip() {
-        let key = [7u8; 32];
-        let hdr = data_aad(UdpHeader { flags: 0, conn_id: 42, seq: 9 });
+        let (key, hdr) = ([7u8; 32], data_aad(UdpHeader { flags: 0, conn_id: 42, seq: 9 }));
         let mut raw = [hdr.as_slice(), &[0xAA; 32]].concat();
         mask_raw(&mut raw, &key);
         assert_ne!(raw.get(KEY_HINT_LEN..KEY_HINT_LEN + HEADER_LEN), Some(hdr.as_slice()));
-        let (h, p) = unmask_header(strip_hint(&raw).expect("hint"), &key).expect("unmask");
+        let (h, p) = unmask_header(&raw[KEY_HINT_LEN..], &key).expect("unmask");
         assert_eq!(h, UdpHeader { flags: 0, conn_id: 42, seq: 9 });
         assert_eq!(p, &[0xAA; 32]);
     }
 
     #[test]
     fn hop_port_schedule_is_deterministic() {
-        let secret = [9u8; 32];
-        let range = [30000u16, 30100];
+        let (secret, range) = ([9u8; 32], [30000u16, 30100]);
         let a = derive_hop_port(&secret, 7, range);
         assert_eq!(a, derive_hop_port(&secret, 7, range));
         assert!((30000..=30100).contains(&a));
@@ -2676,10 +2660,10 @@ mod tests {
 
     #[test]
     fn header_roundtrip() {
-        let h = UdpHeader { flags: 0, conn_id: 42, seq: 99 };
-        let mut b = [0u8; HEADER_LEN];
+        let (h, mut b) = (UdpHeader { flags: 0, conn_id: 42, seq: 99 }, [0u8; HEADER_LEN]);
         ok(write_header(&mut b, h));
         assert_eq!(parse_header(&b), Some(h));
+        assert!(matches!(decrypt_data(&Mutex::new(pair().0), UdpHeader { flags: FLAG_PROBE, ..h }, Vec::new()), Err(TransportError::Format)));
         let mut bad = b;
         bad[0] |= 0x80;
         assert_eq!(parse_header(&bad), None);
@@ -2701,8 +2685,7 @@ mod tests {
 
     #[tokio::test]
     async fn server_rekey_reaches_client() {
-        let cid = 0x52u64;
-        let (mut cli, srv) = transports(cid);
+        let (cid, (mut cli, srv)) = (0x52u64, transports(0x52));
         ok(srv.session(cid).expect("session").lock()).set_tx_seq(REKEY_THRESHOLD);
         ok(srv.send(cid, b"x").await);
         let want = *ok(ok(srv.session(cid).ok_or(TransportError::Length)).lock()).master_secret();
@@ -2772,7 +2755,7 @@ mod tests {
 
     async fn receive_control(c: &mut ClientTransport, wire: &[u8]) {
         let key = if wire[..KEY_HINT_LEN] == key_hint(&c.epoch.keys.hdr) { c.epoch.keys.hdr } else { c.epoch.old.as_ref().expect("grace").keys.hdr };
-        let (h, ct) = unmask_header(strip_hint(wire).expect("hint"), &key).expect("control header");
+        let (h, ct) = unmask_header(&wire[KEY_HINT_LEN..], &key).expect("control header");
         assert!(matches!(h.flags, FLAG_REKEY | FLAG_REKEY_ACK));
         let _ = c.process_payload(h, ct, key != c.epoch.keys.hdr).await;
     }
@@ -2846,14 +2829,13 @@ mod tests {
             ok(c.session.lock()).set_tx_seq(REKEY_THRESHOLD);
             assert!(ok(c.epoch.poll(&c.session, 7)).is_some());
             c.epoch.old.as_mut().expect("pending grace").until = EpochInstant::now() - Duration::from_secs(1);
-            assert!(matches!(c.epoch.poll(&c.session, 7), Err(TransportError::Timeout)));
+            assert!(ok(c.epoch.poll(&c.session, 7)).is_none() && c.epoch.pending.is_none());
         }
     }
 
     #[tokio::test]
     async fn server_rekey_reindex_hint() {
-        let cid = 0x99u64;
-        let (_c, st) = transports(cid);
+        let (cid, (_c, st)) = (0x99u64, transports(0x99));
         ok(st.session(cid).expect("session").lock()).set_tx_seq(REKEY_THRESHOLD);
         let old_hint = key_hint(&ok(ok(st.epoch(cid)).lock()).keys.hdr);
         ok(st.send(cid, b"x").await);

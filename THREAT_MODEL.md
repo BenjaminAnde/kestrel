@@ -1,9 +1,9 @@
-# Kestrel v3.2.5 — Threat Model
+# Kestrel v3.2.6 — Threat Model
 
 Reviewed **2026-12-13** for **Wire v4**, incompatible with Wire v3 (`v3.1.x`). This model covers Kestrel's own
 handshake, traffic protection and Linux integration. Read it alongside
-[SPEC.md](SPEC.md), the [v3.1.0 audit](AUDIT.md),
-[v3.2.0 verification](docs/VERIFICATION_V320.md) and the
+[SPEC.md](SPEC.md), the [unified audit](AUDIT.md),
+[v3.2.6 verification](docs/VERIFICATION.md) and the
 [technical debt register](docs/TECH_DEBT.md).
 
 ## 1. Assets
@@ -82,6 +82,7 @@ frames. Clients currently share a server-level stealth PSK.
 
 - **Defenses:** per-session AEAD keys, directional FEC keys/salts, replay windows,
   tunnel source ownership checks, destination ACLs and bounded FEC state.
+  The daemon admits at most 1,024 transport entries, including migration aliases.
   Migration authenticates the new session, binds both connection IDs in AAD,
   requires an active old session younger than 180 s and compares an old-master
   keyed proof in constant time. Shared NAT or a changed source IP grants no
@@ -101,13 +102,14 @@ Can inspect world-readable files, process arguments and metadata; access to
 signals and `/proc` depends on host permissions.
 
 - **Defenses:** generated configs use `umask 077`; Unix startup requires regular
-  non-symlink `0600` files owned by the effective UID or root; config `Debug`
+  non-symlink `0600` files owned by the effective UID or root. The loader opens
+  with `O_NOFOLLOW`, checks the descriptor and reads from it. Config `Debug`
   redacts secrets. Default TUN client routing
   includes an `nftables` kill-switch and IPv4/IPv6 split routes. `resolvectl`, when
   available, pins DNS to the tunnel. Services restrict capabilities and filesystem
   access, and normal signal/error paths roll back managed state.
-- **Residual risks:** operators must protect config paths and directory ownership;
-  the metadata check and subsequent file read are separate operations. A URI
+- **Residual risks:** operators must protect config paths and directory ownership.
+  `O_NOFOLLOW` covers the last path component. A URI
   passed on the command line can be visible through process metadata and shell
   history; use a protected config file where that exposure matters. Root or a
   compromised host remains outside the model. Abrupt termination requires an
@@ -124,7 +126,8 @@ The userspace client does not change host routing or enable a host kill-switch.
 Any process that can reach a configured listener can use the tunnel and consume
 its 64 shared slots. Loopback restricts access to the host, including other local
 users. The listeners have no authentication or encryption on the application
-side. A non-loopback bind extends this trust boundary to the reachable network.
+side. A non-loopback bind requires `KESTREL_PROXY_EXTERNAL=1` and extends this
+trust boundary to the reachable network.
 The client limits negotiation to eight seconds and bounds HTTP headers to 8 KiB.
 Established connections can remain open indefinitely. UDP associations pin the
 TCP peer IP and the first accepted UDP source port until the control stream ends.
@@ -181,7 +184,7 @@ Can attempt to substitute installer content, release binaries or dependencies.
    and cosign identity/issuer; SBOM and provenance are additional release records,
    rather than automatic proofs checked by that installer.
 8. **Local operator → daemon.** The optional Unix listener uses `0600` and
-   checks the effective UID. Its owner can inspect addresses and client IDs,
+   checks both effective UID and GID. Its owner can inspect addresses and client IDs,
    disconnect sessions and reload credentials from the startup path. Protect
    both parent directories from replacement by other users. Short `cid_tag`
    values can collide. Ambiguous kicks fail, and a tag alone conveys no authority.
@@ -205,5 +208,5 @@ Kestrel has undergone **four AI-assisted audits** and has **not received an
 independent human security audit**. Stage 1 preserves the coverage of the
 99-test v3.1.1 baseline and adds migration, TCP/UDP rekey, quota isolation,
 padding, timeout relay and IPv6 regressions. The
-[v3.2.5 verification](docs/VERIFICATION_V325.md) records current counts, checks and
+[v3.2.6 verification](docs/VERIFICATION.md) records current counts, checks and
 their scope. [ROADMAP.md](ROADMAP.md) tracks planned assurance work.

@@ -2,10 +2,11 @@
 
 Updated **2026-12-13**. This document consolidates the optimization register
 formerly in `OPT.md` and the feature proposals formerly in `IDEA.md`.
-Items below are proposals unless explicitly marked as implemented. The approved
-[v3.1.1–v3.2.5 plan](docs/ROADMAP_V325.md) assigns release scope and acceptance
-criteria. [TECH_DEBT.md](docs/TECH_DEBT.md) describes current limitations.
-The [Stage 4 verification](docs/VERIFICATION_V325.md) records the v3.2.5 checks.
+Items below are proposals unless explicitly marked as implemented. The historical
+v3.1.1–v3.2.5 plan is summarized in
+[VERIFICATION.md](docs/VERIFICATION.md). [TECH_DEBT.md](docs/TECH_DEBT.md)
+describes current limitations. The [unified audit](AUDIT.md) records release
+scope and acceptance evidence.
 
 | v3.2.5 implementation | Current / ceiling | Headroom |
 | :--- | ---: | ---: |
@@ -25,7 +26,7 @@ remain open until their operators provide the WAN captures and audit report.
 
 ## Stage 3 · v3.2.4 — Closed
 
-All **109** [v3.2.2 tests](docs/VERIFICATION_V322.md) plus five regressions
+All **109** [v3.2.2 tests](docs/VERIFICATION.md#v322) plus five regressions
 pass on Wire v4. The [operator guide](README.md#local-administration) covers
 the `0600` Unix control socket, live KEM, PSK and quota reload via `SIGHUP`
 or `rotate`, `kick`, `--log-json` and Prometheus metrics. The `tunnel_cidr`
@@ -38,12 +39,12 @@ both roles. Large-scale load and WAN measurements remain open.
 ## Stage 2 · v3.2.2 — Closed
 
 The release preserves Wire v4 and passes **109 tests**, including all 107 from
-[v3.2.0](docs/VERIFICATION_V320.md). Production code fell by 297 lines and
+[v3.2.0](docs/VERIFICATION.md#v320). Production code fell by 297 lines and
 test code grew by 50. The four new stateful targets bring the total to **11**.
 
 ## Planned Optimizations (LoC reduction)
 
-[Stage 0](docs/VERIFICATION_V311.md) met its preliminary checkpoint at
+[Stage 0](docs/VERIFICATION.md#v311) met its preliminary checkpoint at
 **4897 production / 1949 test LoC** with all **94 original tests** passing.
 It finished at **4925 / 1999** with **99 tests** after behavior fixes.
 
@@ -218,4 +219,4 @@ size check.
 
 1. Preserve Wire v4 compatibility and budget for new tests before adding features.
 2. Collect 24-hour multi-region WAN results and arrange the independent audit
-   specified in the [approved plan](docs/ROADMAP_V325.md).
+   specified in the consolidated release history in [VERIFICATION.md](docs/VERIFICATION.md).

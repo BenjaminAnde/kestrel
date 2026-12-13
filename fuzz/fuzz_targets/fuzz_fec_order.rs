@@ -7,7 +7,9 @@ libfuzzer_sys::fuzz_target!(|ops: &[u8]| {
     // Eight aligned sequence bytes XOR to zero. Replacing slot zero gives parity 0xff ^ base.
     let data = |seq: u64| [if seq % 8 == 0 { 0xff } else { seq as u8 }; N];
     if ops.first().is_some_and(|op| op & 128 != 0) {
-        for seq in 0..128 { dec.on_data(seq, &data(seq)); }
+        for seq in 0..128 {
+            dec.on_data(seq, &data(seq));
+        }
         assert_eq!(dec.buffered_bytes(), MAX_FEC_BYTES_PER_PEER);
     }
     for &op in ops.iter().take(512) {

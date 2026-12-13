@@ -23,9 +23,7 @@
 - [ ] Documentation links, commands, versions and recorded metrics checked
 
 <!-- For docs-only changes, identify checks that do not apply and record the
-     documentation validation performed. Current v3.2.0 baseline: 5112/5200
-     production LoC, 2149/2250 test LoC, 107 tests. See CONTRIBUTING.md.
-     Stage 1 also requires <=5120 production / <=2150 test LoC. -->
+     documentation validation performed. See CONTRIBUTING.md for the current split LoC budget. -->
 
 ## Related issues
 

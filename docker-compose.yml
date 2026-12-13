@@ -1,7 +1,7 @@
 services:
   client:
     build: .
-    image: kestrel:3.2.5
+    image: kestrel:3.2.6
     user: "${KESTREL_UID:-10001}:${KESTREL_GID:-10001}"
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

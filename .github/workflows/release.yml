@@ -25,7 +25,9 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@bc2d2e71bd35c5549942babaa51a89c586b981d1 # v2.8.1
       - name: rustfmt
-        run: cargo fmt --all -- --check
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path fuzz/Cargo.toml --all --check
       - name: cargo test --workspace
         run: cargo test --workspace --locked
       - name: cargo clippy --workspace --all-targets
@@ -137,15 +139,39 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version="$VERSION"
-          [[ "$version" == v* ]] || version="v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          version="v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          if [[ "$GITHUB_REF" == refs/tags/v* && "$version" != "$VERSION" ]]; then
+            echo "tag $VERSION differs from workspace $version" >&2
+            exit 1
+          fi
           out="kestrel-${version}-linux-${TARGET/x86_64-unknown-linux-gnu/x86_64}"
           out="${out/aarch64-unknown-linux-gnu/aarch64}"
           stage="dist/$out"
           mkdir -p "$stage"
           cp "target/$TARGET/release/kestrel" "target/$TARGET/release/kestreld" "$stage/"
-          cp LICENSE README.md SPEC.md server.toml.example client.toml.example "$stage/"
+          # Include the unified release review and verification record so the
+          # archive never points at removed per-version documents.
+          cp LICENSE README.md SPEC.md AUDIT.md BENCHMARKS.md CHANGELOG.md CONTRIBUTING.md RELEASE.md ROADMAP.md THREAT_MODEL.md \
+            server.toml.example client.toml.example "$stage/"
+          mkdir -p "$stage/docs"
+          cp docs/OPENWRT.md docs/TECH_DEBT.md docs/VERIFICATION.md "$stage/docs/"
           cp deploy/kestreld.service "$stage/"
+          # Keep local archive links and point omitted files at the exact source commit.
+          python3 - "$stage" <<'PY'
+          import os, pathlib, re, sys
+          stage = pathlib.Path(sys.argv[1])
+          def target(match):
+              url = match[1]
+              path = pathlib.Path(url.split('#', 1)[0])
+              if (stage / path).exists():
+                  return match[0]
+              if not path.exists():
+                  sys.exit(f'Missing documentation target {url}')
+              kind = 'tree' if path.is_dir() else 'blob'
+              return f"](https://github.com/{os.environ['GITHUB_REPOSITORY']}/{kind}/{os.environ['GITHUB_SHA']}/{url})"
+          for doc in stage.glob('*.md'):
+              doc.write_text(re.sub(r'\]\((?!#|[a-z]+:)([^)]+)\)', target, doc.read_text()))
+          PY
           tar -czf "$out.tar.gz" -C dist "$out"
           sha256sum "$out.tar.gz" > "$out.sha256"
 
@@ -192,7 +218,7 @@ jobs:
                   {"name": name + ".sbom.json", "digest": {"sha256": digest(name + ".sbom.json").split(":")[1]}},
               ],
           }
-          open("provenance.json", "w").write(json.dumps(prov, indent=2))
+          open(name + ".provenance.json", "w").write(json.dumps(prov, indent=2))
           ' "$out"
           printf 'ARTIFACT=%s\n' "$out" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -203,7 +229,7 @@ jobs:
             *.sha256
             *.bundle
             *.sbom.json
-            provenance.json
+            *.provenance.json
           if-no-files-found: error
 
   release:
@@ -226,4 +252,4 @@ jobs:
             artifacts/*.sha256
             artifacts/*.bundle
             artifacts/*.sbom.json
-            artifacts/provenance.json
+            artifacts/*.provenance.json

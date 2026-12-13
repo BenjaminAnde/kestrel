@@ -71,6 +71,21 @@ def request(proxy, data, expected, source=None):
         assert received == (source.encode() + b'\n' + payload if source else b''), received[:50]
 
 
+def recv_exact(sock, size, timeout):
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    while len(data) < size:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f'incomplete reply ({len(data)}/{size})')
+        sock.settimeout(remaining)
+        chunk = sock.recv(size - len(data))
+        if not chunk:
+            raise EOFError(f'incomplete reply ({len(data)}/{size})')
+        data.extend(chunk)
+    return bytes(data)
+
+
 def client_checks():
     assert os.geteuid() != 0
     port = struct.pack('!H', PORT)
@@ -88,7 +103,7 @@ def client_checks():
     request(8080, b'CONNECT 10.0.0.1:42124 HTTP/1.1\r\n\r\n', b'HTTP/1.1 502 Bad Gateway\r\n\r\n')
     with socket.create_connection(('127.0.0.1', 1080), timeout=5) as ctl, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
         ctl.sendall(b'\x05\x01\0\x05\x03\0\x01' + bytes(6))
-        reply = ctl.recv(12, socket.MSG_WAITALL)
+        reply = recv_exact(ctl, 12, 5)
         assert reply[:10] == b'\x05\0\x05\0\0\x01\x7f\0\0\x01'
         udp.settimeout(3)
         udp.connect(('127.0.0.1', int.from_bytes(reply[-2:], 'big')))

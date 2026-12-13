@@ -1,8 +1,8 @@
-# Kestrel v3.2.5 — Protocol Specification
+# Kestrel v3.2.6 — Protocol Specification
 
-Reviewed **2026-12-13** against v3.2.5. **Wire v4** is frozen across v3.2.0, v3.2.2, v3.2.4 and v3.2.5.
+Reviewed **2026-12-13** against v3.2.6. **Wire v4** is frozen across v3.2.0–v3.2.6.
 See [THREAT_MODEL.md](THREAT_MODEL.md) for trust assumptions and
-[v3.2.5 verification](docs/VERIFICATION_V325.md) for release checks.
+[v3.2.6 verification](docs/VERIFICATION.md) for release checks.
 
 ## 1. Scope and Conventions
 
@@ -265,7 +265,7 @@ handling its own controls while TCP uses a separate session and epoch.
 ACKs use the same 19-byte header with magic/UDP flag `0x09`, a fresh new-epoch
 sequence number, and body `epoch_seq[8] || AEAD_new(empty)`, where `epoch_seq`
 is the request's old-epoch sequence. ACK AAD is `conn_id[8] || epoch_seq[8]`.
-The initiator retires its pending request only after authenticating this ACK
+The initiator marks a request acknowledged only after authenticating this ACK
 and matching `epoch_seq`. Duplicate authenticated requests are recognized by
 sequence and ciphertext digest during grace and produce a fresh ACK, without
 deriving the epoch twice. If proposals cross, the client's proposal wins;
@@ -274,13 +274,14 @@ the server derives it from the retained old master and cancels its own request.
 RTT starts at 50 ms and uses an EWMA from ACKs of requests not retransmitted.
 The retry interval is `clamp(2 * RTT, 100 ms, 2 s)`; the overlap is
 `clamp(16 * retry_interval, 3 s, 30 s)`. The initiator retransmits the identical
-request until ACK, retaining the old session with its own replay state. Old
+request until ACK or grace expiry, retaining the old session with its own replay state. Old
 data is authenticated during overlap, while old FEC is discarded and cannot
 enter the new epoch's decoder. Both FEC accumulators reset at epoch changes.
 Server lookup indexes both current and grace hints and removes expired hints.
-Polling removes expired key material; pending requests beyond overlap fail
-with a timeout and require a fresh handshake. The server polls every 50 ms;
-client receive/send polls also drive retries while idle.
+Polling removes expired key material and clears the associated pending request.
+If the peer rotated and all ACKs were lost, the new epoch remains usable. Loss
+of every request can still require a fresh handshake. Server maintenance visits
+one of eight groups per 50 ms tick. Client timers and sends also drive retries.
 
 ## 7. UDP Datagram: Masked 17-Byte Header
 
@@ -467,7 +468,8 @@ sees the existing address ownership rules, with no proxy command, hostname
 extension or new transport flag. A TCP fallback retains the original addresses.
 A new assignment on reconnect discards the old sockets and queued packets.
 
-The local frontend accepts SOCKS5 method `0x00` with `CONNECT` or `UDP ASSOCIATE`
+Listeners default to loopback-only binds. `KESTREL_PROXY_EXTERNAL=1` permits
+other bind addresses. The local frontend accepts SOCKS5 method `0x00` with `CONNECT` or `UDP ASSOCIATE`
 and HTTP/1.1 `CONNECT`. The TCP success response follows the inner handshake.
 UDP uses the TCP peer IP and pins the sender port. SOCKS fragments are discarded.
 Domain queries use the assigned IP stack and configured numeric resolver.
@@ -487,7 +489,7 @@ addresses. No host routes, resolver settings or packet filters are installed.
   Kestrel's composition and wire protocol are custom. Runtime CPU detection
   selects the AEAD; dependency assurance does not establish a protocol audit.
   Connection identifiers in logs use `BLAKE3(conn_id)[0..4]`. The optional
-  `0600` Unix socket checks the caller's UID and exposes peer addresses and
+  `0600` Unix socket checks the caller's UID and GID and exposes peer addresses and
   counters to the daemon owner. See [local administration](README.md#local-administration).
 - **Audit notice:** Four AI-assisted audits informed the implementation. It has
   not received an independent human security audit. See [AUDIT.md](AUDIT.md).

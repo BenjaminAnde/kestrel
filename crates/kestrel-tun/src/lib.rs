@@ -322,7 +322,7 @@ pub fn extract_addrs(packet: &[u8]) -> Option<(IpAddr, IpAddr)> {
     match first >> 4 {
         // IPv4 options are deliberately unsupported by the TUN/ACL contract.
         4 if first & 0x0F == 5 && packet.len() >= 20 => Some((IpAddr::V4(read_v4(packet, 12)?), IpAddr::V4(read_v4(packet, 16)?))),
-        6 if packet.len() >= 40 => Some((IpAddr::V6(read_v6(packet, 8)?), IpAddr::V6(read_v6(packet, 24)?))),
+        6 if packet.len() >= 40 && matches!(packet[6], 6 | 17 | 58) => Some((IpAddr::V6(read_v6(packet, 8)?), IpAddr::V6(read_v6(packet, 24)?))),
         _ => None,
     }
 }
@@ -361,6 +361,9 @@ mod tests {
         assert!(t.allows_in(&good, 2));
         assert!(!t.allows_in(&spoof, 2));
         assert_eq!(extract_addrs(&[]), None);
+        for next in 0..=u8::MAX {
+            assert_eq!(extract_addrs(&[&[0x60, 0, 0, 0, 0, 0, next, 64][..], &[0; 32]].concat()).is_some(), [6, 17, 58].contains(&next));
+        }
     }
 
     #[test]

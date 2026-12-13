@@ -57,5 +57,6 @@ async fn exercise() {
             n = net.recv(&mut ip) => server.send(7, &ip[..n.unwrap()]).await.unwrap(),
         }
     }
-    child.kill().await.unwrap();
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(child.id().unwrap() as i32), nix::sys::signal::Signal::SIGTERM).unwrap();
+    assert!(child.wait().await.unwrap().success());
 }

@@ -1,412 +1,490 @@
 # Kestrel
 
-**A post-quantum VPN in Rust with a rootless SOCKS5 and HTTP CONNECT client.**
+**Post-Quantum Anti-DPI Layer-3 VPN & Rootless Proxy in < 5,200 LoC of Safe Rust**
 
-[![Build](https://github.com/BenjaminAnde/kestrel/actions/workflows/release.yml/badge.svg)](https://github.com/BenjaminAnde/kestrel/actions/workflows/release.yml)
-[![Release v3.2.5](https://img.shields.io/badge/release-v3.2.5-blue)](https://github.com/BenjaminAnde/kestrel/releases/tag/v3.2.5)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![Production LoC: 5180 / 5200](https://img.shields.io/badge/production%20LoC-5180%20%2F%205200-success)](#safety-and-size)
-[![Test LoC: 2238 / 2250](https://img.shields.io/badge/test%20LoC-2238%20%2F%202250-success)](#safety-and-size)
-[![Unsafe code forbidden](https://img.shields.io/badge/Rust-%23!%5Bforbid(unsafe__code)%5D-success)](#safety-and-size)
+[![Release v3.2.6](https://img.shields.io/badge/Release-v3.2.6-2563eb)](CHANGELOG.md)
+[![Wire Protocol v4](https://img.shields.io/badge/Wire_Protocol-v4-2563eb)](SPEC.md)
+[![Rust 1.100+ (Edition 2024)](https://img.shields.io/badge/Rust-1.100%2B%20%28Edition%202024%29-b45309)](CONTRIBUTING.md)
+[![License MIT](https://img.shields.io/badge/License-MIT-475569)](LICENSE)
+[![unsafe 0%](https://img.shields.io/badge/unsafe-0%25-15803d)](AUDIT.md)
+[![Tests 115 passing](https://img.shields.io/badge/Tests-115_passing-15803d)](docs/VERIFICATION.md)
+[![Coverage 84.2%](https://img.shields.io/badge/Coverage-84.2%25-15803d)](docs/VERIFICATION.md)
+[![Audit 0 advisories](https://img.shields.io/badge/Audit-0_advisories-15803d)](AUDIT.md)
 
-Kestrel connects Linux hosts through an encrypted Layer 3 tunnel. It combines
-hybrid X25519 + ML-KEM-768 key exchange, a Chrome-shaped handshake, masked UDP
-datagrams and automatic TCP fallback in a small Rust workspace.
+Kestrel carries IPv4 and IPv6 traffic between Linux hosts. Use a **TUN device**
+to route the host through a VPN, or point selected applications at a **rootless
+SOCKS5 or HTTP CONNECT proxy**. Both clients send ordinary IP packets to the
+same `kestreld` server over Wire v4.
 
-**v3.2.5 · Wire v4 · compatible with v3.2.0, v3.2.2 and v3.2.4.** Wire v3
-(`v3.1.x`) requires an upgrade at both ends. Use a [local proxy](#rootless-client)
-for selected applications or a TUN device for host routing. Both modes connect
-to the same server. See the [changelog](CHANGELOG.md#325---2026-12-13),
-[verification results](docs/VERIFICATION_V325.md) and [technical debt register](docs/TECH_DEBT.md).
-The project has undergone **four AI-assisted audits** and has **not received
-an independent human security audit**.
+| Deployment | What Kestrel adds |
+| --- | --- |
+| System VPN | Hybrid X25519 + ML-KEM-768 key exchange, a Chrome-shaped TLS 1.3 ClientHello and a bounded decoy relay for active probes |
+| Application proxy | An in-process dual-stack TCP/IP stack with tunneled DNS and SOCKS5 UDP support, without host route or firewall changes |
+| Both modes | Bidirectional 8+1 XOR-FEC over UDP and automatic UDP ↔ TCP migration that preserves the assigned tunnel addresses |
 
-## Table of Contents
+**Compatibility** · v3.2.6 interoperates with v3.2.0–v3.2.5 in either role.
+Upgrade both ends when moving from Wire v3 (`v3.1.x`).
 
-- [Why Kestrel?](#why-kestrel)
-- [How It Works](#how-it-works)
-- [Quick Start](#quick-start)
-- [Rootless client](#rootless-client)
-- [Docker and OpenWrt](#docker-and-openwrt)
-- [Local Administration](#local-administration)
-- [Security & Threat Model](#security--threat-model)
-- [Testing & Audits](#testing--audits)
-- [Building from Source](#building-from-source)
-- [Safety and Size](#safety-and-size)
-- [Documentation](#documentation)
-- [Contributing & License](#contributing--license)
+[Quick start](#deployment--quick-start) · [Benchmarks](#tunnel-benchmarks) ·
+[Architecture](#architecture--protocol-diagrams) · [Operations](#local-administration) ·
+[Documentation](#documentation-map)
 
-## Why Kestrel?
+## Verified Engineering Telemetry & Benchmarks
 
-Kestrel focuses on protecting traffic on networks that inspect or block tunnel
-protocols, while keeping its implementation small enough to review.
+### Release checks for v3.2.6
 
-| Capability | Kestrel v3.2.5 | WireGuard | Xray / REALITY |
-| :--- | :--- | :--- | :--- |
-| Key exchange | Hybrid X25519 + ML-KEM-768 | Noise IK with Curve25519; optional PSK | Depends on transport and configuration |
-| Handshake shape | Chrome-shaped TLS 1.3 ClientHello | WireGuard handshake | TLS-shaped REALITY handshake |
-| Active-probing response | Relay to a real decoy site | Unauthenticated packets are dropped | Real target fallback |
-| UDP data plane | Masked 17-byte header, 8-byte key hint, junk datagrams | Fixed protocol framing | Depends on selected transport |
-| Destination port hopping | BLAKE3 schedule, 45-second slots | No built-in hopping | Configuration-dependent |
-| Loss handling | Bidirectional XOR-FEC (8+1), TCP fallback | Relies on encapsulated protocols for data retransmission | Depends on selected transport |
-| IP transport | IPv4 + IPv6 via TUN or userspace SOCKS5 / HTTP CONNECT | IPv4 + IPv6 through TUN | Proxy routing with optional TUN integration |
-| Implementation | Rust; `#![forbid(unsafe_code)]` in project crates | Primarily C in the Linux kernel implementation | Go |
-| Size budget | **5180 / 5200 production LoC**, **2238 / 2250 test LoC** | Different scope and accounting | Different scope and accounting |
+The [audit](AUDIT.md) and [verification record](docs/VERIFICATION.md) cover
+the Linux release candidate. The badges summarize that snapshot. The dependency
+audit checks for known advisories. **An independent human security audit is still pending.**
 
-This comparison describes protocol capabilities, rather than measured speed or
-equivalent security assurance. Xray behavior varies by version and configuration.
+| Workspace crate or budget | Rust LoC | Responsibility |
+| --- | ---: | --- |
+| `kestrel-crypto` | 458 | Hybrid exchange, session keys, AEAD and replay windows |
+| `kestrel-stealth` | 795 | Handshake records, admission, replay filter and decoy relay |
+| `kestrel-transport` | 1,736 | UDP framing, FEC, pacing, migration and rekey |
+| `kestrel-tun` | 277 | TUN I/O, IP parsing and prefix routing |
+| `kestrel-cli` | 1,912 | Both binaries, userspace proxy, configuration and Linux network setup |
+| **Production total** | **5,178 / 5,200** | **22 lines available** |
+| **Tests + fuzz targets** | **2,250 / 2,250** | **Separate budget, fully allocated** |
 
-## How It Works
+`bash scripts/check_loc.sh` counts Rust with `tokei` and splits each source file
+at the first `#[cfg(test)]` marker. The test budget also includes integration
+tests and the separate fuzz workspace. See [Contributing](CONTRIBUTING.md).
+
+| Check | Recorded result |
+| --- | --- |
+| Project Rust | **0** uses of `unsafe` under `#![forbid(unsafe_code)]` across 21 crate and target roots |
+| Production code | **0** calls to `.unwrap()`, `.expect()`, `todo!()` or `unimplemented!()` |
+| Workspace tests | **115 passed**, 0 failed, 0 ignored |
+| Fuzz builds | **11/11** targets compile |
+| LLVM line coverage | **84.20%** workspace, **62.89%** client binary source (`kestrel.rs`) |
+| Locked package graph | **196** packages in the root lockfile, including 191 external packages and 5 workspace crates |
+| Dependency checks | `cargo audit` found **0 known vulnerabilities**. `cargo deny check` passed advisories, bans, licenses and sources. |
+| Linux network tests | `FAIL_COUNT=0` in network namespaces. Rootless proxy checks passed. Mixed v3.2.5 ↔ v3.2.6 pairs delivered 3/3 IPv4 and 3/3 IPv6 replies in each direction. |
+
+### Tunnel benchmarks
+
+[BENCHMARKS.md](BENCHMARKS.md) reports **v3.2.2 release binaries** measured on
+2026-12-13. Each cell is the median of three runs on one Linux host. The workload
+was a single 10-second TCP download through each path, including the UDP tunnel.
+
+| Path | Server egress loss or condition | Mbps received | RTT p50 / p95 (ms) | Aggregate CPU | FEC recoveries |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Direct `veth` | 0% | 909.902 | 20.0 / 20.1 | 12.2% | — |
+| Direct `veth` | 15% | 0.839 | 20.1 / 20.1 | 0.2% | — |
+| Kestrel UDP + XOR-FEC | 0% | 206.763 | 20.3 / 22.2 | 105.6% | 4 |
+| Kestrel UDP + XOR-FEC | 15% | 1.153 | 20.4 / 21.1 | 3.5% | 65 |
+| Kestrel TCP fallback | UDP blocked | 255.951 | 49.8 / 87.4 | 104.6% | — |
+
+- **Host** — Intel Core i5-3570 at 3.40 GHz with AES-NI and PCLMULQDQ,
+  Linux 6.17.0-29-generic x86_64, Rust 1.100.0, thin LTO, one codegen unit.
+- **Network** — Two namespaces joined by `veth` (MTU 1500), TUN MTU 1340,
+  TSO/GSO/GRO disabled. Server egress `tc netem` added 20 ms delay with a
+  10,000-packet queue. The client blocked outbound UDP for the fallback profile.
+- **Sampling** — `iperf3` 3.16 in reverse mode (`-R`) with 20 Hz ICMP probes.
+  CPU sums both endpoints, including `iperf3`, with 100% equal to one core.
+  The 50 Mbps client pacer applied to the uplink only.
+
+All six UDP downloads stayed on UDP. An authenticated reconstruction can arrive
+before the original packet, even at 0% configured loss. The direct and tunneled
+profiles differ in MTU and encapsulation, so the comparison cannot isolate the
+effect of FEC. The [benchmark report](BENCHMARKS.md) includes individual runs,
+binary hashes and reproduction commands.
+
+## Architecture & Protocol Diagrams
+
+### Crates and trust boundaries
+
+Solid arrows show direct crate dependencies. Dashed arrows mark external inputs
+and the transport crate's test-only dependency on `kestrel-tun`.
 
 ```mermaid
 flowchart LR
-    TUN["TUN · IPv4 / IPv6"] --> Crypto["Crypto · directional AEAD"]
-    Proxy["SOCKS5 / HTTP CONNECT"] --> Stack["Userspace TCP/IP"] --> Crypto
-    Crypto --> Obfuscation["Obfuscation · masked header + XOR-FEC"]
-    Obfuscation --> UDP["UDP · port hopping"]
-    UDP --> Peer["Peer · authenticate, decrypt, route to TUN"]
-    Crypto --> TCP["TCP fallback · TLS-shaped application records"]
-    TCP --> Peer
-    Handshake["TCP handshake · X25519 + ML-KEM-768 + stealth PSK"] -.-> Crypto
+    Host["Local apps and operator"] -.-> CLI
+    Net["Untrusted network"] -. TCP .-> S
+    Net -. UDP .-> T
+    subgraph Main["Release workspace"]
+        CLI["kestrel-cli<br/>kestrel · kestreld · proxy"] --> T["kestrel-transport"]
+        CLI --> S["kestrel-stealth"]
+        CLI --> U["kestrel-tun"]
+        CLI --> K["kestrel-crypto"]
+        T --> S
+        T --> K
+        T -. dev .-> U
+        S --> K
+        U --> K
+    end
+    subgraph Tests["Separate workspace"]
+        F["kestrel-fuzz"]
+    end
+    F --> T
+    F --> S
+    F --> U
+    F --> K
 ```
 
-The TCP handshake establishes session keys and assigns tunnel addresses. Normal
-traffic uses UDP; one parity packet can recover one missing packet in a group of
-eight. When the quality monitor detects blocked or degraded UDP, the client
-opens a TCP fallback connection and proves possession of the old session master
-before adopting its tunnel addresses. Rekey requests and authenticated ACKs work
-on both transports, including sustained TCP fallback. Authenticated UDP probes
-allow it to return to UDP. The receive path authenticates traffic before TUN delivery.
+The proxy runs inside `kestrel`. Only the TUN path needs host network privileges.
+The `kestrel-fuzz` workspace has its own lockfile and exercises the four libraries.
 
-The workspace separates [cryptography](crates/kestrel-crypto),
-[handshake and decoy relay](crates/kestrel-stealth),
-[transport](crates/kestrel-transport), [TUN and routing](crates/kestrel-tun),
-and [configuration and binaries](crates/kestrel-cli). See the
-[protocol specification](SPEC.md) for frame layouts and state transitions.
+### From handshake to packet delivery
 
-## Quick Start
+The server admits a session over TCP before it accepts tunnel data. `StealthServer`
+checks the PSK-keyed BLAKE3 tag, replay filter and quotas before ML-KEM
+decapsulation. A rejected probe can reach a real decoy, which supplies its own
+TLS response and certificate. A failed or rate-limited relay can close instead.
 
-The [rootless client](#rootless-client) needs only the Linux binary and a server
-configuration. For the server or a TUN client, use TUN support, `iproute2`, `nftables` and
-root privileges for network setup. Runtime system commands require GNU coreutils
-`timeout` (eight-second hard deadline). The server installer also requires `curl`,
-`sed`, `sha256sum`, `cosign` and systemd. Allow TCP `58321` and UDP
-`58300–58399` in the server's upstream firewall.
+```text
+TCP setup
+  ClientHello -> StealthServer::handle -> tag, replay and admission checks
+      |-- rejected -> bounded decoy relay
+      `-- accepted -> X25519 + ML-KEM-768 -> server confirmation and transcript
+                     -> encrypted 0x1A assignment
 
-### Server Deployment
+UDP uplink
+  TUN -------------------------------------------------+
+  SOCKS5 / HTTP CONNECT -> userspace stack + AllowedIps-+
+      -> IPv4/IPv6 header and destination ACL
+      -> Session::seal -> clear 8 B key_hint + XOR-masked 17 B header + ciphertext
+      -> 8+1 XOR-FEC over ciphertexts and tags -> Pacer -> PortHopper -> UDP
+      -> kestreld: recvmmsg -> hint lookup -> unmask -> replay check -> AEAD
+      -> commit replay state -> AllowedIps::allows_in + destination ACL -> TUN
+
+UDP downlink
+  Server TUN -> destination ACL -> AllowedIps::route_out -> seal, mask and FEC
+      -> sendmmsg for data + parity -> client verification -> TUN or userspace stack
+```
+
+TCP fallback carries sealed IP packets in padded TLS-shaped records and skips
+the UDP header, port hopping and FEC. On Linux, `kestreld` receives up to eight
+UDP datagrams per batch and discards truncated messages.
+
+The receiver authenticates parity before reconstruction
+and verifies the recovered data packet before delivery. The IP parser rejects
+IPv4 options (`IHL != 5`) and accepts only TCP, UDP or ICMPv6 directly after the
+IPv6 header. `AllowedIps` uses longest-prefix matching for outbound routing and
+checks peer ownership of inbound source addresses.
+
+### Client transport state
+
+```mermaid
+stateDiagram-v2
+    [*] --> Handshake
+    Handshake --> Assigned : verify confirmation and 0x1A
+    Assigned --> UDP_ACTIVE : configure TUN or proxy
+    UDP_ACTIVE --> TCP_FALLBACK : UDP degraded or blocked / 0x4D proof
+    TCP_FALLBACK --> UDP_ACTIVE : authenticated UDP Pong 0x21
+    UDP_ACTIVE --> UDP_ACTIVE : rekey 0x52 / ACK 0x09
+    TCP_FALLBACK --> TCP_FALLBACK : rekey 0x52 / ACK 0x09
+    UDP_ACTIVE --> Reconnect : retry requested
+    TCP_FALLBACK --> Reconnect : retry requested
+    Reconnect --> Reconnect : nonblocking backoff
+    Reconnect --> Assigned : fresh handshake and 0x1A
+```
+
+- **Migration** opens a new TCP session. The server verifies the new session's
+  AEAD and a `0x4D` proof keyed by the old master before transferring the address
+  pair. The client keeps probing UDP during fallback.
+- **Rekey** retains the previous session in `OldEpoch` for 3–30 seconds, based
+  on RTT. Each epoch has its own replay window. Old parity is discarded.
+- **Reconnect** runs alongside forwarding, probes and signals. A timeout,
+  three consecutive AEAD failures or `SIGUSR1` can request it. A fresh assignment
+  resets proxy streams and keeps the local listeners open.
+
+## Cryptographic & Wire v4 Specification
+
+| Mechanism | Wire v4 behavior |
+| --- | --- |
+| Hybrid KEX | Ephemeral X25519 + ML-KEM-768 (FIPS 203). The custom `0x11EC` client share contains a 32-byte X25519 public key and 1,088-byte KEM ciphertext. |
+| Transcript | BLAKE3 over the complete ClientHello, complete ServerHello and KEM ciphertext, in that order. This binds the key selector `ek_id`. |
+| KDF and authentication | BLAKE3 `derive_key` with `Kestrel-v4` contexts separates directional keys and nonce salts. Keyed BLAKE3 authenticates the stealth tag and server confirmation. |
+| Payload AEAD | AES-256-GCM with hardware AES and carry-less multiplication support, otherwise XChaCha20-Poly1305. Counter-based nonces and 16-byte tags. |
+| Replay window | 8,192 packets. Check the sequence, authenticate, then commit the replay state. |
+| Automatic rekey | After `2^20` packets, a 32-byte seed drives `0x52` (UDP flag `0x08`). A new-epoch `0x09` ACK confirms the change. |
+| UDP layout | Clear 8-byte `key_hint`, XOR-masked 17-byte header (`flags`, connection ID, sequence), protected payload. The hint stays constant within an epoch. |
+| XOR-FEC | 8 data packets + 1 authenticated parity packet in each direction. Seven plus parity recover one missing packet. Each peer decoder holds ≤16 groups and ≤256 KiB of payload. |
+| Port hopping | BLAKE3 selects the UDP destination in 45-second slots. URI clients use ports `58300–58399`. |
+| Handshake shape | Chrome-style TLS 1.3 ClientHello with GREASE and a 1,300–1,600 B record target. The handshake is custom. |
+| TCP padding | Random padding brings the application record body to 900–1,435 B, subject to the inner frame size. The complete record is ≤1,440 B. |
+| Anti-probing | 40–80 ms phase jitter on authentic and decoy paths. The relay allows 8 attempts per IP per 10 seconds and up to 64 concurrent sessions. |
+
+See the [protocol specification](SPEC.md) for the byte layouts, authenticated
+fields, key derivation contexts, recovery rules and retry timers.
+
+## Deployment & Quick Start
+
+### Server one-line install
+
+Use a Linux `x86_64` or `aarch64` host with systemd. Allow inbound **TCP 58321**
+and **UDP 58300–58399**. The server and TUN client need TUN support, `iproute2`,
+`nftables`, `sysctl` and GNU coreutils `timeout`. Install `curl`, `cosign`,
+`sha256sum` and `tar` before running the installer.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/BenjaminAnde/kestrel/v3.2.5/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/BenjaminAnde/kestrel/v3.2.6/scripts/install.sh | sudo bash
 ```
 
-The standalone installer pins v3.2.5 without needing a local `Cargo.toml` and uses
-the URI client's `[58300, 58399]` hopping window. `KESTREL_VERSION` can override
-the pinned version.
-It verifies the release tarball with a SHA-256
-checksum and a keyless cosign signature pinned to the release workflow and OIDC
-issuer, installs both binaries, writes `/etc/kestrel/server.toml`, starts
-`kestreld.service` and prints a `kestrel://` connection URI. An unavailable
-release tarball stops installation; build manually with the instructions below.
+`scripts/install.sh` requires the published release archive. It verifies the
+keyless Cosign bundle against the tagged workflow and GitHub OIDC issuer, then
+checks SHA-256 before extraction. Missing or invalid artifacts stop installation.
+The script installs both binaries, generates the server identity, writes
+`/etc/kestrel/server.toml` under `umask 077`, enables `kestreld.service` and
+prints a private `kestrel://` URI. Transfer the URI securely to the client.
 
-### Client Connection
+### Client setup
 
-Install the `kestrel` binary from the
-[v3.2.5 release](https://github.com/BenjaminAnde/kestrel/releases/tag/v3.2.5)
-or [build it from source](#building-from-source), then use the URI printed by
-the server in place of the example:
+Use the `kestrel` binary from the matching Linux archive or build from the
+v3.2.6 checkout with the pinned Rust 1.100.0 toolchain. For a rootless install,
+place the client in your own `PATH`.
 
 ```bash
-sudo kestrel --uri 'kestrel://<ek>:<psk>@<server-ipv4>:58321?sni=cloudflare.com#kestrel' --auto-route
+cargo build --release --workspace --bins --locked
+install -Dm755 target/release/kestrel "$HOME/.local/bin/kestrel"
+export PATH="$HOME/.local/bin:$PATH"
+kestrel --version
 ```
 
-**The TUN kill-switch is enabled by default.** The client installs IPv4/IPv6 split
-routes and an `nftables` output policy that permits loopback, TUN and the server
-address. IPv6 endpoints also permit neighbor solicitation/advertisement with
-code 0 and hop limit 255 to keep neighbor resolution working. It pins DNS to the
-tunnel when `resolvectl` is available. Disabling
-automatic routing requires an explicit `--no-auto-route` opt-out and emits a
-traffic-leak warning. Normal shutdown rolls back managed network state. When
-running with the supplied systemd services, cleanup hooks cover abrupt termination.
-
-For file-based configuration, start with [client.toml.example](client.toml.example)
-and [server.toml.example](server.toml.example). Set config permissions to `0600`
-before starting either binary. Unix startup requires a regular file, rejects
-symlinks and any mode other than `0600`, and requires ownership by the effective
-UID or root.
-Outer server endpoints accept IPv4 or bracketed IPv6, for example
-`server = "[2001:db8::1]:58321"` or `kestrel://<ek>:<psk>@[2001:db8::1]:58321?sni=cloudflare.com`.
-Automatic routing preserves the endpoint through the original gateway with a
-`/32` or `/128` exception and a matching kill-switch allowance. IPv6 outer
-transport requires a working IPv6 default gateway.
-The installer, both example configs and URI clients use `[58300, 58399]`.
-Keep server and client ranges aligned when customizing `--config` files.
-
-An optional URI parameter `&client_id=01020304` maps to
-`client_id = [1, 2, 3, 4]` in client TOML; the default is `[0, 0, 0, 0]`.
-With no server quota list, each PSK-authenticated ID gets 64 handshake attempts
-per 45-second generation. `[[client_quotas]]` entries set `client_id` and
-`handshakes` (1–1024); a nonempty list also rejects unlisted IDs. Global admission
-and Bloom limits remain 2048 per generation. Exhausting one personal quota
-leaves others available below that global limit. All clients still share the
-stealth PSK, so its holder can impersonate another ID; personal client PSKs
-are not implemented. See [server.toml.example](server.toml.example).
-
-## Rootless client
-
-Fill in [client.toml.example](client.toml.example), save it as `client.toml`
-and run these commands as the file owner. Either listener selects proxy mode.
+Choose one mode below. In Bash, paste the complete URI at the prompt. The
+prompt keeps the value out of shell history. `--uri` can still expose it in
+process arguments. For persistent use, populate `client.toml` from
+`client.toml.example` and substitute `--config client.toml` for `--uri "$uri"`.
+Set `server` to the endpoint, `server_ek_b64` to the URI's public key and
+`stealth_psk` to its 64-character hex secret. Match the URI's `sni` value.
+Both binaries require regular, non-symlink config files with mode `0600`, owned
+by the effective user or root.
 
 ```bash
-chmod 600 client.toml
-kestrel --config client.toml --socks5-listen 127.0.0.1:1080 --http-connect-listen 127.0.0.1:8080
+read -rsp 'Kestrel URI: ' uri
+printf '\n'
 ```
 
-The same flags work with `--uri`. To keep the binds in TOML, set one or both
-of the following fields. A CLI bind overrides the corresponding file setting.
+### Client Mode A — System TUN + Kill-Switch
 
-```toml
-socks5_listen = "127.0.0.1:1080"
-http_connect_listen = "127.0.0.1:8080"
+```bash
+sudo "$(command -v kestrel)" --uri "$uri" --auto-route
 ```
 
-Keep `assign_ip_from_server = true`. You may omit `tun_name` and `tun_ip`.
-Proxy mode uses the assigned IPv4/IPv6 addresses in an in-process TCP/IP stack.
-It ignores `auto_route` in TOML and rejects an explicit `--auto-route`. It
-needs no root, `CAP_NET_ADMIN`, TUN device, route, DNS or firewall changes.
-Only applications configured for the proxy use the tunnel. There is no host
-kill-switch. Listeners accept unauthenticated connections. Bind to loopback
-unless every process that can reach the specified interface is trusted.
+Automatic routing is on by default. The client preserves a `/32` or `/128`
+route to the server through the original gateway, installs IPv4 and IPv6 split
+routes and sets `accept_ra=0` on the uplink. The `nftables` kill-switch allows
+loopback, TUN traffic, the server endpoint and limited neighbor discovery for
+IPv6 endpoints. When available, `resolvectl` pins `KESTREL_DNS` (default
+`1.1.1.1`) and the `~.` routing domain to the tunnel.
+
+On `SIGINT`, `SIGTERM`, an error or a panic, rollback covers managed routes,
+firewall rules, DNS and sysctl settings. Cleanup commands can fail or time out.
+`SIGKILL` and OOM require the systemd `ExecStopPost` hook or an external cleanup
+such as `sudo kestrel --cleanup-tun kestrel0` for a system-wide installation.
+`--no-auto-route` explicitly disables automatic routing and the kill-switch.
+
+### Rootless client
+
+Use this mode for selected applications while keeping the host's routing policy.
+
+#### Client Mode B — Rootless Userspace Proxy
+
+Run as an ordinary user. Either listener selects proxy mode. Omit `--auto-route`.
+
+```bash
+kestrel --uri "$uri" \
+  --socks5-listen 127.0.0.1:1080 \
+  --http-connect-listen 127.0.0.1:8080
+```
+
+Test each listener from a second terminal.
 
 ```bash
 curl --proxy socks5h://127.0.0.1:1080 https://example.org/
 curl --proxy http://127.0.0.1:8080 --proxytunnel https://example.org/
 ```
 
-Use `socks5h` to send the hostname to Kestrel. `socks5` in curl can resolve it
-locally. Kestrel queries A then AAAA over the tunnel using `KESTREL_DNS`
-(IP literal, default `1.1.1.1`, UDP port 53). Include the resolver and targets
-in `allowed_ips`. Failure closes the request without a host DNS or direct TCP
-fallback. The server still needs forwarding and a return route or NAT for
-external destinations. Existing Wire v4 servers accept the same IP packets.
+- **DNS** — Use `socks5h` so curl passes the hostname to Kestrel. Kestrel sends
+  A and AAAA queries through the tunnel to `KESTREL_DNS` (numeric IP, default
+  `1.1.1.1`, UDP 53). Include the resolver and destinations in `allowed_ips`.
+  Resolution failure closes the request. Applications that resolve names locally
+  can still expose DNS on the host.
+- **Protocols** — SOCKS5 supports `CONNECT` and `UDP ASSOCIATE` with `FRAG=0`.
+  Keep the TCP control connection open. The relay pins the sender IP and port.
+  HTTP/1.1 accepts `CONNECT host:port`, including bracketed IPv6 addresses.
+- **Scope** — No root, `CAP_NET_ADMIN`, TUN or system DNS changes are required.
+  Only configured applications use the tunnel. There is no host kill-switch.
+  Both listeners share 64 slots and have no authentication. Non-loopback binds
+  require `KESTREL_PROXY_EXTERNAL=1`.
 
-SOCKS5 supports no-auth `CONNECT` and `UDP ASSOCIATE` with `FRAG=0`. Keep the
-TCP control connection open for UDP. HTTP accepts `CONNECT host:port HTTP/1.1`
-including bracketed IPv6. A success reply follows the inner TCP handshake.
-Both listeners share 64 active slots. Request parsing has an eight-second
-deadline, HTTP headers are bounded to 8192 bytes and 64 fields, and TCP setup
-including DNS has a 15-second deadline. Reconnect resets active streams and
-retains the local listeners.
+### Configuration and manual startup
 
-## Docker and OpenWrt
-
-The [Dockerfile](Dockerfile) builds both binaries. The Linux [Compose example](docker-compose.yml)
-uses host networking to keep both listeners on host loopback, drops all
-capabilities and mounts the config read-only. Start with a populated `0600`
-file owned by your user. The image defaults to UID/GID 10001.
+For a manual server deployment, install both release binaries system-wide.
+Replace the example IP with the public server address.
 
 ```bash
-docker build -t kestrel:3.2.5 .
-KESTREL_UID=$(id -u) KESTREL_GID=$(id -g) docker compose up
+sudo install -m 0755 target/release/kestrel target/release/kestreld /usr/local/bin/
+kestrel --genkey --host 192.0.2.10 --port 58321
 ```
 
-For a server with TUN, use a separate container network namespace, a root-owned
-`0600` server config and the following example with `auto_route = false`.
-Arrange forwarding and NAT in the deployment when providing Internet access.
-The same device and capability are required for a TUN client. Automatic
-routing also needs writable network sysctls, which Docker may restrict.
+Populate `server.toml` from `server.toml.example`. Copy `server_seed_hex`
+(128 hex characters) and use `server_stealth_psk_hex` as `stealth_psk`
+(64 hex characters). Keep both values private. Start the daemon with JSON logs.
 
 ```bash
+sudo install -Dm600 server.toml /etc/kestrel/server.toml
+sudo kestreld --config /etc/kestrel/server.toml --log-json
+```
+
+| Setting | How to configure it |
+| --- | --- |
+| Endpoints | Use IPv4 or bracketed IPv6, e.g. `[2001:db8::1]:58321`. Keep `udp_port_range` aligned on both ends. |
+| Address pool | Keep `assign_ip_from_server = true` and the default `/24` for URI clients. For a custom `/16`–`/24`, set the same `tunnel_cidr` in both TOML files. Wire v4 sends addresses without a prefix length. |
+| Client pacing | Set `brutal_mbps` in client TOML or add `&mbps=200` before the URI fragment. Installer `KESTREL_MBPS` populates a legacy server field only. |
+| Admission | `&client_id=01020304` maps to `client_id = [1, 2, 3, 4]`. The default quota is 64 attempts per ID per 45-second generation. A nonempty `[[client_quotas]]` list rejects unlisted IDs. |
+
+### Docker and OpenWrt
+
+**Docker Compose** runs the rootless proxy on Linux with host networking,
+loopback listeners, a read-only filesystem and all capabilities dropped.
+From the checkout, use a populated `client.toml` owned by your user.
+
+```bash
+chmod 600 client.toml
+KESTREL_UID=$(id -u) KESTREL_GID=$(id -g) docker compose -f docker-compose.yml up --build
+```
+
+For a **containerized server**, use a separate network namespace with TUN and
+`NET_ADMIN`. This example assumes a root-owned `0600` config with
+`auto_route = false` and deployment-managed forwarding and NAT.
+
+```bash
+docker build -t kestrel:3.2.6 .
 docker run --rm --user 0:0 --cap-add NET_ADMIN --device /dev/net/tun \
   -p 58321:58321/tcp -p 58300-58399:58300-58399/udp \
-  -v "$PWD/server.toml:/etc/kestrel/server.toml:ro" \
-  --entrypoint /usr/local/bin/kestreld kestrel:3.2.5 --config /etc/kestrel/server.toml
+  -v /etc/kestrel/server.toml:/etc/kestrel/server.toml:ro \
+  --entrypoint /usr/local/bin/kestreld kestrel:3.2.6 --config /etc/kestrel/server.toml
 ```
 
-For a router, [build and install the OpenWrt tarball](docs/OPENWRT.md) for
-`aarch64`, `x86_64` or little-endian MIPS32r2.
+**OpenWrt** uses separate static musl builds. Run the command for your router's
+architecture on a Linux workstation. The script checks for dynamic dependencies
+and prints the archive's SHA-256. See the [OpenWrt guide](docs/OPENWRT.md) for
+ABI selection, installation and the experimental little-endian MIPS32r2 build.
 
-## Local Administration
+```bash
+bash scripts/build_openwrt.sh x86_64-unknown-linux-musl
+bash scripts/build_openwrt.sh aarch64-unknown-linux-musl
+```
 
-### Control socket
+### Local administration
 
-The listener is disabled by default. To enable it, set the following top-level
-field in `server.toml` before starting `kestreld`.
+`kestreld --log-json` emits one event per line on stderr. The `cid_tag` field
+uses the first four bytes of the connection ID's BLAKE3 hash. Use this tag to
+match events to entries in the peer list.
+
+#### Live Operations & Control Socket
+
+The Unix socket is disabled by default. Enable this top-level setting in
+`/etc/kestrel/server.toml` before startup. Restart an existing service once to
+apply the listener change.
 
 ```toml
 control_socket = "/run/kestrel/kestreld.sock"
 ```
 
-Use a directory controlled by the daemon owner. The daemon creates missing
-directories, sets the socket mode to `0600`, checks the connecting UID and
-unlinks its socket on shutdown. It refuses an existing file, directory, symlink
-or live listener. It replaces a stale socket owned by the daemon UID.
-Send one newline-terminated JSON object per connection, up to 4096 bytes including
-the newline. Read until EOF. Each request has a five-second deadline. To query
-a root-owned daemon with `socat`, run
+The socket has mode `0600`. The caller's UID and GID must match the daemon's
+effective credentials. For the installed root service, use `socat` to send one
+newline-terminated JSON request per connection (4,096 bytes including the
+newline, five-second deadline).
 
 ```bash
-printf '%s\n' '{"cmd":"status"}' | sudo socat - UNIX-CONNECT:/run/kestrel/kestreld.sock
+kestrel_control() {
+  printf '%s\n' "$1" | sudo socat - UNIX-CONNECT:/run/kestrel/kestreld.sock
+}
+kestrel_control '{"cmd":"status"}'
+kestrel_control '{"cmd":"peers"}'
+kestrel_control '{"cmd":"metrics"}'
 ```
 
-| Request | Reply |
+| Request | Result |
 | --- | --- |
-| `{"cmd":"status"}` | `version`, `uptime_secs`, `peers_active`, `pool_used`, `pool_available` |
-| `{"cmd":"peers"}` | JSON array with `cid_tag`, hex `client_id`, `ipv4`, `ipv6`, `transport` (`udp` or `tcp`), `tx_bytes`, `rx_bytes`, `fec_recovered`, `idle_secs` |
-| `{"cmd":"kick","cid_tag":"0123abcd"}` | Use the tag from `peers`. `{"ok":true}` means both transport sessions and address owners were removed. Missing or ambiguous tags return `{"ok":false}`. |
-| `{"cmd":"rotate"}` | `{"ok":true}` on successful reload or `{"ok":false}` on failure |
-| `{"cmd":"metrics"}` | Prometheus text exposition with a final newline |
+| `{"cmd":"status"}` | Version, uptime, active peers, used and available leases |
+| `{"cmd":"peers"}` | `cid_tag`, client ID, addresses, transport, traffic, FEC recoveries and idle time |
+| `{"cmd":"kick","cid_tag":"0123abcd"}` | Disconnects the unique matching peer on both transports. Use the tag from `peers`. Missing or ambiguous tags fail. |
+| `{"cmd":"rotate"}` | Reloads credentials and quotas from the startup config and returns an `ok` boolean |
+| `{"cmd":"metrics"}` | Prometheus text over the Unix socket for peers, handshakes, decoy relays, bytes, FEC and failovers. No HTTP listener is required. |
 
-### Live rotation
+The `kestrel_peers_active` gauge counts a migrated peer once. The
+`kestrel_fec_recovered_total` counter includes only uplink recoveries that pass
+data authentication. `kestrel_failovers_total` counts successful TCP migrations.
+Metrics have no per-peer labels.
 
-Update the `0600` file passed to `--config`, then send `rotate` or run
-`sudo systemctl reload kestreld.service` with the v3.2.5 unit. The unit creates
-`/run/kestrel` and sends `SIGHUP` for reloads. Check the journal for `rotated`
-or `rotation_failed`. The signal also works with the Unix socket disabled.
-The daemon validates the file, then applies `server_seed_hex`,
-`[[rotation_keys]]`, `stealth_psk` and
-`[[client_quotas]]` together. Read, parse or validation failures keep the last
-working set. Network and listener changes require a restart.
+#### Live rotation
 
-For a staged KEM switch, add the next key with its `valid_from` and `valid_until`
-Unix timestamps. The start is inclusive and the end is exclusive. To replace
-`server_seed_hex` while clients switch over, put the old seed in a time-limited
-`[[rotation_keys]]` entry in the same update.
-Removing a KEM key immediately excludes it from new handshakes. A changed PSK
-keeps **one previous PSK for 60 seconds**. Reloading the same PSK preserves the
-original deadline. Current quotas apply to both secrets. Existing tunnels and
-replay state survive the switch. `kick` ends a tunnel, and a client with valid
-credentials can reconnect.
-
-### Address pool
-
-By default the server uses a `/24` around `tun_ip`. For a larger deployment,
-set `tunnel_cidr = "10.0.0.0/22"` in **both** TOML files, set the server's
-`tun_ip = "10.0.0.1"` and align its `allowed_ips` with the new prefix and
-`fd00:6b65:7374::/64`. IPv4 prefixes `/16` through `/24` are supported. A `/22`
-has 1021 client addresses, excluding network, broadcast and server. IPv6 tracks
-the full host offset. TCP migration temporarily needs a free address before
-adopting the existing pair. Wire v4 sends no mask. Keep the default
-`10.0.0.0/24` for URI clients and v3.2.0/v3.2.2 clients.
-
-### Logs and metrics
-
-`kestreld --log-json --config server.toml` emits one JSON event per line on
-stderr, with an event name and a nullable `cid_tag` derived from the first four
-bytes of BLAKE3 of the connection ID. The event schema excludes config values,
-secrets, raw IDs and packet data. Metrics have no per-peer labels.
-
-| Metric | Meaning |
-| --- | --- |
-| `kestrel_peers_active` | Logical peers, counting a migrated tunnel once |
-| `kestrel_handshakes_total{result="success"}` / `{result="failure"}` | Completed handshake attempts by outcome, including fallback in failures |
-| `kestrel_decoy_relays_total` | Relays that forwarded the initial bytes |
-| `kestrel_bytes_tx_total` / `kestrel_bytes_rx_total` | Inner packet bytes sent to peers / delivered to server TUN |
-| `kestrel_fec_recovered_total` | Recovered uplink packets that passed AEAD |
-| `kestrel_failovers_total` | Successful migrations to TCP |
-
-## Security & Threat Model
-
-Kestrel combines ephemeral X25519 with ML-KEM-768 for hybrid key exchange,
-binds both handshake records into the key derivation transcript, verifies a
-PSK-keyed server confirmation and protects payloads with directional AEAD keys.
-A Chrome-shaped ClientHello, header masking, port hopping and a bounded decoy
-relay aim to reduce recognizable protocol signals under passive inspection and
-active probing. These mechanisms do not establish indistinguishability from a
-browser or protect against global traffic correlation. Read the
-[threat model](THREAT_MODEL.md), [wire specification](SPEC.md) and
-[remaining limitations](docs/TECH_DEBT.md) before deployment; report
-vulnerabilities through the [security policy](.github/SECURITY.md).
-
-## Testing & Audits
-
-The [v3.2.5 verification](docs/VERIFICATION_V325.md), dated **2026-12-13**, records
-the current checks. The [v3.1.0 audit](AUDIT.md) retains the earlier 94-test
-baseline and security review.
-
-| Check | Recorded v3.2.5 result |
-| :--- | :--- |
-| Workspace unit and integration tests | **115 passed, 0 failed, 0 ignored** |
-| Clippy, formatting and release build | PASS |
-| Production / test size budgets | **5180 / 2238** within Stage 4 **5180 / 2240** and script limits **5200 / 2250** |
-| Fuzz target compilation | All **11** targets compile |
-| Miri | [Stage 2](docs/VERIFICATION_V322.md) recorded **15/15** selected tests |
-| Linux network checks | [Combat, mixed versions and rootless proxy results](docs/VERIFICATION_V325.md) |
-| Live KEM/PSK rotation | [Stage 3](docs/VERIFICATION_V324.md) recorded 320/320 ping replies on the original `/22` tunnel across `SIGHUP` and socket reloads |
-
-Combat scenarios exercise packet loss and reordering, UDP blocking with TCP
-failover/failback, active probing, ACL isolation, keepalive, FEC recovery,
-slowloris, multiple clients and route/firewall rollback. Four AI-assisted audits
-informed the fixes; **an independent human audit remains outstanding**. Earlier
-reports are preserved in the [audit archive](docs/audits/README.md).
-These are recorded release results; netns tests do not establish behavior on
-every VPS or filtering network. See the measured [netns/veth throughput, RTT,
-CPU and FEC results](BENCHMARKS.md#results).
-
-To repeat the local checks, use [CONTRIBUTING.md](CONTRIBUTING.md) and the
-[release checklist](RELEASE.md).
-
-## Building from Source
-
-Install [Rust 1.100.0](rust-toolchain.toml) with rustup and the Linux system
-dependencies listed in Quick Start, then build both binaries:
+Reloading credentials preserves established tunnels. To stage a new KEM key, replace
+the example IP and run the generator. It prints a `[[rotation_keys]]` block and
+a new client URI.
 
 ```bash
-git clone --branch v3.2.5 --depth 1 https://github.com/BenjaminAnde/kestrel.git
-cd kestrel
-cargo build --release --workspace --bins --locked
-sudo install -m 0755 target/release/kestrel target/release/kestreld /usr/local/bin/
+sudo kestrel --rotate --config /etc/kestrel/server.toml --host 192.0.2.10
 ```
 
-For an existing v3.2.5 checkout, run the final two commands. The outputs are
-`target/release/kestrel` (client and key utilities) and
-`target/release/kestreld` (server). For a manual server setup, generate identity
-material with `kestrel --genkey --host <server-ip> --port 58321`, fill in the
-server example and start `sudo kestreld --config server.toml`. Use
-`server_stealth_psk_hex` for `stealth_psk`: it is **32 bytes / 64 hex characters**.
-The server seed is **64 bytes / 128 hex characters**. Keep generated values
-private and apply the config permissions and port-range settings above.
-Generate rotation material with `kestrel --rotate --config server.toml --host <server-ip>`.
-Apply the printed block, [reload the server](#live-rotation) and distribute
-the new URI securely.
+Apply the block to the protected file. Send `rotate` over the socket or reload
+the installed unit, which sends `SIGHUP` even when the socket is disabled.
 
-## Safety and Size
+```bash
+sudo systemctl reload kestreld.service
+sudo journalctl -u kestreld.service -n 20 --no-pager
+```
 
-Every project crate forbids unsafe Rust with `#![forbid(unsafe_code)]`.
-Production code contains no `.unwrap()`, `.expect()`, `todo!()` or
-`unimplemented!()`. This policy applies to Kestrel's own code; dependencies
-have their own implementations and review requirements.
+Check for `rotated` before distributing the URI. On `rotation_failed` the
+daemon keeps the last working configuration. A changed `stealth_psk` leaves
+one previous PSK valid for **60 seconds** under the current quotas. KEM overlap
+follows explicit `valid_from` and `valid_until` timestamps. Removing credentials
+affects new handshakes. Use `kick` to end an existing session immediately.
 
-The [size check](scripts/check_loc.sh) counts production and test Rust separately.
-In-file tests, integration tests and fuzz targets consume the test budget;
-Markdown, scripts and CI files are excluded. Stage 4 uses
-**5180 production / 2238 test LoC**, within **5180 / 2240** acceptance limits and
-the unchanged **5200 / 2250** script gates. The workspace has **115 tests** and
-**11 compiling fuzz targets**. The [verification](docs/VERIFICATION_V325.md)
-records test, combat, compatibility and budget results.
+## Security Posture, Documentation Map & Wire v5 Roadmap
 
-## Documentation
+### Security posture
 
-| Document | Purpose |
-| :--- | :--- |
-| [SPEC.md](SPEC.md) | Wire v4 handshake, framing, transport and routing |
-| [THREAT_MODEL.md](THREAT_MODEL.md) | Assets, adversaries, trust boundaries and residual risks |
-| [AUDIT.md](AUDIT.md) | v3.1.0 security review and verification history |
-| [VERIFICATION_V311.md](docs/VERIFICATION_V311.md) | Stage 0 checkpoints, regressions and v3.1.1 checks |
-| [VERIFICATION_V320.md](docs/VERIFICATION_V320.md) | Stage 1 regressions, budgets and v3.2.0 checks |
-| [VERIFICATION_V322.md](docs/VERIFICATION_V322.md) | Stage 2 data-plane, fuzzing, benchmarks and v3.2.2 checks |
-| [VERIFICATION_V324.md](docs/VERIFICATION_V324.md) | Stage 3 local administration, rotation, pool, telemetry and v3.2.4 checks |
-| [VERIFICATION_V325.md](docs/VERIFICATION_V325.md) | Stage 4 proxy, packaging, release evidence and cycle summary |
-| [OPENWRT.md](docs/OPENWRT.md) | Cross-build and install on OpenWrt |
-| [CHANGELOG.md](CHANGELOG.md) | Release history and compatibility changes |
-| [ROADMAP.md](ROADMAP.md) | Planned LoC reductions and future features |
-| [TECH_DEBT.md](docs/TECH_DEBT.md) | Current implementation limits and deferred engineering work |
-| [BENCHMARKS.md](BENCHMARKS.md) | Measured throughput, RTT, CPU, FEC counts and reproduction steps |
-| [RELEASE.md](RELEASE.md) | Maintainer validation and artifact checklist |
+The [threat model](THREAT_MODEL.md) covers passive observation, active probes,
+replay and tampering, malicious clients, local processes and release artifact
+substitution. Timing, sizes, endpoints and the epoch's clear `key_hint` remain
+observable. The custom handshake offers no proof of browser indistinguishability.
+Compromised hosts, global traffic correlation and availability when both
+transports are blocked fall outside the model.
 
-## Contributing & License
+Four AI-assisted reviews informed the implementation. The [v3.2.6 audit](AUDIT.md)
+records fixes for the high-severity resource finding, all five medium and eight
+of ten low crypto/system findings. The daemon now caps transport entries at
+1,024 before allocation and spreads maintenance over eight ticks. The release
+also separates replay errors from reconnect decisions, expires stale rekey
+requests, clears temporary secrets and hardens IP checks, proxy binds, config
+loading and socket access. Build fixes preserve provenance for both architectures.
+WAN and filtering-network validation remain open.
 
-Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for the size
-budgets, code rules and validation requirements. Larger protocol or ecosystem
-changes should start with a design discussion and the [roadmap](ROADMAP.md).
+### Documentation map
 
-Kestrel is distributed under the [MIT License](LICENSE).
+| Document | Use it to |
+| --- | --- |
+| [SPEC.md](SPEC.md) | Implement Wire v4 framing, cryptography and transport transitions |
+| [THREAT_MODEL.md](THREAT_MODEL.md) | Review assets, adversaries, assumptions and residual risks |
+| [AUDIT.md](AUDIT.md) | Trace review findings to fixes and deferred work |
+| [Verification](docs/VERIFICATION.md) | Check release acceptance, mixed-version tests and historical results |
+| [BENCHMARKS.md](BENCHMARKS.md) | Reproduce the five network profiles and inspect run-to-run variation |
+| [OpenWrt](docs/OPENWRT.md) | Cross-build, verify and install router binaries |
+| [Technical debt](docs/TECH_DEBT.md) | Assess deployment limits, open protocol issues and assurance gaps |
+| [ROADMAP.md](ROADMAP.md) | Review proposed optimizations, field tests and features |
+| [CHANGELOG.md](CHANGELOG.md) | Compare releases and compatibility changes |
+| [RELEASE.md](RELEASE.md) | Validate release artifacts, signatures, SBOM and provenance |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Set up the toolchain, run checks and follow the size budgets |
+| [LICENSE](LICENSE) | Read the MIT license terms |
+
+### Wire v5 roadmap
+
+The [technical debt register](docs/TECH_DEBT.md) reserves two changes for a
+new wire version. Both affect how peers interpret traffic before authentication.
+
+| Finding | Wire v4 | Planned work |
+| --- | --- | --- |
+| `LOW-01` | The complete transcript binds `ek_id` after key selection. | Authenticate the selector in the initial stealth tag. |
+| `LOW-08` | The 8-byte hint links packets throughout a key epoch. | Evaluate a rolling or ephemeral `key_hint` alongside lookup cost and collision handling. |
+
+Per-client keys could replace the shared `stealth_psk`. Today, a PSK holder can
+choose another client's ID, so quotas provide accounting isolation only. The
+[roadmap](ROADMAP.md) calls for measuring decoy timing and padding distributions.
+Adaptive cover traffic remains a research question. Neither per-client keys nor
+adaptive cover traffic has a committed release target.

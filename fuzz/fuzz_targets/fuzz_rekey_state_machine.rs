@@ -13,10 +13,18 @@ libfuzzer_sys::fuzz_target!(|ops: &[u8]| tokio::runtime::Builder::new_current_th
         let i = usize::from(op & 1);
         let (epoch, session) = &mut peers[i];
         if op & 2 == 0 {
-            if op & 4 == 0 { session.lock().expect("session").set_tx_seq(REKEY_THRESHOLD); }
-            if let Ok(Some((request, _))) = epoch.poll(session, 7) { assert_eq!(request[0], REKEY_MAGIC); frames[1 - i] = request; }
+            if op & 4 == 0 {
+                session.lock().expect("session").set_tx_seq(REKEY_THRESHOLD);
+            }
+            if let Ok(Some((request, _))) = epoch.poll(session, 7) {
+                assert_eq!(request[0], REKEY_MAGIC);
+                frames[1 - i] = request;
+            }
         } else if let Some((h, ct)) = frame_parts(&frames[i + usize::from(op & 4) / 2]) {
-            if let Ok(Some(ack)) = epoch.control(session, h, ct, false) { assert_eq!(ack[0], FLAG_REKEY_ACK); frames[3 - i] = ack; }
+            if let Ok(Some(ack)) = epoch.control(session, h, ct, false) {
+                assert_eq!(ack[0], FLAG_REKEY_ACK);
+                frames[3 - i] = ack;
+            }
         }
     }
 }));

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
 };
 use std::time::Duration;
 
@@ -31,6 +31,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::timeout;
 
 const BATCH: usize = 8;
+const MAX_REGISTERED_PEERS: usize = 1024;
 type DatagramBuffers = [[u8; UDP_BUFFER_LEN]; BATCH];
 type Sources = [Option<(usize, SocketAddr)>; BATCH];
 
@@ -121,6 +122,7 @@ struct Server {
     allowed: AllowedIps,
     links: Mutex<HashMap<u64, Link>>,
     active: AtomicU64,
+    registered: AtomicUsize,
     failovers: AtomicU64,
 }
 
@@ -146,6 +148,7 @@ impl Server {
             allowed: build_allowed(&c.allowed_ips, 0).ok()?,
             links: Mutex::default(),
             active: AtomicU64::default(),
+            registered: AtomicUsize::default(),
             failovers: AtomicU64::default(),
         })
     }
@@ -162,16 +165,23 @@ impl Server {
         }
     }
     fn register(&self, cid: u64, addr: SocketAddr, client: [u8; 4], mut session: kestrel_crypto::Session) -> Option<Vec<u8>> {
-        let mut res = IpPool::reserve(&self.pool, cid)?;
-        let ip = res.ip;
-        let frame = make_assign_frame(&mut session, cid, ip, self.ipv6(ip)).ok()?;
-        let mut links = self.links.lock().ok()?;
-        self.data.register(cid, addr, session).ok()?;
-        links.insert(cid, Link { ip, client, udp: None, aliases: Vec::new(), writer: None, stop: None, tag: cid_tag(cid) });
-        self.bind_ip(ip, cid, true);
-        res.committed = true;
-        self.active.fetch_add(1, Relaxed);
-        Some(frame)
+        self.registered.try_update(Relaxed, Relaxed, |n| (n < MAX_REGISTERED_PEERS).then_some(n + 1)).ok()?;
+        let result = (|| {
+            let mut res = IpPool::reserve(&self.pool, cid)?;
+            let ip = res.ip;
+            let frame = make_assign_frame(&mut session, cid, ip, self.ipv6(ip)).ok()?;
+            let mut links = self.links.lock().ok()?;
+            self.data.register(cid, addr, session).ok()?;
+            links.insert(cid, Link { ip, client, udp: None, aliases: Vec::new(), writer: None, stop: None, tag: cid_tag(cid) });
+            self.bind_ip(ip, cid, true);
+            res.committed = true;
+            self.active.fetch_add(1, Relaxed);
+            Some(frame)
+        })();
+        if result.is_none() {
+            self.registered.fetch_sub(1, Relaxed);
+        }
+        result
     }
     fn writer(&self, cid: u64) -> Option<Writer> {
         self.links.lock().ok()?.get(&cid)?.writer.clone()
@@ -227,6 +237,7 @@ impl Server {
         self.bind_ip(ip, cid, false);
         self.data.remove_if_inactive(cid, Duration::ZERO);
         links.remove(&cid);
+        self.registered.fetch_sub(1, Relaxed);
         Some(())
     }
     fn remove(&self, cid: u64, ttl: Duration) -> Option<()> {
@@ -236,11 +247,13 @@ impl Server {
         self.data.remove_if_inactive(cid, ttl).then_some(())?;
         let primary = links.remove(&cid)?;
         self.bind_ip(ip, cid, false);
+        let removed = 1 + primary.aliases.len();
         for alias in primary.aliases {
             self.data.remove_if_inactive(alias, Duration::ZERO);
             self.bind_ip(ip, alias, false);
             links.remove(&alias);
         }
+        self.registered.fetch_sub(removed, Relaxed);
         pool.used.remove(&ip);
         self.active.fetch_sub(1, Relaxed);
         Some(())
@@ -270,7 +283,11 @@ impl Server {
                 if h.conn_id != cid {
                     break;
                 }
-                let Ok(reply) = self.data.handle_control(h, &ct, false) else { break };
+                let reply = match self.data.handle_control(h, &ct, false) {
+                    Ok(reply) => reply,
+                    Err(kestrel_transport::TransportError::Crypto(kestrel_crypto::CryptoError::Replay)) => continue,
+                    Err(_) => break,
+                };
                 if let Some(old) = udp {
                     self.data.touch(old);
                 }
@@ -323,6 +340,7 @@ impl Drop for NftGuard {
 }
 
 #[derive(Parser)]
+#[command(version)]
 struct Args {
     #[arg(long)]
     cleanup: bool,
@@ -397,12 +415,16 @@ impl Control {
             }
             fs::remove_file(path)?;
         }
-        let listener = UnixListener::bind(path)?;
+        let socket = tokio::net::UnixSocket::new_stream()?;
+        // Linux copies the socket's mode to the filesystem at bind, subject to umask.
+        #[cfg(target_os = "linux")]
+        rustix::fs::fchmod(&socket, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR)?;
+        socket.bind(path)?;
         let meta = fs::symlink_metadata(path)?;
         if !meta.file_type().is_socket() || meta.uid() != rustix::process::geteuid().as_raw() {
             return Err(io::ErrorKind::AddrInUse.into());
         }
-        let control = Self { path: path.into(), inode: (meta.dev(), meta.ino()), listener };
+        let control = Self { path: path.into(), inode: (meta.dev(), meta.ino()), listener: socket.listen(1024)? };
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         Ok(control)
     }
@@ -416,7 +438,7 @@ impl Control {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             };
-            if stream.peer_cred().is_ok_and(|c| c.uid() == rustix::process::geteuid().as_raw())
+            if stream.peer_cred().is_ok_and(|c| c.uid() == rustix::process::geteuid().as_raw() && c.gid() == rustix::process::getegid().as_raw())
                 && let Ok(permit) = slots.clone().try_acquire_owned()
             {
                 let s = server.clone();
@@ -596,12 +618,14 @@ impl Server {
     async fn maintenance(self: Arc<Self>) {
         let mut tick = tokio::time::interval(Duration::from_millis(50));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut phase = 0;
         loop {
             tick.tick().await;
-            let ids = self.data.peers.read().map(|p| p.keys().copied().collect::<Vec<_>>()).unwrap_or_default();
+            let ids = self.data.peers.read().map(|p| p.keys().skip(phase).step_by(8).copied().collect::<Vec<_>>()).unwrap_or_default();
             for cid in ids {
                 self.send(cid, None).await;
             }
+            phase = (phase + 1) % 8;
         }
     }
     async fn reap(self: Arc<Self>) {
@@ -714,9 +738,8 @@ mod tests {
     }
     const LOCAL: &str = "127.0.0.1:0";
     fn fixture() -> (Arc<Server>, ServerConfig) {
-        let mut c: ServerConfig = ok(toml::from_str(include_str!("../../../../server.toml.example")));
+        let (mut c, path): (ServerConfig, _) = (ok(toml::from_str(include_str!("../../../../server.toml.example"))), std::env::temp_dir().join(format!("kestrel-{}", ok(random_conn_id()))));
         (c.listen, c.fallback_addr, c.stealth_psk, c.server_seed_hex) = (LOCAL.into(), LOCAL.into(), "42".repeat(32), "01".repeat(64));
-        let path = std::env::temp_dir().join(format!("kestrel-{}", ok(random_conn_id())));
         (Arc::new(Server::new(path.display().to_string(), &c).expect("server")), c)
     }
     async fn command(s: &Arc<Server>, cmd: &str) -> Value {
@@ -744,11 +767,16 @@ mod tests {
         drop(ok(UnixListener::bind(format!("{}.sock", s.config))));
         s.register(CID, ok(LOCAL.parse()), [1; 4], ok(session_pair()).1).expect("assigned");
         let (status, peers) = (command(&s, "status").await, command(&s, "peers").await);
-        assert!(status["version"] == "3.2.5" && status["peers_active"] == 1 && status["pool_available"] == 252 && status["pool_used"] == 1);
+        assert_eq!(s.registered.swap(MAX_REGISTERED_PEERS, Relaxed), 1);
+        assert!(s.register(89, ok(LOCAL.parse()), [1; 4], ok(session_pair()).1).is_none() && s.pool.lock().is_ok_and(|p| p.used.len() == 1) && ok(s.data.peers.read()).len() == 1);
+        s.registered.store(1, Relaxed);
+        assert!(status["version"] == env!("CARGO_PKG_VERSION") && status["peers_active"] == 1 && status["pool_available"] == 252 && status["pool_used"] == 1);
         assert!(peers[0]["cid_tag"] == cid_tag(CID) && peers[0]["client_id"] == "01010101" && peers[0]["ipv4"] == "10.0.0.2" && peers[0]["ipv6"] == "fd00:6b65:7374::2");
         s.register(88, ok(LOCAL.parse()), [1; 4], ok(session_pair()).1).expect("temporary");
         assert_eq!(s.adopt(88, CID), Some(ip));
+        assert_eq!(ok(s.pool.lock()).used.len(), 1);
         assert_eq!(command(&s, "kick").await["ok"], true);
+        assert_eq!(s.registered.load(Relaxed), 0);
         assert!(command(&s, "status").await["pool_available"] == 253 && s.allowed.dynamic_hosts().is_empty() && ok(s.data.peers.read()).is_empty());
     }
     #[tokio::test]
@@ -772,8 +800,7 @@ mod tests {
     }
     async fn handshake(s: &Server, seed: u8, psk: u8, id: u8) -> Option<(kestrel_crypto::Session, kestrel_crypto::Session)> {
         let (mut client, (server, _)) = tcp_pair().await;
-        let ek = ok(KemKeypair::from_seed([seed; 64])).ek;
-        let cfg = kestrel_stealth::StealthConfig { stealth_psk: [psk; 32], client_id: [id; 4], ..Default::default() };
+        let (ek, cfg) = (ok(KemKeypair::from_seed([seed; 64])).ek, kestrel_stealth::StealthConfig { stealth_psk: [psk; 32], client_id: [id; 4], ..Default::default() });
         let (a, b) = tokio::join!(kestrel_transport::client_handshake(&mut client, &ek, &cfg, DEADLINE), s.stealth.handle(server));
         Some((a.ok()?, b.ok()?.0?.accepted.session))
     }
@@ -816,10 +843,10 @@ mod tests {
         assert!([&c.stealth_psk, &c.server_seed_hex, &CID.to_string(), &format!("{CID:x}")].into_iter().all(|v| !out.contains(v) && !line.contains(v)));
     }
     fn packet(ip: Ipv4Addr, v6: bool, reply: bool) -> Vec<u8> {
-        let assign_v6 = |ip: Ipv4Addr| Ipv6Addr::new(0xfd00, 0x6b65, 0x7374, 0, 0, 0, 0, ip.octets()[3] as u16);
-        let (src, dst) = if reply { (Ipv4Addr::new(10, 0, 0, 1), ip) } else { (ip, Ipv4Addr::new(10, 0, 0, 1)) };
+        let (assign_v6, (src, dst)) =
+            (|ip: Ipv4Addr| Ipv6Addr::new(0xfd00, 0x6b65, 0x7374, 0, 0, 0, 0, ip.octets()[3] as u16), if reply { (Ipv4Addr::new(10, 0, 0, 1), ip) } else { (ip, Ipv4Addr::new(10, 0, 0, 1)) });
         if v6 {
-            [&[0x60, 0, 0, 0, 0, 0, 59, 64][..], &assign_v6(src).octets(), &assign_v6(dst).octets()].concat()
+            [&[0x60, 0, 0, 0, 0, 0, 58, 64][..], &assign_v6(src).octets(), &assign_v6(dst).octets()].concat()
         } else {
             [&[0x45, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0][..], &src.octets(), &dst.octets()].concat()
         }
@@ -829,9 +856,8 @@ mod tests {
         (ok(TcpStream::connect(ok(listener.local_addr())).await), ok(listener.accept().await))
     }
     async fn migration_case(legitimate: bool) {
-        let (old, new, (s, _), ip) = (7, 77, fixture(), Ipv4Addr::new(10, 0, 0, 2));
-        let ((a, a_server), (mut b, b_server)) = (ok(session_pair()), ok(session_pair()));
-        let (mut stream, (peer, addr)) = tcp_pair().await;
+        let (old, new, (s, _), ip, (a, a_server), (mut b, b_server), (mut stream, (peer, addr))) =
+            (7, 77, fixture(), Ipv4Addr::new(10, 0, 0, 2), ok(session_pair()), ok(session_pair()), tcp_pair().await);
         let source = if legitimate { "127.0.0.2:1234".parse().expect("changed IP") } else { addr };
         s.register(old, source, [0; 4], a_server).expect("old");
         s.register(new, addr, [0; 4], b_server).expect("new");
@@ -870,8 +896,7 @@ mod tests {
 
     #[tokio::test]
     async fn failback_completes_without_failover_cycle() {
-        let (udp, tcp, other) = (7, 77, 9);
-        let [ip, ip_other] = [2, 3].map(|i| Ipv4Addr::new(10, 0, 0, i));
+        let ((udp, tcp, other), [ip, ip_other]) = ((7, 77, 9), [2, 3].map(|i| Ipv4Addr::new(10, 0, 0, i)));
         let ((s, config), (client, server_session), listener) = (fixture(), ok(session_pair()), ok(TcpListener::bind(LOCAL).await));
         let (ek, cfg) = (ok(KemKeypair::from_seed([1; 64])).ek, credentials(&config).expect("keys").1);
         let (t, sock, allowed) = (&s.data, s.data.socket(), &s.allowed);

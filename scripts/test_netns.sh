@@ -32,3 +32,11 @@ echo "server namespace: $SNS (10.9.0.1)"
 echo "client namespace: $CNS (10.9.0.2)"
 echo "run: sudo ip netns exec $SNS $SRV --config server.toml"
 echo "run: sudo ip netns exec $CNS $CLI --config client.toml"
+
+if (($#)); then
+  "$@"
+elif [[ -t 0 ]]; then
+  read -r -p "Press Enter to remove the namespaces... " _
+else
+  echo "pass a command or run this script in a terminal to keep the namespaces alive" >&2
+fi

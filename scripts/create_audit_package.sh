@@ -11,7 +11,7 @@ pkg=$stage/$name
 mkdir -p "$pkg/fuzz" "$(dirname "$out")"
 cp -R crates scripts deploy docs .github "$pkg/"
 cp -R fuzz/Cargo.{toml,lock} fuzz/fuzz_targets "$pkg/fuzz/"
-cp Cargo.{toml,lock} deny.toml rust-toolchain.toml rustfmt.toml .dockerignore Dockerfile docker-compose.yml \
+cp Cargo.{toml,lock} deny.toml rust-toolchain.toml rustfmt.toml .dockerignore .gitignore .tokei.toml Dockerfile docker-compose.yml \
    LICENSE client.toml.example server.toml.example AUDIT.md BENCHMARKS.md CHANGELOG.md CONTRIBUTING.md README.md RELEASE.md ROADMAP.md SPEC.md THREAT_MODEL.md "$pkg/"
 git rev-parse HEAD > "$pkg/base-commit.txt"
 git status --porcelain --untracked-files=all > "$pkg/working-tree.txt"
@@ -32,6 +32,7 @@ import json, sys
 bom = json.load(sys.stdin)
 bom.pop("serialNumber", None)
 bom["metadata"].pop("timestamp", None)
+bom["metadata"]["component"]["name"] = "kestrel"
 def ordered(value):
     if isinstance(value, dict):
         return {k: ordered(v) for k, v in value.items()}

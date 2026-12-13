@@ -4,12 +4,38 @@ All notable changes to Kestrel are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v3.0.0.html).
 
-Current release verification is in [VERIFICATION_V325.md](docs/VERIFICATION_V325.md).
-The v3.1.0 review is in [AUDIT.md](AUDIT.md), and earlier audit reports
-are in the [archive](docs/audits/README.md). Older entries describe their release
-snapshots and may include plans or findings revised by later reviews.
+Current release verification is in [VERIFICATION.md](docs/VERIFICATION.md).
+The release and security reviews are consolidated in [AUDIT.md](AUDIT.md).
+Older entries describe their historical snapshots and may include plans or
+findings revised by later reviews.
 
 ## [Unreleased]
+
+## [3.2.6] - 2026-12-13
+
+Wire v4 remains compatible with v3.2.0–v3.2.5. The Kestrel-v4 labels and wire
+formats are unchanged.
+
+### Fixed
+
+- Cap registered peers at 1,024 before allocating transport/FEC state and phase
+  server maintenance across eight ticks.
+- Ignore replayed packets when deciding to reconnect the client and ignore replayed
+  TCP rekey controls without dropping the peer. Expired pending epochs recover.
+- Zeroize intermediate directional and post-quantum key material and the client
+  PSK on drop.
+- Keep forwarding and signal handling active while retrying a connection.
+  Both binaries now support `--version`.
+- Preserve the Wire v4 ClientHello tag. The full transcript binds `ek_id`.
+  Including it in the initial tag is deferred to Wire v5.
+- Restore zero data flags on FEC recovery in both directions. Reject nonzero
+  data flags, IPv6 next-header values 0/43/44/60, forbidden IPv4-compatible
+  destinations and external proxy binds without explicit opt-in.
+- Open configs once with `O_NOFOLLOW` and check the open file before reading.
+  Validate installer PSKs, require matching UID/GID on the control socket, read
+  complete SOCKS5 replies, and retain both architecture-specific provenance files.
+- Keep netns namespaces alive for interactive/manual checks and report the second
+  client's assigned address directly from its TUN interface.
 
 ## [3.2.5] - 2026-12-13
 
@@ -128,7 +154,7 @@ peers; there is no downgrade negotiation.
   baseline coverage; replace obsolete TCP-rekey deferral and timeout-close
   expectations with the Wire v4 behavior.
 - Synchronize the specification, threat model, technical debt and README;
-  [verification](docs/VERIFICATION_V320.md) records final tests, LoC and combat QA.
+  [verification](docs/VERIFICATION.md#v320) records final tests, LoC and combat QA.
 
 ## [3.1.1] - 2026-12-13
 
@@ -172,7 +198,7 @@ labels, directional keys and AEAD AAD are unchanged.
   binaries and both shell regressions passed. `cargo deny` only reports two
   unused license allowances.
 - Release binaries passed netns/veth combat QA with **`FAIL_COUNT=0`**, exit 0.
-  The [verification record](docs/VERIFICATION_V311.md) records scenario results
+  The [verification record](docs/VERIFICATION.md#v311) records scenario results
   and the harness's hopping, loopback and ServerHello coverage limits.
 
 ## [3.1.0] - 2026-12-13
@@ -227,8 +253,8 @@ V304 findings.
   retaining assertions and the existing `5200/2250` limits.
 - Remove temporary Pong/probe console diagnostics and synchronize manifests,
   installer defaults and release documentation with v3.1.0.
-- Consolidate the current report as `AUDIT.md`, archive earlier audits under
-  `docs/audits/`, and merge the optimization and feature proposals into
+- Consolidate the current and historical reports in `AUDIT.md`, and merge the
+  optimization and feature proposals into
   [ROADMAP.md](ROADMAP.md). Rework the README and align current documentation
   with the release metrics and implementation limits.
 - Document a server deployment command that handles the installer's standalone
@@ -237,7 +263,7 @@ V304 findings.
 
 ## [3.0.3] - 2026-12-11
 
-Third audit pass (P0 wave); see the [historical report](docs/audits/AUDIT.md).
+Third audit pass (P0 wave); see the historical section of [AUDIT.md](AUDIT.md).
 
 ### ⚠️ BREAKING CHANGE
 
@@ -300,7 +326,7 @@ v3.0.3 peers MUST NOT interoperate; upgrade both ends together.
 
 ## [3.0.2] - 2026-12-10
 
-Second [AUDIT2026 pass](docs/audits/AUDIT2026.md): P0 blockers and P1 hardening,
+Second historical security-audit pass: P0 blockers and P1 hardening,
 plus data-plane optimization.
 
 ### Fixed
@@ -338,7 +364,7 @@ plus data-plane optimization.
 ## [3.0.1] - 2026-12-10
 
 Audit-response release: all CRITICAL, HIGH and MEDIUM findings from
-[AUDIT2026.md](docs/audits/AUDIT2026.md) were considered addressed at this
+the historical security-audit findings were considered addressed at this
 snapshot; later reviews refined those statuses. See `git log v3.0.0..v3.0.1` for per-finding
 commits.
 
@@ -409,7 +435,8 @@ First public release.
 - IPv4/IPv6 dual stack and `--auto-route` with rollback on exit.
 - One-line server installer and `kestrel://` connection URIs.
 
-[Unreleased]: https://github.com/BenjaminAnde/kestrel/compare/v3.2.5...HEAD
+[Unreleased]: https://github.com/BenjaminAnde/kestrel/compare/v3.2.6...HEAD
+[3.2.6]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.2.6
 [3.2.5]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.2.5
 [3.2.4]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.2.4
 [3.2.2]: https://github.com/BenjaminAnde/kestrel/releases/tag/v3.2.2

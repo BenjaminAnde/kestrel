@@ -43,7 +43,7 @@ fn forbidden(ip: IpAddr, net: Option<Ipv4Net>) -> bool {
                     || (a == 198 && (b == 18 || b == 19))
                     || a >= 224)
         }
-        IpAddr::V6(v) => match v.to_ipv4_mapped() {
+        IpAddr::V6(v) => match v.to_ipv4() {
             Some(v4) => forbidden(IpAddr::V4(v4), net),
             None => {
                 let tun = v.segments()[..4] == [0xfd00, 0x6b65, 0x7374, 0];
@@ -245,6 +245,11 @@ impl std::fmt::Debug for ClientConfig {
         f.debug_struct("ClientConfig").field("stealth_psk", &"<redacted>").finish_non_exhaustive()
     }
 }
+impl Drop for ClientConfig {
+    fn drop(&mut self) {
+        self.stealth_psk.zeroize();
+    }
+}
 
 fn default_tun_ip6() -> String {
     "fd00:6b65:7374::1".into()
@@ -336,21 +341,18 @@ fn default_true() -> bool {
     true
 }
 
-fn check_config_mode(path: &str) -> Result<(), ConfigError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let m = std::fs::symlink_metadata(path).map_err(|e| ConfigError::Format(e.to_string()))?;
-        if !m.file_type().is_file() || m.mode() & 0o777 != 0o600 || (m.uid() != 0 && m.uid() != rustix::process::geteuid().as_raw()) {
-            return Err(ConfigError::Format("config must be a regular, non-symlink 0600 file owned by the effective UID or root".into()));
-        }
-    }
-    Ok(())
-}
-
 fn load<T: serde::de::DeserializeOwned>(path: &str, validate: fn(&T) -> Result<(), ConfigError>) -> Result<T, ConfigError> {
-    check_config_mode(path)?;
-    let s = Zeroizing::new(std::fs::read_to_string(path).map_err(|e| ConfigError::Format(e.to_string()))?);
+    use rustix::fs::{Mode, OFlags, open};
+    use std::{io::Read, os::unix::fs::MetadataExt};
+    // Inspect and read the same descriptor. A substituted FIFO must not block startup or reload.
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let mut file = std::fs::File::from(open(path, flags, Mode::empty()).map_err(|e| ConfigError::Format(e.to_string()))?);
+    let m = file.metadata().map_err(|e| ConfigError::Format(e.to_string()))?;
+    if !m.is_file() || m.mode() & 0o7777 != 0o600 || (m.uid() != 0 && m.uid() != rustix::process::geteuid().as_raw()) {
+        return Err(ConfigError::Format("config must be a regular, non-symlink 0600 file owned by the effective UID or root".into()));
+    }
+    let mut s = Zeroizing::new(String::new());
+    file.read_to_string(&mut s).map_err(|e| ConfigError::Format(e.to_string()))?;
     let c: T = toml::from_str(&s).map_err(|_| ConfigError::Format("invalid configuration TOML".into()))?;
     validate(&c)?;
     Ok(c)
@@ -615,8 +617,7 @@ fn nft_del(t: &str) -> Vec<String> {
 }
 
 pub async fn nft_apply(cfg: &str) -> Result<(), String> {
-    system_command_async(&["nft", "-f", "-"], Some(cfg)).await.map_err(|e| e.to_string())?;
-    Ok(())
+    system_command_async(&["nft", "-f", "-"], Some(cfg)).await.map(drop).map_err(|e| e.to_string())
 }
 
 fn undo_args(args: &[&str]) -> Vec<String> {
@@ -802,7 +803,7 @@ mod tests {
 
     #[test]
     fn acl_blocks_loopback_metadata_and_lan_but_not_tun() {
-        for (ips, want) in [("127.0.0.1 169.254.169.254 ::1 100.100.100.200 224.0.0.1 fd00:ec2::fe fe80::1", true), ("10.0.0.7 fd00:6b65:7374::1", false)] {
+        for (ips, want) in [("127.0.0.1 169.254.169.254 ::1 100.100.100.200 224.0.0.1 fd00:ec2::fe fe80::1 ::192.168.1.1", true), ("10.0.0.7 fd00:6b65:7374::1", false)] {
             ips.split_whitespace().for_each(|ip| assert_eq!(is_forbidden_dst(err(ip.parse())), want, "{ip}"));
         }
     }
@@ -862,8 +863,7 @@ mod tests {
     }
 
     fn setup_handshake() -> (impl FnOnce(&[u8]) -> Session, Vec<u8>, Session) {
-        let (kp, cfg) = (kestrel_crypto::KemKeypair::generate(), StealthConfig { stealth_psk: TEST_PSK, ..Default::default() });
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        let (kp, cfg, now) = (kestrel_crypto::KemKeypair::generate(), StealthConfig { stealth_psk: TEST_PSK, ..Default::default() }, 1_700_000_000);
         let (ch, offer) = err(build_client_hello(&kp.ek, &cfg, now));
         let (info, srv) = (parse_client_hello(&ch).expect("CH parse"), server_offer());
         let conf = server_confirm(&stealth_key(&TEST_PSK), &info.session_id, &srv.x_pk);
@@ -892,9 +892,9 @@ mod tests {
 
     #[tokio::test]
     async fn tcp_failover_data_roundtrip() {
-        let (kp, cfg) = (kestrel_crypto::KemKeypair::generate(), StealthConfig { stealth_psk: TEST_PSK, ..Default::default() });
+        let (kp, cfg, listener) = (kestrel_crypto::KemKeypair::generate(), StealthConfig { stealth_psk: TEST_PSK, ..Default::default() }, err(tokio::net::TcpListener::bind("127.0.0.1:0").await));
         let (ek, keys) = (kp.ek.clone(), KemKeySet::new(kp));
-        let ((finish, sh, _), listener) = (setup_handshake(), err(tokio::net::TcpListener::bind("127.0.0.1:0").await));
+        let (finish, sh, _) = setup_handshake();
         let mut transport = err(ClientTransport::new(err("127.0.0.1:0".parse()), err("127.0.0.1:9".parse()), err(listener.local_addr()), 0xABCDEF0123456789u64, finish(&sh), None));
         let (new_cid, new_ip) = (0xF00DBAAD12345678u64, Ipv4Addr::new(10, 0, 0, 9));
         let stealth = kestrel_stealth::StealthServer::new(keys, cfg.clone());

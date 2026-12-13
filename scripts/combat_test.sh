@@ -510,9 +510,9 @@ for _ in $(seq 1 50); do
 done
 sleep 1
 CID2="$(sed -n 's/.*(peer \([0-9a-f]*\)).*/\1/p' /tmp/cli2.log | head -1)"
-IP2="$(sed -n 's/^assigned tunnel ip //p' /tmp/cli2.log | head -1)"
-if [ -n "$CID2" ] && grep -q "peer $CID2 assigned" /tmp/srv.log; then
-  log "MULTI_ASSIGN: client2 peer $CID2 -> ${IP2:-?} (server log)"
+IP2="$(ip netns exec "$CNS" ip -j -4 addr show dev "$TUN_CLI2" | python3 -c 'import json,sys; print(next((a["local"] for i in json.load(sys.stdin) for a in i["addr_info"] if a.get("family") == "inet"), ""))')"
+if [ -n "$CID2" ] && [ -n "$IP2" ] && grep -q "peer $CID2 assigned" /tmp/srv.log; then
+  log "MULTI_ASSIGN: client2 peer $CID2 -> $IP2 (TUN)"
   mark "MULTI_ASSIGN" 1
 else
   mark "MULTI_ASSIGN" 0

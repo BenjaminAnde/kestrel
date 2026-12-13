@@ -39,8 +39,12 @@ impl Network {
         Ok(())
     }
     pub async fn bind(&mut self, c: &ClientConfig) -> Result<()> {
+        let external = std::env::var("KESTREL_PROXY_EXTERNAL").is_ok_and(|v| v == "1");
         for (slot, addr) in self.listeners.iter_mut().zip([c.socks5_listen, c.http_connect_listen]) {
             if let Some(addr) = addr {
+                if !addr.ip().is_loopback() && !external {
+                    return Err(Error::new(InvalidData, "non-loopback proxy requires KESTREL_PROXY_EXTERNAL=1"));
+                }
                 let listener = TcpListener::bind(addr).await?;
                 eprintln!("proxy listening on {}", listener.local_addr()?);
                 *slot = Some(listener);

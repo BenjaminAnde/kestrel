@@ -254,7 +254,8 @@ fn grease() -> Result<u16, StealthError> {
 pub fn build_client_hello(server_ek: &[u8], cfg: &StealthConfig, now: u64) -> Result<(Vec<u8>, Offer), StealthError> {
     let offer = client_offer(server_ek)?;
     let key_share = [offer.x_pk.as_slice(), &offer.kem_ct].concat();
-    let auth = [vec![kestrel_crypto::WIRE_VERSION], cfg.client_id.to_vec(), key_share.clone()].concat();
+    // Wire v4 binds the KEM selector only in the full handshake transcript.
+    let auth = [&[kestrel_crypto::WIRE_VERSION][..], &cfg.client_id, &key_share].concat();
     let sid = make_session_id(&stealth_key(&cfg.stealth_psk), now, &auth)?;
     let [g1, g2, g3, g4, g5] = [grease()?, grease()?, grease()?, grease()?, grease()?];
 
@@ -585,12 +586,8 @@ pub enum Verdict {
 /// the server must only commit it after KEM decapsulation succeeds.
 pub fn inspect_first_bytes_for_server(bytes: &[u8], secret: &[u8; 32], now: u64) -> Verdict {
     let Some(info) = parse_client_hello(bytes) else { return Verdict::Fallback };
-    let mut key_share = Vec::with_capacity(32 + info.kem_ct.len());
-    key_share.push(kestrel_crypto::WIRE_VERSION);
-    key_share.extend_from_slice(&info.client_id);
-    key_share.extend_from_slice(&info.x_pk);
-    key_share.extend_from_slice(&info.kem_ct);
-    if !verify_session_id(secret, &info.session_id, &key_share, now) {
+    let auth = [&[kestrel_crypto::WIRE_VERSION][..], &info.client_id, &info.x_pk, &info.kem_ct].concat();
+    if !verify_session_id(secret, &info.session_id, &auth, now) {
         return Verdict::Fallback;
     }
     Verdict::Authentic(info)
@@ -1163,6 +1160,12 @@ mod tests {
     #[test]
     fn client_identity_and_wire_version_are_authenticated() {
         let (_, _, now, mut ch, _) = hello(LOCAL);
+        let transcript = kestrel_crypto::transcript_hash(&ch, &[], &[]);
+        let ek_offset = ch.windows(4).position(|v| v == [0x4b, 0x45, 0, 4]).expect("key id extension") + 4;
+        ch[ek_offset] ^= 1;
+        assert!(matches!(inspect_first_bytes_for_server(&ch, &stealth_key(&TEST_PSK), now), Verdict::Authentic(_)));
+        assert_ne!(transcript, kestrel_crypto::transcript_hash(&ch, &[], &[]));
+        ch[ek_offset] ^= 1;
         let offset = ch.windows(4).position(|v| v == [0x4b, 0x47, 0, 5]).expect("identity extension") + 4;
         ch[offset + 1] ^= 1;
         assert!(matches!(inspect_first_bytes_for_server(&ch, &stealth_key(&TEST_PSK), now), Verdict::Fallback));
