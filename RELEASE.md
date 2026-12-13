@@ -1,7 +1,7 @@
-# Kestrel v3.1.1 — Release Checklist
+# Kestrel v3.2.0 — Release Checklist
 
 Release date: **2026-12-13**. This checklist describes maintainer validation
-for **v3.1.1 / Wire v3**. The [verification record](docs/VERIFICATION_V311.md)
+for **v3.2.0 / Wire v4**. The [verification record](docs/VERIFICATION_V320.md)
 contains the checks actually run; the [v3.1.0 audit](AUDIT.md) preserves the
 previous security review. Checklist items below do not imply that every
 optional drill was performed.
@@ -11,7 +11,7 @@ optional drill was performed.
 - [ ] Review the intended commit and confirm that only release changes are
   included. Record the full commit hash with the validation logs.
 - [ ] Check that the workspace, five crates, fuzz crate, installer default,
-  README install URL and current documentation agree on v3.1.1.
+  README install URL and current documentation agree on v3.2.0.
 - [ ] Review [CHANGELOG.md](CHANGELOG.md), [SPEC.md](SPEC.md),
   [THREAT_MODEL.md](THREAT_MODEL.md) and [TECH_DEBT.md](docs/TECH_DEBT.md).
   Retain historical version numbers in the changelog and archived audits.
@@ -33,15 +33,16 @@ bash scripts/check_loc.sh
 cargo audit
 cargo deny check
 cargo check --manifest-path fuzz/Cargo.toml --bins --locked
-shellcheck scripts/*.sh
-cargo build --release --workspace --bins --locked
 bash scripts/test_install.sh
 bash scripts/test_combat_loss.sh
+shellcheck scripts/*.sh
+cargo build --release --workspace --bins --locked
 ```
 
-- [ ] Confirm all **99** workspace tests pass and default LoC ceilings remain
-  **production ≤ 5200 / tests ≤ 2250**, with Stage 0 also satisfying
-  **production ≤ 4980 / tests ≤ 2000**. Do not override limits to pass a release.
+- [ ] Confirm all **107** workspace tests pass and default LoC ceilings remain
+  **production ≤ 5200 / tests ≤ 2250**, with Stage 1 also satisfying
+  **production ≤ 5120 / tests ≤ 2150**. Preserve the 99-test baseline's coverage
+  and do not override limits to pass a release.
 - [ ] Keep both the workspace and fuzz lockfiles in the release and verify the
   locked commands in a fresh checkout.
 - [ ] Run every fuzz target for at least 60 seconds using nightly and
@@ -61,7 +62,7 @@ bash scripts/test_combat_loss.sh
 
 ```bash
 set -o pipefail
-sudo bash scripts/combat_test.sh 2>&1 | tee kestrel-v3.1.1-combat.log
+sudo bash scripts/combat_test.sh 2>&1 | tee kestrel-v3.2.0-combat.log
 ```
 
 The required result is **`FAIL_COUNT=0` and exit 0**. A nonzero result fails
@@ -82,8 +83,8 @@ The existing packaging script retains a legacy default filename and internal
 directory. Set the output filename explicitly for this release:
 
 ```bash
-KESTREL_AUDIT_OUT=audit-v3.1.1.tar.gz bash scripts/create_audit_package.sh
-sha256sum -c audit-v3.1.1.tar.gz.sha256
+KESTREL_AUDIT_OUT=audit-v3.2.0.tar.gz bash scripts/create_audit_package.sh
+sha256sum -c audit-v3.2.0.tar.gz.sha256
 ```
 
 - [ ] Inspect the package against the release commit. Its current template uses
@@ -100,10 +101,10 @@ workflow. After publication, verify the following artifacts for both Linux
 
 | Artifact | Expected name (`<arch>` is `x86_64` or `aarch64`) |
 | :--- | :--- |
-| Binaries and runtime files | `kestrel-v3.1.1-linux-<arch>.tar.gz` |
-| SHA-256 checksum | `kestrel-v3.1.1-linux-<arch>.sha256` |
-| Keyless signature bundle | `kestrel-v3.1.1-linux-<arch>.tar.gz.bundle` |
-| CycloneDX SBOM | `kestrel-v3.1.1-linux-<arch>.sbom.json` |
+| Binaries and runtime files | `kestrel-v3.2.0-linux-<arch>.tar.gz` |
+| SHA-256 checksum | `kestrel-v3.2.0-linux-<arch>.sha256` |
+| Keyless signature bundle | `kestrel-v3.2.0-linux-<arch>.tar.gz.bundle` |
+| CycloneDX SBOM | `kestrel-v3.2.0-linux-<arch>.sbom.json` |
 | Build provenance | `provenance.json` |
 
 - [ ] Confirm the release workflow passed. Inspect provenance subjects and
@@ -111,12 +112,12 @@ workflow. After publication, verify the following artifacts for both Linux
 - [ ] On a clean host, download the archive, checksum and bundle. For x86_64:
 
 ```bash
-sha256sum -c kestrel-v3.1.1-linux-x86_64.sha256
+sha256sum -c kestrel-v3.2.0-linux-x86_64.sha256
 cosign verify-blob \
-  --bundle kestrel-v3.1.1-linux-x86_64.tar.gz.bundle \
-  --certificate-identity 'https://github.com/BenjaminAnde/kestrel/.github/workflows/release.yml@refs/tags/v3.1.1' \
+  --bundle kestrel-v3.2.0-linux-x86_64.tar.gz.bundle \
+  --certificate-identity 'https://github.com/BenjaminAnde/kestrel/.github/workflows/release.yml@refs/tags/v3.2.0' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-  kestrel-v3.1.1-linux-x86_64.tar.gz
+  kestrel-v3.2.0-linux-x86_64.tar.gz
 ```
 
 - [ ] Repeat verification for aarch64 and smoke-test the documented server/client
@@ -126,8 +127,8 @@ cosign verify-blob \
 
 ## Compatibility
 
-v3.1.1 is wire-compatible with v3.1.0 and retains the migration AAD contract in
-[SPEC §6](SPEC.md#6-tcp-controldata-framing-0x18--0x1a--0x4d). Earlier peers
-with a different migration contract must be upgraded together. Wire v3 is not
-interoperable with the legacy wire format. Never retag a published release;
-use a new version for subsequent changes.
+v3.2.0 uses **Wire v4, incompatible with Wire v3 (`v3.1.x`)**. Upgrade clients
+and servers together; there is no downgrade negotiation. See [SPEC.md](SPEC.md)
+for the versioned identity extension, v4 KDF labels, migration ownership proof
+and authenticated rekey ACK. Never retag a published release; use a new version
+for subsequent changes.

@@ -17,16 +17,16 @@ use ml_kem::{
 };
 use subtle::ConstantTimeEq;
 use x25519_dalek::{EphemeralSecret, PublicKey, SharedSecret};
-use zeroize::{ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const HEADROOM: usize = 64;
 pub const TAG_LEN: usize = 16;
-/// Wire format version 2.0.0 — full-transcript binding, rekey epochs and EK rotation.
-pub const WIRE_VERSION: u8 = 2;
+/// Wire v4 (3.2.0); incompatible with Wire v3 / 3.1.x.
+pub const WIRE_VERSION: u8 = 4;
 /// Rekey after 2^20 packets on one directional key.
 pub const REKEY_THRESHOLD: u64 = 1 << 20;
 pub const REKEY_MAGIC: u8 = 0x52;
-const KDF_CTX: &str = "Kestrel-v2";
+const KDF_CTX: &str = "Kestrel-v4";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CryptoError {
@@ -333,7 +333,7 @@ impl Session {
     /// Enter the next epoch. `input` is the output of `rekey_input(old_master, seed)`.
     /// Old keys (including the AEAD key schedules) are dropped and zeroized.
     pub fn rekey(&mut self, input: &[u8; 32]) -> Result<(), CryptoError> {
-        let master = Zeroizing::new(derive_key("Kestrel-v2/rekey", input));
+        let master = Zeroizing::new(derive_key("Kestrel-v4/rekey", input));
         let (k_tx, k_rx, s_tx, s_rx) = directional_keys(&master, self.initiator);
         self.master = master;
         self.tx = Cipher::new(&k_tx)?;
@@ -366,18 +366,18 @@ pub fn rekey_input(old_master: &[u8; 32], seed: &[u8; 32]) -> [u8; 32] {
     let mut input = Zeroizing::new(Vec::with_capacity(64));
     input.extend_from_slice(old_master);
     input.extend_from_slice(seed);
-    derive_key("Kestrel-v2/rekey-seed", &input)
+    derive_key("Kestrel-v4/rekey-seed", &input)
 }
 
 /// Build `0x52 | conn_id(8) | len(2) | seq(8) | AEAD(seed)`.
 /// Returns the frame and the new epoch input; apply `Session::rekey` after the
 /// frame has been written to the peer.
 pub fn make_rekey_frame(session: &mut Session, conn_id: u64) -> Result<(Vec<u8>, [u8; 32]), CryptoError> {
-    let seed = rekey_seed()?;
+    let seed = Zeroizing::new(rekey_seed()?);
     let input = rekey_input(session.master_secret(), &seed);
     let mut b = alloc(32);
     if let Some(p) = b.get_mut(HEADROOM..HEADROOM + 32) {
-        p.copy_from_slice(&seed);
+        p.copy_from_slice(&seed[..]);
     }
     let seq = {
         let aad = rekey_aad(conn_id, session.tx_seq());
@@ -402,7 +402,8 @@ pub fn parse_rekey_frame(conn_id: u64, seq: u64, ct: &[u8], session: &mut Sessio
     let mut b = BytesMut::from(ct);
     let aad = rekey_aad(conn_id, seq);
     session.open_raw(seq, &aad, &mut b)?;
-    let seed: [u8; 32] = b.as_ref().try_into().map_err(|_| CryptoError::Length)?;
+    let seed = Zeroizing::new(<[u8; 32]>::try_from(b.as_ref()).map_err(|_| CryptoError::Length)?);
+    b.as_mut().zeroize();
     Ok(rekey_input(session.master_secret(), &seed))
 }
 
@@ -560,10 +561,10 @@ pub fn client_finish(offer: Offer, server_x_pk: &[u8], client_hello: &[u8], serv
 }
 
 fn directional_keys(master: &[u8; 32], initiator: bool) -> ([u8; 32], [u8; 32], [u8; 16], [u8; 16]) {
-    let k_c2s = derive_key("Kestrel-v2/c2s", master);
-    let k_s2c = derive_key("Kestrel-v2/s2c", master);
-    let s_c2s = derive_key("Kestrel-v2/salt-c2s", master);
-    let s_s2c = derive_key("Kestrel-v2/salt-s2c", master);
+    let k_c2s = derive_key("Kestrel-v4/c2s", master);
+    let k_s2c = derive_key("Kestrel-v4/s2c", master);
+    let s_c2s = derive_key("Kestrel-v4/salt-c2s", master);
+    let s_s2c = derive_key("Kestrel-v4/salt-s2c", master);
     let mut st = [0u8; 16];
     let mut sr = [0u8; 16];
     st.copy_from_slice(&s_c2s[..16]);
@@ -792,9 +793,7 @@ mod tests {
 
     #[test]
     fn constant_time_eq() {
-        assert!(ct_eq(b"abc", b"abc"));
-        assert!(!ct_eq(b"abc", b"abd"));
-        assert!(!ct_eq(b"a", b"aa"));
+        assert_eq!([(b"abc".as_slice(), b"abc".as_slice()), (b"abc", b"abd"), (b"a", b"aa")].map(|(a, b)| ct_eq(a, b)), [true, false, false]);
     }
 
     #[test]

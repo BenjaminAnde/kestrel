@@ -76,7 +76,7 @@ async fn establish(
     let tunnel_ip = if cfg.assign_ip_from_server { ip4 } else { cfg.tun_ip.parse::<Ipv4Addr>().map_err(|e| e.to_string())? };
     let tunnel_ip6 = if cfg.assign_ip_from_server { ip6 } else { cfg.tun_ip6.parse::<std::net::Ipv6Addr>().map_err(|e| e.to_string())? };
     drop(stream);
-    let hop_secret = blake3::derive_key("Kestrel-v1.1/hop", session.master_secret());
+    let hop_secret = blake3::derive_key("Kestrel-v4/hop", session.master_secret());
     let mut transport = ClientTransport::new(([0, 0, 0, 0], 0).into(), server, server, cid, session, cfg.brutal_mbps).map_err(|e| format!("{e:?}"))?;
     if let Some(range) = cfg.udp_port_range {
         transport.set_hop_schedule(range, hop_secret);
@@ -186,6 +186,7 @@ async fn main() {
     let ek = decode_ek(&cfg.server_ek_b64).unwrap_or_else(|| die("bad server_ek"));
     let mut scfg = stealth_config(&cfg.sni, &cfg.fallback_addr);
     scfg.stealth_psk = decode_psk(&cfg.stealth_psk).unwrap_or_else(|| die("bad stealth_psk"));
+    scfg.client_id = cfg.client_id;
 
     let (transport, tunnel_ip, tunnel_ip6) = establish(server, &ek, &scfg, &cfg, args.verbose).await.unwrap_or_else(|e| die(e));
     let transport = Arc::new(tokio::sync::Mutex::new(transport));
@@ -366,7 +367,9 @@ async fn main() {
                     }
                     Err(e) => {
                         eprintln!("recv: {e:?}");
-                        if matches!(e, kestrel_transport::TransportError::Crypto(kestrel_crypto::CryptoError::Aead | kestrel_crypto::CryptoError::Replay)) {
+                        if matches!(e, kestrel_transport::TransportError::Timeout) {
+                            reconnect(&transport, server, &ek, &scfg, &cfg, &tun, verbose).await;
+                        } else if matches!(e, kestrel_transport::TransportError::Crypto(kestrel_crypto::CryptoError::Aead | kestrel_crypto::CryptoError::Replay)) {
                             crypto_errs += 1;
                             if crypto_errs >= 3 { reconnect(&transport, server, &ek, &scfg, &cfg, &tun, verbose).await; crypto_errs = 0; }
                         } else { crypto_errs = 0; }

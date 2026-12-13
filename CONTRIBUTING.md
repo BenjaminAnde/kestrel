@@ -1,6 +1,6 @@
 # Contributing to Kestrel
 
-Kestrel **v3.1.1** is a small, security-sensitive Rust workspace. Keep changes
+Kestrel **v3.2.0** is a small, security-sensitive Rust workspace. Keep changes
 focused, preserve protocol invariants and account for their size before adding
 new subsystems. Start with the [specification](SPEC.md),
 [threat model](THREAT_MODEL.md) and [roadmap](ROADMAP.md).
@@ -35,17 +35,17 @@ sudo bash scripts/combat_test.sh
 
 The required result is **`FAIL_COUNT=0` and exit 0**. A nonzero count is a
 failure; diagnose and record it rather than treating it as an accepted flake.
-The [v3.1.1 verification](docs/VERIFICATION_V311.md) records the 99-test result
+The [v3.2.0 verification](docs/VERIFICATION_V320.md) records the 107-test result
 and current combat evidence. See [RELEASE.md](RELEASE.md) for the full release checks.
 
 ## The split LoC budget
 
 [scripts/check_loc.sh](scripts/check_loc.sh) enforces two separate ceilings:
 
-| Rust code | v3.1.1 current | Enforced ceiling | Headroom |
+| Rust code | v3.2.0 current | Enforced ceiling | Headroom |
 | :--- | ---: | ---: | ---: |
-| Production | **4925** | **5200** | 275 |
-| Tests and fuzz targets | **1999** | **2250** | 251 |
+| Production | **5112** | **5200** | 88 |
+| Tests and fuzz targets | **2149** | **2250** | 101 |
 
 Production counts `crates/*/src/**/*.rs` after subtracting in-file
 `#[cfg(test)]` modules. The test budget includes those modules,
@@ -53,7 +53,7 @@ Production counts `crates/*/src/**/*.rs` after subtracting in-file
 in the measured crate test directories. Markdown, shell, YAML and other non-Rust
 files do not count. Comments and blank lines do not recover code budget.
 
-Stage 0 also meets **4,980 production / 2,000 test LoC** with **55 / 1** lines of
+Stage 1 also meets **5,120 production / 2,150 test LoC** with **8 / 1** lines of
 headroom; these are stricter than the script's current ceilings. Use the default
 limits when reporting a check; environment overrides are not evidence that a change fits. Simplify
 duplicated code and fixtures without deleting assertions or weakening checks.

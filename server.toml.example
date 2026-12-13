@@ -1,8 +1,8 @@
 listen = "0.0.0.0:58321"
 fallback_addr = "cloudflare.com:443"   # or "auto" to use the probe's SNI
 sni = "cloudflare.com"
-stealth_psk = "<64 hex bytes from: kestrel --genkey>"
-server_seed_hex = "<64 hex bytes from: kestrel --genkey>"
+stealth_psk = "<64 hex characters from: kestrel --genkey>"
+server_seed_hex = "<128 hex characters from: kestrel --genkey>"
 tun_name = "kestrel0"
 tun_ip = "10.0.0.1"
 tun_ip6 = "fd00:6b65:7374::1"
@@ -10,3 +10,8 @@ allowed_ips = ["10.0.0.0/24", "fd00:6b65:7374::/64"]
 brutal_mbps = 200
 udp_port_range = [58300, 58399]        # must match client range
 auto_route = true                      # forwarding + nftables kestrel_nat
+
+# Optional allowlist; omit to allow PSK-authenticated ids (64 handshakes / 45 s each).
+# [[client_quotas]]
+# client_id = [1, 2, 3, 4]              # URI: &client_id=01020304
+# handshakes = 64

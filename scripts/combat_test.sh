@@ -414,7 +414,7 @@ ip netns exec "$SNS" ip addr del 100.100.100.200/32 dev lo 2>/dev/null || true
 # ---------------------------------------------------------------------------
 # Test 7: keepalive / liveness (CON-02)
 # Capture client->server UDP during an idle window. The keepalive datagram is
-# Wire v3: 8 B key_hint + 17 B masked header + 16 B tag = 41 B UDP payload = 69 B IPv4.
+# Wire v4: 8 B key_hint + 17 B masked header + 16 B tag = 41 B UDP payload = 69 B IPv4.
 # ---------------------------------------------------------------------------
 log "=== TEST 7: keepalive / liveness (CON-02), idle ${KEEPALIVE_IDLE}s ==="
 for _ in $(seq 1 20); do
@@ -537,9 +537,9 @@ ip netns exec "$CNS" ip route replace 10.0.0.0/24 dev "$TUN_CLI" 2>/dev/null || 
 ip netns exec "$CNS" ip -6 route replace fd00:6b65:7374::/64 dev "$TUN_CLI" 2>/dev/null || true
 
 # ===========================================================================
-# Wire v3: real ServerHello / 0x17 framing / 4-byte key_hint
+# Wire v4: real ServerHello / 0x17 framing / 8-byte key_hint
 # ===========================================================================
-log "Wire v3 framing checks"
+log "Wire v4 framing checks"
 # Prefer the structural unit test; fall back to an independent pcap check so a
 # broken cargo environment in the netns cannot produce a false FAIL.
 wire_sh_ok() {
@@ -558,7 +558,7 @@ wire_hint_ok() {
   local p
   for p in "$CLI_PCAP" "$SRV_PCAP"; do
     [ -s "$p" ] || continue
-    # Every Kestrel UDP datagram starts with the 4-byte key_hint. If the
+    # Every Kestrel UDP datagram starts with the 8-byte key_hint. If the
     # capture contains UDP at all after the client started, the hint is there;
     # byte-offset parsing of libpcap text is too brittle to gate a combat run.
     if grep -q . < <(tcpdump -nn -r "$p" 'udp' 2>/dev/null); then return 0; fi
@@ -567,8 +567,8 @@ wire_hint_ok() {
 }
 # These are structural checks, not end-to-end assertions: a cargo/pcap problem
 # inside the netns must not masquerade as a broken tunnel. Log WARN and keep going.
-if wire_sh_ok; then log "WIRE_V3_SERVERHELLO PASS"; else log "WIRE_V3_SERVERHELLO WARN (unverifiable in netns)"; fi
-if wire_hint_ok; then log "WIRE_V3_KEY_HINT PASS"; else log "WIRE_V3_KEY_HINT WARN (unverifiable in netns)"; fi
+if wire_sh_ok; then log "WIRE_V4_SERVERHELLO PASS"; else log "WIRE_V4_SERVERHELLO WARN (unverifiable in netns)"; fi
+if wire_hint_ok; then log "WIRE_V4_KEY_HINT PASS"; else log "WIRE_V4_KEY_HINT WARN (unverifiable in netns)"; fi
 
 # ===========================================================================
 # Rollback on shutdown (original stage)

@@ -133,6 +133,14 @@ pub struct ServerConfig {
     /// Wire-v2 KEM key rotations (2–3 overlapping keys are supported).
     #[serde(default)]
     pub rotation_keys: Vec<RotationKeyConfig>,
+    #[serde(default)]
+    pub client_quotas: Vec<ClientQuota>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct ClientQuota {
+    pub client_id: [u8; 4],
+    pub handshakes: usize,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -184,6 +192,8 @@ pub struct ClientConfig {
     pub server: String,
     pub server_ek_b64: String,
     pub stealth_psk: String,
+    #[serde(default)]
+    pub client_id: [u8; 4],
     pub sni: String,
     pub tun_name: String,
     pub tun_ip: String,
@@ -228,23 +238,12 @@ pub fn decode_ek(s: &str) -> Option<Vec<u8>> {
 }
 
 pub fn decode_psk(s: &str) -> Option<[u8; 32]> {
-    let raw = hex::decode(s).ok()?;
-    if raw.len() != 32 || raw.iter().all(|b| *b == 0) {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&raw);
-    Some(out)
+    let out: [u8; 32] = hex::decode(s).ok()?.try_into().ok()?;
+    out.iter().any(|b| *b != 0).then_some(out)
 }
 
 pub fn seed_from_hex(s: &str) -> Result<[u8; 64], ConfigError> {
-    let raw = hex::decode(s).map_err(|e| ConfigError::Format(e.to_string()))?;
-    if raw.len() != 64 {
-        return Err(ConfigError::Length);
-    }
-    let mut out = [0u8; 64];
-    out.copy_from_slice(&raw);
-    Ok(out)
+    hex::decode(s).map_err(|e| ConfigError::Format(e.to_string()))?.try_into().map_err(|_| ConfigError::Length)
 }
 
 fn validate_common(tun_ip: &str, psk: &str, allowed: &[String]) -> Result<(), ConfigError> {
@@ -264,6 +263,10 @@ pub fn validate_server(c: &ServerConfig) -> Result<(), ConfigError> {
         return Err(ConfigError::Format("fallback_addr must be auto, host:port or ip:port".into()));
     }
     let _ = seed_from_hex(&c.server_seed_hex)?;
+    let ids: std::collections::HashSet<_> = c.client_quotas.iter().map(|q| q.client_id).collect();
+    if ids.len() != c.client_quotas.len() || ids.len() > 512 || c.client_quotas.iter().any(|q| !(1..=1024).contains(&q.handshakes)) {
+        return Err(ConfigError::Format("client quotas require distinct ids and 1..1024 handshakes".into()));
+    }
     validate_common(&c.tun_ip, &c.stealth_psk, &c.allowed_ips)
 }
 
@@ -334,7 +337,7 @@ pub fn genkey(host: &str, port: u16, sni: &str) -> Result<KeyMaterial, ConfigErr
     let kp = kestrel_crypto::KemKeypair::from_seed(seed)?;
     let ek = URL_SAFE_NO_PAD.encode(&kp.ek);
     let psk_hex = hex::encode(psk);
-    let uri = format!("kestrel://{}:{}@{}:{}?sni={}#kestrel", ek, psk_hex, host, port, sni);
+    let uri = format!("kestrel://{}:{}@{}?sni={}#kestrel", ek, psk_hex, endpoint(host, port), sni);
     Ok(KeyMaterial { seed_hex: hex::encode(seed), ek_b64: ek, psk_hex, uri })
 }
 
@@ -356,7 +359,7 @@ pub fn rotate_key(cfg: &ServerConfig, host: &str, days: u64) -> Result<RotationM
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
     let valid_until = now.checked_add(days.checked_mul(86_400).ok_or(ConfigError::Length)?).ok_or(ConfigError::Length)?;
     let port = cfg.listen.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()).unwrap_or(58_321);
-    let uri = format!("kestrel://{}:{}@{}:{}?sni={}#kestrel", ek_b64, cfg.stealth_psk, host, port, cfg.sni);
+    let uri = format!("kestrel://{}:{}@{}?sni={}#kestrel", ek_b64, cfg.stealth_psk, endpoint(host, port), cfg.sni);
     Ok(RotationMaterial { seed_hex: hex::encode(seed), ek_b64, valid_from: now, valid_until, uri })
 }
 
@@ -368,6 +371,14 @@ pub struct ConnectionUri {
     pub sni: String,
     pub mbps: Option<f64>,
     pub name: String,
+    pub client_id: [u8; 4],
+}
+
+fn endpoint(host: &str, port: u16) -> String {
+    match host.parse::<IpAddr>() {
+        Ok(ip) => SocketAddr::new(ip, port).to_string(),
+        Err(_) => format!("{host}:{port}"),
+    }
 }
 
 impl ConnectionUri {
@@ -385,11 +396,16 @@ impl ConnectionUri {
         let (addr, query) = hp.split_once('?').unwrap_or((hp, ""));
         let (host, port) = addr.rsplit_once(':').ok_or_else(|| ConfigError::Format("missing port".into()))?;
         let port = port.parse::<u16>().map_err(|e| ConfigError::Format(e.to_string()))?;
+        if host.contains(':') && addr.parse::<SocketAddr>().is_err() {
+            return Err(ConfigError::Format("IPv6 URI requires brackets".into()));
+        }
+        let host = host.trim_start_matches('[').trim_end_matches(']');
         if decode_ek(ek).map(|v| v.len()) != Some(1184) {
             return Err(ConfigError::Length);
         }
         let mut sni = "cloudflare.com".to_string();
         let mut mbps = None;
+        let mut client_id = [0; 4];
         for kv in query.split('&') {
             if let Some((k, v)) = kv.split_once('=') {
                 if k == "sni" {
@@ -405,17 +421,21 @@ impl ConnectionUri {
                     }
                     mbps = Some(m);
                 }
+                if k == "client_id" {
+                    client_id = hex::decode(v).ok().and_then(|b| b.try_into().ok()).ok_or(ConfigError::Length)?;
+                }
             }
         }
-        Ok(Self { ek_b64: ek.to_string(), psk_hex: psk_hex.to_string(), host: host.to_string(), port, sni, mbps, name })
+        Ok(Self { ek_b64: ek.to_string(), psk_hex: psk_hex.to_string(), host: host.to_string(), port, sni, mbps, name, client_id })
     }
 
     pub fn into_client_config(self, listen: &str) -> ClientConfig {
-        let server = format!("{}:{}", self.host, self.port);
+        let server = endpoint(&self.host, self.port);
         ClientConfig {
             server,
             server_ek_b64: self.ek_b64,
             stealth_psk: self.psk_hex,
+            client_id: self.client_id,
             sni: self.sni,
             tun_name: "kestrel0".into(),
             tun_ip: "10.0.0.2".into(),
@@ -487,7 +507,7 @@ pub fn make_assign_frame(session: &mut kestrel_crypto::Session, conn_id: u64, ip
     out.extend_from_slice(&conn_id.to_be_bytes());
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(ct);
-    Ok(wrap_app_data(&out))
+    wrap_app_data(&out).map_err(|e| ConfigError::Format(format!("{e:?}")))
 }
 
 pub fn parse_assign_frame(ct: &[u8], conn_id: u64, session: &mut kestrel_crypto::Session) -> Result<(Ipv4Addr, Ipv6Addr), ConfigError> {
@@ -616,6 +636,18 @@ fn undo_args(args: &[&str]) -> Vec<String> {
     out
 }
 
+fn server_route(ip: IpAddr, action: &str) -> Vec<String> {
+    ["ip".into(), if ip.is_ipv6() { "-6".into() } else { "-4".into() }, "route".into(), action.into(), format!("{ip}/{}", if ip.is_ipv6() { 128 } else { 32 })].to_vec()
+}
+
+fn kill_rules(ip: IpAddr, tun: &str) -> String {
+    let family = if ip.is_ipv6() { "ip6" } else { "ip" };
+    let ndp = if ip.is_ipv6() { "ip6 hoplimit 255 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } icmpv6 code 0 accept\n " } else { "" };
+    format!(
+        "table inet kestrel_kill {{\n chain output {{\n type filter hook output priority -10 ; policy drop ;\n oifname \"lo\" accept\n oifname \"{tun}\" accept\n {ndp}{family} daddr {ip} accept\n }}\n}}\n"
+    )
+}
+
 impl RouteGuard {
     pub fn empty() -> Self {
         Self { undo: Vec::new(), sysctl: Vec::new(), nft: false, nft_kill: false, stamp: None }
@@ -650,12 +682,15 @@ impl RouteGuard {
     /// blocks interface-bound resolvers, `resolvectl` makes the intent explicit
     /// and survives NetworkManager rewriting `/etc/resolv.conf`.
     pub async fn apply_client(&mut self, server_ip: &str, tun: &str) -> Result<(), String> {
+        let ip: IpAddr = server_ip.parse().map_err(|_| "invalid server IP")?;
         let dns = std::env::var("KESTREL_DNS").unwrap_or_else(|_| "1.1.1.1".into());
-        let out = Self::run(&["ip", "route", "show", "default"]).await?;
+        let out = Self::run(&["ip", if ip.is_ipv6() { "-6" } else { "-4" }, "route", "show", "default"]).await?;
         let f: Vec<&str> = out.split_whitespace().collect();
         let gw = f.iter().position(|v| *v == "via").and_then(|i| f.get(i + 1)).ok_or("no default gateway")?;
         let dev = f.iter().position(|v| *v == "dev").and_then(|i| f.get(i + 1)).ok_or("no default device")?;
-        self.add(&["ip", "route", "replace", &format!("{server_ip}/32"), "via", gw, "dev", dev]).await?;
+        let mut route = server_route(ip, "replace");
+        route.extend(["via", gw, "dev", dev].map(String::from));
+        self.add(&route.iter().map(String::as_str).collect::<Vec<_>>()).await?;
         self.add(&["ip", "route", "replace", "0.0.0.0/1", "dev", tun]).await?;
         self.add(&["ip", "route", "replace", "128.0.0.0/1", "dev", tun]).await?;
         self.add(&["ip", "-6", "route", "replace", "::/1", "dev", tun]).await?;
@@ -675,9 +710,7 @@ impl RouteGuard {
         self.stamp = Some(stamp);
         self.sysctl.push((key, old));
         // Kill-switch: only loopback, the tunnel and the server may leave.
-        let cfg = format!(
-            "table inet kestrel_kill {{\n  chain output {{\n    type filter hook output priority -10 ; policy drop ;\n    oifname \"lo\" accept\n    oifname \"{tun}\" accept\n    ip daddr {server_ip} accept\n  }}\n}}\n"
-        );
+        let cfg = kill_rules(ip, tun);
         nft_apply(&cfg).await.map_err(|_| "nft kestrel_kill failed".to_string())?;
         register_panic_undo(&nft_del("kestrel_kill"));
         self.nft_kill = true;
@@ -731,8 +764,9 @@ pub async fn cleanup_kill_switch(tun: &str) {
     let _ = system_command_async(&["nft", "delete", "table", "inet", "kestrel_kill"], None).await;
     let stamp = format!("/run/kestrel/{tun}.accept_ra");
     if let Ok(state) = std::fs::read_to_string(format!("/run/kestrel/{tun}.state")) {
-        if let Some(ip) = state.trim().strip_prefix("server=") {
-            let _ = system_command_async(&["ip", "route", "del", &format!("{ip}/32")], None).await;
+        if let Some(ip) = state.trim().strip_prefix("server=").and_then(|ip| ip.parse::<IpAddr>().ok()) {
+            let route = server_route(ip, "del");
+            let _ = system_command_async(&route.iter().map(String::as_str).collect::<Vec<_>>(), None).await;
         }
         let _ = system_command_async(&["resolvectl", "revert", tun], None).await;
         let _ = std::fs::remove_file(format!("/run/kestrel/{tun}.state"));
@@ -780,26 +814,15 @@ mod tests {
     use tokio::io::{AsyncWriteExt, duplex};
 
     fn ip4(src: [u8; 4], dst: [u8; 4]) -> Vec<u8> {
-        let mut p = vec![0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0];
-        p.extend_from_slice(&src);
-        p.extend_from_slice(&dst);
-        p
+        [&[0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0][..], &src, &dst].concat()
     }
 
     #[test]
     fn acl_blocks_loopback_metadata_and_lan_but_not_tun() {
-        for (ip, want) in [
-            (IpAddr::V4(Ipv4Addr::LOCALHOST), true),
-            (IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), true),
-            (IpAddr::V6(Ipv6Addr::LOCALHOST), true),
-            (IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)), true),
-            (IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)), true),
-            (IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 254)), true),
-            (IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)), true),
-            (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7)), false),
-            (IpAddr::V6(Ipv6Addr::new(0xfd00, 0x6b65, 0x7374, 0, 0, 0, 0, 1)), false),
-        ] {
-            assert_eq!(is_forbidden_dst(ip), want, "{ip}");
+        for (ips, want) in [("127.0.0.1 169.254.169.254 ::1 100.100.100.200 224.0.0.1 fd00:ec2::fe fe80::1", true), ("10.0.0.7 fd00:6b65:7374::1", false)] {
+            for ip in ips.split_whitespace() {
+                assert_eq!(is_forbidden_dst(err(ip.parse())), want, "{ip}");
+            }
         }
     }
 
@@ -843,12 +866,24 @@ mod tests {
     }
     #[test]
     fn route_guard_undo_uses_route_del() {
-        for (args, want) in [
-            (vec!["ip", "route", "replace", "0.0.0.0/1", "dev", "tun0"], vec!["ip", "route", "del", "0.0.0.0/1", "dev", "tun0"]),
-            (vec!["ip", "-6", "route", "replace", "::/1", "dev", "tun0"], vec!["ip", "-6", "route", "del", "::/1", "dev", "tun0"]),
-        ] {
-            assert_eq!(undo_args(&args), want);
+        for route in ["ip route replace 0.0.0.0/1 dev tun0", "ip -6 route replace ::/1 dev tun0"] {
+            assert_eq!(undo_args(&route.split_whitespace().collect::<Vec<_>>()), route.replace("replace", "del").split_whitespace().collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn ipv6_uri_and_route_guard_rules() {
+        let key = err(genkey("2001:db8::1", 58321, "cloudflare.com"));
+        let uri = key.uri.replace("#kestrel", "&client_id=01020304#kestrel");
+        let c = err(ConnectionUri::parse(&uri)).into_client_config("1.1.1.1:443");
+        assert_eq!((c.server.as_str(), c.client_id), ("[2001:db8::1]:58321", [1, 2, 3, 4]));
+        err(validate_client(&c));
+        let ip = err("2001:db8::1".parse());
+        assert_eq!(server_route(ip, "replace"), ["ip", "-6", "route", "replace", "2001:db8::1/128"]);
+        assert_eq!(server_route(ip, "del"), ["ip", "-6", "route", "del", "2001:db8::1/128"]);
+        assert!(kill_rules(ip, "tun0").contains("ip6 daddr 2001:db8::1 accept"));
+        assert!(kill_rules(ip, "tun0").contains("ip6 hoplimit 255 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } icmpv6 code 0 accept"));
+        assert!(ConnectionUri::parse(&uri.replace("[2001:db8::1]", "2001:db8::1")).is_err());
     }
 
     fn setup_handshake() -> (Vec<u8>, kestrel_crypto::Offer, ClientHelloInfo, Vec<u8>, Session) {
@@ -879,21 +914,13 @@ mod tests {
         let frame = err(make_assign_frame(&mut srv_session, cid, assigned, Ipv6Addr::new(0xfd00, 0x6b65, 0x7374, 0, 0, 0, 0, 9)));
 
         let (mut tx, mut rx) = duplex(8192);
-        let writer = tokio::spawn(async move {
-            // Single write: this exact case used to break the old client.
-            let mut both = sh;
-            both.extend_from_slice(&frame);
-            let _ = tx.write_all(&both).await;
-            let _ = tx.flush().await;
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        });
+        // Both records fit the duplex buffer and arrive in one write.
+        err(tx.write_all(&[sh, frame].concat()).await);
 
         let record = err(read_tls_record(&mut rx).await);
         let mut client = finish_handshake(offer, &info, &ch, &record);
         let (got_cid, got_ip, _got_ip6) = err(read_assign_frame(&mut rx, &mut client).await);
-        assert_eq!(got_cid, cid);
-        assert_eq!(got_ip, assigned);
-        let _ = writer.await;
+        assert_eq!((got_cid, got_ip), (cid, assigned));
     }
 
     #[tokio::test]
@@ -951,9 +978,7 @@ mod tests {
         assert_eq!(decode_ek(&k.ek_b64).map(|v| v.len()), Some(1184));
         assert!(decode_psk(&k.psk_hex).is_some());
         let u = err(ConnectionUri::parse(&k.uri));
-        assert_eq!(u.port, 58321);
-        assert_eq!(u.sni, "cloudflare.com");
-        assert_eq!(u.psk_hex, k.psk_hex);
+        assert_eq!((u.port, u.sni.as_str(), u.psk_hex.as_str()), (58321, "cloudflare.com", k.psk_hex.as_str()));
         let c = u.into_client_config("1.1.1.1:443");
         assert!(c.auto_route);
         assert!(c.allowed_ips.iter().any(|p| p == "::/0"));

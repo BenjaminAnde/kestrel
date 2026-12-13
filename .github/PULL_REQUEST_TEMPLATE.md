@@ -23,9 +23,9 @@
 - [ ] Documentation links, commands, versions and recorded metrics checked
 
 <!-- For docs-only changes, identify checks that do not apply and record the
-     documentation validation performed. Current v3.1.0 baseline: 5161/5200
-     production LoC, 2247/2250 test LoC, 94 tests. See CONTRIBUTING.md.
-     The 5000/2000 cleanup goals are roadmap targets, not enforced ceilings. -->
+     documentation validation performed. Current v3.2.0 baseline: 5112/5200
+     production LoC, 2149/2250 test LoC, 107 tests. See CONTRIBUTING.md.
+     Stage 1 also requires <=5120 production / <=2150 test LoC. -->
 
 ## Related issues
 

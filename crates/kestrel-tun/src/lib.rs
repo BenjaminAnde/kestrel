@@ -397,10 +397,7 @@ mod tests {
     }
 
     fn ip4(src: [u8; 4], dst: [u8; 4]) -> Vec<u8> {
-        let mut p = vec![0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0];
-        p.extend_from_slice(&src);
-        p.extend_from_slice(&dst);
-        p
+        [&[0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0][..], &src, &dst].concat()
     }
 
     #[test]
@@ -409,9 +406,7 @@ mod tests {
         ok(t.add("0.0.0.0/0", 3));
         ok(t.add("10.0.0.0/8", 1));
         ok(t.add("10.1.0.0/16", 2));
-        assert_eq!(t.longest_match("10.1.2.3".parse().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))), Some(2));
-        assert_eq!(t.longest_match("10.2.3.4".parse().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))), Some(1));
-        assert_eq!(t.longest_match("8.8.8.8".parse().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))), Some(3));
+        assert_eq!(["10.1.2.3", "10.2.3.4", "8.8.8.8"].map(|ip| t.longest_match(ok(ip.parse()))), [Some(2), Some(1), Some(3)]);
         assert!(t.add("bad-cidr", 9).is_err());
     }
 
@@ -432,18 +427,14 @@ mod tests {
     #[test]
     fn chaos_5k_mutated_ip_packets() {
         let mut state = 0xABCD1234EF567890u64;
-        for _ in 0..5_000usize {
+        let mut random = || {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
-            let n = (state as usize) % 96;
-            let mut p = vec![0u8; n];
-            for b in p.iter_mut() {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                *b = state as u8;
-            }
+            state
+        };
+        for _ in 0..5_000usize {
+            let p: Vec<u8> = (0..(random() as usize) % 96).map(|_| random() as u8).collect();
             let _ = extract_addrs(&p);
         }
         // Zero IHL / truncated headers are rejected without panic.
@@ -456,18 +447,19 @@ mod tests {
     fn dynamic_host_route_matches_inbound_src() {
         let mut t = AllowedIps::new();
         assert!(t.add("10.0.0.0/24", 9).is_ok());
-        t.add_host(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 7);
+        let (v4, v6) = (ok("10.0.0.2".parse()), ok("fd00:6b65:7374::2".parse()));
+        t.add_host(v4, 7);
         let pkt = ip4([10, 0, 0, 2], [10, 0, 0, 1]);
-        assert_eq!(t.longest_match(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))), Some(7));
+        assert_eq!(t.longest_match(v4), Some(7));
         assert!(t.allows_in(&pkt, 7));
         assert!(!t.allows_in(&pkt, 8));
-        t.add_host(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 11);
-        t.add_host(IpAddr::V6(Ipv6Addr::new(0xfd00, 0x6b65, 0x7374, 0, 0, 0, 0, 2)), 11);
-        assert_eq!(t.lookup_out(IpAddr::V6(Ipv6Addr::new(0xfd00, 0x6b65, 0x7374, 0, 0, 0, 0, 2))), Some(11));
-        assert_eq!(t.lookup_out(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))), Some(11));
+        for addr in [v4, v6] {
+            t.add_host(addr, 11);
+            assert_eq!(t.lookup_out(addr), Some(11));
+        }
         assert!(t.allows_in(&pkt, 7)); // old owner still valid for inbound
-        t.remove_host(&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 7);
-        assert_eq!(t.longest_match(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))), Some(11));
+        t.remove_host(&v4, 7);
+        assert_eq!(t.longest_match(v4), Some(11));
     }
 
     #[test]

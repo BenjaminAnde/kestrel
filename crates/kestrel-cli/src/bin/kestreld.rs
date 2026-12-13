@@ -11,7 +11,7 @@ use kestrel_cli::{
     IpReservation, RouteGuard, blocked_packet, build_allowed, build_key_set, cid_tag, decode_psk, load_server, make_assign_frame, register_panic_undo, run_panic_undo, stealth_config, terminated,
 };
 use kestrel_crypto::alloc;
-use kestrel_transport::{ServerTransport, TcpMsg, migrate_aad, spawn_tcp_reader, write_tcp_frame};
+use kestrel_transport::{ServerTransport, TcpMsg, spawn_tcp_reader, write_control, write_tcp_frame};
 use kestrel_tun::{AllowedIps, OsTun, system_command, system_command_async};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -85,33 +85,38 @@ async fn read_peer<F: std::future::Future<Output = ()>>(
     mut deliver: impl FnMut(Vec<u8>) -> F,
 ) {
     let cid = owner.cid;
-    let Some(shared) = t.lock().await.session(cid) else { return };
-    let bound = stream.peer_addr().ok().map(|a| a.ip());
     let (r, w) = stream.into_split();
     if let Ok(mut m) = writers.lock() {
         m.insert(cid, Arc::new(tokio::sync::Mutex::new(w)));
     }
     let mut rx = spawn_tcp_reader(r);
     while let Ok(Some(msg)) = tokio::time::timeout(PEER_TTL, rx.recv()).await {
-        if let TcpMsg::Migration(mcid, seq, ct) = msg {
-            let mut plain = BytesMut::from(ct.as_slice());
-            if mcid != cid || !shared.lock().is_ok_and(|mut s| s.open_raw(seq, &migrate_aad(mcid, seq), &mut plain).is_ok()) {
+        if let TcpMsg::Migration(old, mcid, seq, ct) = msg {
+            if mcid != cid || t.lock().await.verify_migration(old, cid, seq, &ct, PEER_TTL).is_err() || owner.adopt(old).is_none() {
                 break;
             }
-            if let Some(old) = plain.get(..8).and_then(|v| v.try_into().ok()).map(u64::from_be_bytes) {
-                let addr = t.lock().await.addr_of(old);
-                let stale = t.lock().await.inactive_since(PEER_TTL).contains(&old);
-                // Source IP binding is retained; cryptographic migration binding is deferred.
-                if bound.is_none() || bound != addr.map(|a| a.ip()) || stale || owner.adopt(old).is_none() {
-                    break;
+        } else if let TcpMsg::Control(h, ct) = msg {
+            if h.conn_id != cid {
+                break;
+            }
+            let reply = t.lock().await.handle_control(h, &ct, false);
+            match reply {
+                Ok(Some(frame)) => {
+                    let writer = writers.lock().ok().and_then(|m| m.get(&cid).cloned());
+                    if let Some(w) = writer
+                        && !matches!(tokio::time::timeout(Duration::from_secs(5), write_control(&mut *w.lock().await, &frame)).await, Ok(Ok(())))
+                    {
+                        break;
+                    }
                 }
+                Ok(None) => {}
+                Err(_) => break,
             }
         } else if let TcpMsg::Frame(fr) = msg {
-            let mut plain = BytesMut::from(fr.ciphertext.as_slice());
-            if fr.conn_id != cid || !shared.lock().is_ok_and(|mut s| s.open_raw(fr.seq, &fr.seq.to_be_bytes(), &mut plain).is_ok()) {
+            if fr.conn_id != cid {
                 break;
             }
-            t.lock().await.touch(cid);
+            let Ok(plain) = t.lock().await.open_tcp(cid, fr.seq, &fr.ciphertext) else { break };
             if let Some(old) = owner.udp {
                 t.lock().await.touch(old);
             }
@@ -218,6 +223,7 @@ async fn main() {
     let base_ip6 = cfg.tun_ip6.parse::<Ipv6Addr>().unwrap_or_else(|e| die(e));
     let mut stealth_cfg = stealth_config(&cfg.sni, &cfg.fallback_addr);
     stealth_cfg.stealth_psk = decode_psk(&cfg.stealth_psk).unwrap_or_else(|| die("bad stealth_psk"));
+    stealth_cfg.client_quotas = cfg.client_quotas.iter().map(|q| (q.client_id, q.handshakes)).collect();
     let stealth = Arc::new(kestrel_stealth::StealthServer::new(keys, stealth_cfg));
     let server_transport = ServerTransport::new(bind).unwrap_or_else(|e| die(e));
     let transport = Arc::new(tokio::sync::Mutex::new(server_transport));
@@ -268,6 +274,10 @@ async fn main() {
                     continue;
                 }
                 let handled = { t_udp.lock().await.handle_datagram(&raw, from) };
+                let controls = { t_udp.lock().await.take_controls() };
+                for (socket, frame, addr) in controls {
+                    let _ = socket.send_to(&frame, addr).await;
+                }
                 if let Ok(packets) = handled {
                     for (cid, _, plain) in packets {
                         t_udp.lock().await.touch(cid);
@@ -325,6 +335,17 @@ async fn main() {
             let Some(cid) = a_out.route_out(&p) else { continue };
             let writer = { writers_out.lock().ok().and_then(|m| m.get(&cid).cloned()) };
             if let Some(w) = writer {
+                let mut wg = w.lock().await;
+                let control = t_out.lock().await.poll_control(cid, true);
+                match control {
+                    Ok(Some(frame)) => {
+                        if !matches!(tokio::time::timeout(Duration::from_secs(5), write_control(&mut *wg, &frame)).await, Ok(Ok(()))) {
+                            continue;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => continue,
+                }
                 // Reply goes through this peer's TCP fallback.
                 let sess = { t_out.lock().await.session(cid) };
                 let Some(sess) = sess else { continue };
@@ -350,7 +371,6 @@ async fn main() {
                         },
                     )
                 };
-                let mut wg = w.lock().await;
                 if let Err(e) = tokio::time::timeout(Duration::from_secs(5), write_tcp_frame(&mut *wg, cid, seq, &ct)).await {
                     eprintln!("tcp reply: {e:?}");
                     drop(wg);
@@ -360,6 +380,14 @@ async fn main() {
                     }
                 }
             } else {
+                let control = { t_out.lock().await.poll_control(cid, false) };
+                if let Ok(Some(frame)) = control {
+                    let dest = t_out.lock().await.addr_of(cid);
+                    let sock = t_out.lock().await.socket();
+                    if let Some(dest) = dest {
+                        let _ = sock.send_to(&frame, dest).await;
+                    }
+                }
                 let prepared = t_out.lock().await.prepare_send_with_fec(cid, &p);
                 match prepared {
                     Ok(((sock, dg, addr), fec)) => {
@@ -373,6 +401,33 @@ async fn main() {
                         }
                     }
                     Err(e) => eprintln!("udp prepare: {e:?}"),
+                }
+            }
+        }
+    });
+
+    let (t_control, writers_control) = (transport.clone(), tcp_writers.clone());
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        loop {
+            tick.tick().await;
+            let ids = { t_control.lock().await.peers.read().map(|p| p.keys().copied().collect::<Vec<_>>()).unwrap_or_default() };
+            for cid in ids {
+                let writer = writers_control.lock().ok().and_then(|m| m.get(&cid).cloned());
+                if let Some(w) = writer {
+                    let mut w = w.lock().await;
+                    let frame = { t_control.lock().await.poll_control(cid, true) };
+                    if let Ok(Some(frame)) = frame {
+                        let _ = tokio::time::timeout(Duration::from_secs(5), write_control(&mut *w, &frame)).await;
+                    }
+                } else {
+                    let prepared = {
+                        let t = t_control.lock().await;
+                        t.poll_control(cid, false).ok().flatten().and_then(|f| t.addr_of(cid).map(|a| (t.socket(), f, a)))
+                    };
+                    if let Some((s, f, a)) = prepared {
+                        let _ = s.send_to(&f, a).await;
+                    }
                 }
             }
         }
@@ -513,14 +568,72 @@ mod tests {
     }
     fn packet(ip: Ipv4Addr, v6: bool, reply: bool) -> Vec<u8> {
         let (src, dst) = if reply { (Ipv4Addr::new(10, 0, 0, 1), ip) } else { (ip, Ipv4Addr::new(10, 0, 0, 1)) };
-        let (mut p, src, dst) = if v6 {
+        let (header, src, dst) = if v6 {
             (vec![0x60, 0, 0, 0, 0, 0, 59, 64], assign_v6(src).octets().to_vec(), assign_v6(dst).octets().to_vec())
         } else {
             (vec![0x45, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0], src.octets().to_vec(), dst.octets().to_vec())
         };
-        p.extend_from_slice(&src);
-        p.extend_from_slice(&dst);
-        p
+        [header, src, dst].concat()
+    }
+
+    async fn migration_case(legitimate: bool) {
+        let (old, new) = (7, 77);
+        let (a, a_server) = session_pair();
+        let (mut b, b_server) = session_pair();
+        let master = *if legitimate { a.master_secret() } else { b.master_secret() };
+        let listener = ok(TcpListener::bind("127.0.0.1:0").await);
+        let mut stream = ok(tokio::net::TcpStream::connect(ok(listener.local_addr())).await);
+        let (peer, addr) = ok(listener.accept().await);
+        let t = Arc::new(tokio::sync::Mutex::new(ok(ServerTransport::new("127.0.0.1:0".parse().expect("bind")))));
+        let source = if legitimate { "127.0.0.2:1234".parse().expect("changed IP") } else { addr };
+        ok(t.lock().await.register(old, source, a_server));
+        ok(t.lock().await.register(new, addr, b_server));
+        let ip = Ipv4Addr::new(10, 0, 0, 2);
+        let used = Arc::new(Mutex::new(HashMap::from([(ip, old)])));
+        let allowed = Arc::new(AllowedIps::new());
+        activate_udp(&used, &allowed, old);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let task = tokio::spawn(read_peer(PeerOwner { assigned: used.clone(), allowed: allowed.clone(), cid: new, udp: None }, t, peer, Arc::new(Mutex::new(HashMap::new())), move |p| {
+            ok(tx.try_send(p));
+            std::future::ready(())
+        }));
+        let seq = b.tx_seq();
+        let proof = kestrel_transport::migration_proof(&master, old, new, seq);
+        let mut body = alloc(24);
+        body[kestrel_crypto::HEADROOM..].copy_from_slice(&[old.to_be_bytes().as_slice(), &proof].concat());
+        ok(b.seal(&kestrel_transport::migrate_aad(old, new, seq), &mut body));
+        ok(kestrel_transport::write_migration_frame(&mut stream, old, new, seq, &body[kestrel_crypto::HEADROOM..]).await);
+        let packet = packet(ip, false, false);
+        let mut body = alloc(packet.len());
+        body[kestrel_crypto::HEADROOM..].copy_from_slice(&packet);
+        let seq = b.tx_seq();
+        ok(b.seal(&seq.to_be_bytes(), &mut body));
+        let _ = write_tcp_frame(&mut stream, new, seq, &body[kestrel_crypto::HEADROOM..]).await;
+        let delivered = ok(tokio::time::timeout(Duration::from_secs(1), rx.recv()).await);
+        assert_eq!(delivered, legitimate.then_some(packet));
+        if legitimate {
+            assert_eq!(ok(used.lock()).get(&ip), Some(&new));
+        }
+        drop(stream);
+        ok(ok(tokio::time::timeout(Duration::from_secs(1), task).await));
+        assert_eq!(ok(used.lock()).get(&ip), Some(&old));
+    }
+
+    fn session_pair() -> (kestrel_crypto::Session, kestrel_crypto::Session) {
+        let kp = KemKeypair::generate();
+        let offer = ok(client_offer(&kp.ek));
+        let acc = ok(server_accept(server_offer(), &KemKeySet::new(kp), HandshakeInput { ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct, client_hello: &[], server_hello: &[], now: 0 }));
+        (ok(client_finish(offer, &acc.x_pk, &[], &[])), acc.session)
+    }
+
+    #[tokio::test]
+    async fn cgnat_client_cannot_migrate_another_session() {
+        migration_case(false).await;
+    }
+
+    #[tokio::test]
+    async fn migration_accepts_changed_source_ip() {
+        migration_case(true).await;
     }
 
     #[tokio::test]
@@ -531,18 +644,14 @@ mod tests {
         let temporary = Ipv4Addr::new(10, 0, 0, 4);
         let kp = KemKeypair::generate();
         let ek = kp.ek.clone();
-        let udp_kp = KemKeypair::generate();
-        let offer = ok(client_offer(&udp_kp.ek));
-        let acc =
-            ok(server_accept(server_offer(), &KemKeySet::new(udp_kp), HandshakeInput { ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct, client_hello: &[], server_hello: &[], now: 0 }));
-        let client = ok(client_finish(offer, &acc.x_pk, &[], &[]));
+        let (client, server_session) = session_pair();
         let cfg = kestrel_stealth::StealthConfig { stealth_psk: [0x42; 32], ..Default::default() };
         let listener = ok(TcpListener::bind("127.0.0.1:0").await);
         let tcp_addr = ok(listener.local_addr());
         let t = Arc::new(tokio::sync::Mutex::new(ok(ServerTransport::new("127.0.0.1:0".parse().expect("bind")))));
         let sock = t.lock().await.socket();
         let mut c = ok(ClientTransport::new("127.0.0.1:0".parse().expect("bind"), ok(sock.local_addr()), tcp_addr, udp, client, None));
-        ok(t.lock().await.register(udp, ([127, 0, 0, 1], c.probe_source_port()).into(), acc.session));
+        ok(t.lock().await.register(udp, ([127, 0, 0, 1], c.probe_source_port()).into(), server_session));
         let assigned = Arc::new(Mutex::new(HashMap::from([(ip, udp), (ip_other, other)])));
         let allowed = Arc::new(AllowedIps::new());
         activate_udp(&assigned, &allowed, udp);
@@ -561,10 +670,8 @@ mod tests {
                 ok(assigned.lock()).insert(temporary, tcp);
                 activate_udp(&assigned, &allowed, tcp);
                 read_peer(PeerOwner { assigned, allowed, cid: tcp, udp: None }, t, stream, writers, |p| {
-                    let delivered = delivered.clone();
-                    async move {
-                        ok(delivered.send(p).await);
-                    }
+                    ok(delivered.try_send(p));
+                    std::future::ready(())
                 })
                 .await;
             })

@@ -1,4 +1,4 @@
-# Kestrel v3.1.1 — Technical Debt
+# Kestrel v3.2.0 — Technical Debt
 
 Reviewed **2026-12-13**. This register describes current implementation limits
 and deferred engineering work. The [release plan](ROADMAP_V325.md) owns the
@@ -6,10 +6,9 @@ v3.1.1–v3.2.5 sequence; the [optimization register](../ROADMAP.md),
 [protocol specification](../SPEC.md) and
 [threat model](../THREAT_MODEL.md) describe the shipped behavior.
 
-Stage 0 reduces the implementation to **4925 / 5200 production LoC** and
-**1999 / 2250 test LoC**, within its stricter **4980 / 2000** acceptance budget.
-Phase A passed all original **94 tests** at **4897 / 1949 LoC** before behavior
-fixes. Current checks are recorded in the [v3.1.1 verification](VERIFICATION_V311.md).
+Stage 1 introduces **Wire v4**, incompatible with Wire v3 (`v3.1.x`), and targets
+**≤ 5120 production / ≤ 2150 test LoC** under unchanged **5200 / 2250** gates.
+Current counts and checks are recorded in the [v3.2.0 verification](VERIFICATION_V320.md).
 All seven confirmed V304 P0/P1 findings remain closed; the
 [v3.1.0 audit](../AUDIT.md) preserves their original verification history.
 
@@ -17,10 +16,8 @@ All seven confirmed V304 P0/P1 findings remain closed; the
 
 | Limitation | Current mitigation | Remaining work |
 | :--- | :--- | :--- |
-| Shared stealth PSK and replay budget (`CRIT-03` residual) | Two 16,384-bit Bloom generations, 45-second rotation, 2,048 insertions per generation; exhaustion fails closed to the decoy and penalizes the source | Isolate clients so a distributed authenticated load cannot exhaust the shared admission budget; evaluate per-client credentials |
-| TCP fallback rekey (`HIGH-05` residual) | The client defers rekey while on TCP and performs it after returning to UDP | Add authenticated in-band TCP rekey, epoch handling and hint updates in Wire v4 |
-| Rekey delivery (`MED-11`) | Repeated UDP epoch frames and a two-second receive grace epoch | Explicit acknowledgment/retry state and RTT-aware overlap; losing every copy can still require a new handshake |
-| Migration ownership (`TRP-07`) | AEAD under the new session, source-IP binding to the TCP connection, freshness checks and retained UDP ownership aliases | Prove possession of the old session cryptographically; source-IP equality is weak for clients sharing NAT/CGNAT |
+| Shared stealth PSK (`CRIT-03` trust residual) | PSK-authenticated `client_id`, personal attempt quotas/optional allowlist, two Bloom generations, 45-second rotation and global admission/insertion safeguards | Personal PSKs remain optional future work; a shared-PSK holder can impersonate another ID or exhaust global capacity across allowed IDs |
+| Bounded rekey availability | In-band UDP/TCP requests, authenticated `0x09` ACK, identical retries and RTT-adaptive overlap; simultaneous requests favor the client | Beyond 3–30 s overlap, missing every valid ACK still requires reconnect; validate high-RTT WAN behavior |
 | Replay membership false positives | Bounded Bloom filter instead of an unbounded per-handshake map | Measure admission behavior under realistic concurrent load; valid fresh handshakes can be sent to the decoy |
 
 The identifiers above come from historical reviews. “Closed V304 P0/P1” refers
@@ -32,15 +29,17 @@ architectural concern in the [archived reports](audits/README.md).
 - **TLS-shaped custom protocol.** The handshake and TCP application records
   resemble TLS; they do not implement a normal browser TLS session. The
   ServerHello uses a custom hybrid key share and confirmation extension.
-- **Deterministic padding (`LOW-15`, `A-009`).** TCP records use the implemented
-  `wrap_app_data` envelope. Padding depends on frame length, uses zero filling
-  and does not conceal the sizes of larger frames.
+- **Bounded random padding.** `wrap_app_data` uses `getrandom` for its body length
+  and padding bytes, at most 1440 bytes including the TLS-shaped header. Larger
+  frames have less padding headroom, and random padding alone does not establish
+  a browser traffic distribution (`LOW-15` deterministic-padding defect closed).
 - **Visible UDP key hint.** An eight-byte key hint precedes the masked 17-byte
   header. It enables indexed lookup and can correlate traffic within a key epoch.
   UDP datagrams do not implement QUIC.
 - **Timing differences (`B-022`, `LOW-04`).** Authentic and decoy paths include
-  phase jitter, but timing indistinguishability is unproven. Partial TLS records
-  can time out rather than reaching a decoy.
+  phase jitter, but timing indistinguishability is unproven. Partial `0x16`
+  timeouts now relay the preserved bytes (`B-022` timeout-close defect closed);
+  relay capacity, deadlines and connect failures can still be distinguishable.
 - **Bounded decoy relay.** A 64-session semaphore, per-IP limits and deadlines
   constrain resources; load can still cause refusal or visible timing changes.
   Explicitly configured fallback targets are operator-trusted; the public-address
@@ -50,9 +49,11 @@ architectural concern in the [archived reports](audits/README.md).
 
 ## Transport, resources and lifecycle
 
-- **IPv4 outer endpoint (`MED-12`).** The current CLI creates an IPv4 UDP
-  socket and client route/kill-switch exceptions for an IPv4 server. Use an
-  IPv4 server endpoint even though the tunnel carries both IPv4 and IPv6.
+- **IPv6 deployment validation.** IPv4 and bracketed IPv6 outer endpoints,
+  family-correct UDP pools/rebinds, original-gateway `/128` exclusions and IPv6
+  kill-switch allowances, including bounded neighbor discovery, are implemented
+  (`MED-12` closed). Host resolver, RA
+  and gateway behavior still depend on the deployment environment.
 - **Quality estimation.** `QualityMonitor` uses sent/received IP traffic as a
   heuristic, rather than protocol acknowledgments. It waits for a two-second
   recovery window and reserves one FEC group; asymmetric workloads and real
@@ -104,22 +105,26 @@ that were run; it does not establish reliability across every environment.
 
 ## Size budget and ecosystem scope
 
-The enforced ceilings remain **5,200 production / 2,250 test LoC**, with
-**275 / 251** lines of headroom. Stage 0's stricter **4,980 / 2,000** budget has
-**55 / 1** lines of headroom. Current totals save **236 production / 248 test**
-lines against v3.1.0 while adding five regression tests. Further changes must
-account for the small remaining Stage 0 test budget.
+The enforced ceilings remain **5,200 production / 2,250 test LoC**. Stage 1's
+stricter budget is **5,120 / 2,150**. The [verification](VERIFICATION_V320.md)
+records measured totals and headroom; future changes must budget for their
+implementation and meaningful regressions without raising these script limits.
 
 SOCKS5/HTTP CONNECT, HTTPS/WebSocket transport, a Unix socket API, Prometheus
 metrics, a GUI and mobile/FFI integrations remain future work. They are not
-included in v3.1.1. The [release plan](ROADMAP_V325.md) schedules the core
+included in v3.2.0. The [release plan](ROADMAP_V325.md) schedules the core
 protocol, control-plane and ecosystem work; see
 [Future Features](../ROADMAP.md#future-features) for the wider proposal register.
 
 ## Resolved findings and superseded claims
 
-| Area | v3.1.1 state |
+| Area | v3.2.0 state |
 | :--- | :--- |
+| `TRP-07` migration | Both IDs and sequence in new-session AAD; active old-master proof checked in constant time; CGNAT theft rejected and source-IP change accepted |
+| `HIGH-05` residual / `MED-11` | TLS-wrapped in-band TCP rekey, authenticated ACKs, RTT-based retry/overlap, current/grace hint indexing and epoch zeroization |
+| `CRIT-03` admission isolation | Personal `client_id` quotas with an optional allowlist and global safeguards; shared-PSK impersonation remains above |
+| `LOW-15` / `B-022` / `LOW-04` timeout path | Random MTU-bounded padding; incomplete TLS read deadlines forward the prefix to `fallback()` |
+| `MED-12` outer IPv6 | Bracketed URI/config endpoints, IPv6 UDP pool/rebind, `/128` original-gateway exception, matching kill-switch/cleanup and hop-limit-255 neighbor discovery |
 | `V304-UDP`, `V304-TLS`, `V304-PONG` | Prompt UDP sends, correct TLS length decoding and complete hinted production Pong datagrams |
 | `V304-OWNER` | UDP ownership aliases retained/restored across TCP fallback; stale cleanup cannot overwrite a newer owner |
 | `V304-FEC` | Both receive paths retry reordered recovery and deliver authenticated current/recovered packets |
@@ -135,7 +140,7 @@ protocol, control-plane and ecosystem work; see
 | `CON-11` failover cancellation | Migration owns the unsplit stream until the complete frame is written; error, timeout or cancellation closes both directions |
 | `LOW-14` socket overflow | Empty pools and overflowing fixed-port ranges fail before socket allocation; ephemeral binds remain distinct |
 | FEC/TCP allocation bounds | 256 KiB retained FEC payload plus 16-group cap per peer; record bodies over 16,384 bytes rejected before allocation |
-| Standalone installation | Built-in v3.1.1 default, URI-compatible `[58300, 58399]`, shell regression in CI |
+| Standalone installation | Built-in v3.2.0 default, URI-compatible `[58300, 58399]`, shell regression in CI |
 | Config permissions and subprocesses | Exact `0600`, effective UID/root ownership, symlink rejection, bounded blocking executor and synchronous rollback |
 
 The [changelog](../CHANGELOG.md) records release-by-release changes. The

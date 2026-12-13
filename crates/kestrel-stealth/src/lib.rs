@@ -20,6 +20,7 @@ pub const KEY_SHARE_GROUP: u16 = 0x11EC; // X25519MLKEM768
 pub const KEY_ID_EXT: u16 = 0x4B45;
 /// v3 extension carrying the 16-byte server possession proof.
 pub const CONFIRM_EXT: u16 = 0x4B46;
+pub const CLIENT_ID_EXT: u16 = 0x4B47;
 /// Wire v3: TLS application_data record type used for all post-handshake frames.
 pub const APP_DATA_TYPE: u8 = 0x17;
 const WINDOW: u64 = 60;
@@ -61,6 +62,9 @@ pub struct StealthConfig {
     pub sni: String,
     /// Pre-shared 32-byte secret from the connection URI/config (not the public EK).
     pub stealth_psk: [u8; 32],
+    pub client_id: [u8; 4],
+    /// Empty accepts any authenticated id with 64 attempts per generation.
+    pub client_quotas: HashMap<[u8; 4], usize>,
     pub alpn: Vec<String>,
     pub fallback_addr: SocketAddr,
     /// `auto`: use the SNI from the unauthenticated ClientHello as `<sni>:443`.
@@ -95,6 +99,8 @@ impl Default for StealthConfig {
         Self {
             sni: "cloudflare.com".into(),
             stealth_psk: [0u8; 32],
+            client_id: [0; 4],
+            client_quotas: HashMap::new(),
             alpn: vec!["h2".into(), "http/1.1".into()],
             fallback_addr: "1.1.1.1:443".parse().unwrap_or_else(|_| SocketAddr::from(([1, 1, 1, 1], 443))),
             fallback_sni: false,
@@ -174,7 +180,7 @@ fn record(typ: u8, ver: u16, hs_type: u8, body: &[u8]) -> Vec<u8> {
 /// The public encapsulation key is deliberately NOT an input: knowing the EK
 /// must not let an active prober mint valid session ids.
 pub fn stealth_key(psk: &[u8; 32]) -> [u8; 32] {
-    blake3::derive_key("Kestrel-stealth/v1.1", psk)
+    blake3::derive_key("Kestrel-stealth/v4", psk)
 }
 
 fn is_public_ip(ip: IpAddr) -> bool {
@@ -240,6 +246,7 @@ pub struct ClientHelloInfo {
     pub session_id: [u8; 32],
     pub sni: String,
     pub ek_id: Option<[u8; 4]>,
+    pub client_id: [u8; 4],
 }
 
 /// Build a binary-valid TLS 1.3 ClientHello with key_share 0x11EC.
@@ -260,13 +267,15 @@ pub fn build_client_hello(server_ek: &[u8], cfg: &StealthConfig, now: u64) -> Re
     let mut key_share = Vec::with_capacity(32 + offer.kem_ct.len());
     key_share.extend_from_slice(&offer.x_pk);
     key_share.extend_from_slice(&offer.kem_ct);
-    let sid = make_session_id(&stealth_key(&cfg.stealth_psk), now, &key_share)?;
+    let auth = [vec![kestrel_crypto::WIRE_VERSION], cfg.client_id.to_vec(), key_share.clone()].concat();
+    let sid = make_session_id(&stealth_key(&cfg.stealth_psk), now, &auth)?;
     let [g1, g2, g3, g4, g5] = [grease()?, grease()?, grease()?, grease()?, grease()?];
 
     let mut exts = Vec::new();
     push_ext(&mut exts, g1, &[]); // leading GREASE extension
     // v2: short identifier of the KEM key this client encapsulated to.
     push_ext(&mut exts, KEY_ID_EXT, &KemKeySet::id_of(server_ek));
+    push_ext(&mut exts, CLIENT_ID_EXT, &[&[kestrel_crypto::WIRE_VERSION], cfg.client_id.as_slice()].concat());
 
     // 0x0000 server_name
     let host = cfg.sni.as_bytes();
@@ -392,6 +401,7 @@ pub fn parse_client_hello(bytes: &[u8]) -> Option<ClientHelloInfo> {
     let mut kem_ct = None;
     let mut sni = String::new();
     let mut ek_id = None;
+    let mut client_id = None;
     while !e.rest().is_empty() {
         let typ = e.u16()?;
         let len = e.u16()? as usize;
@@ -416,6 +426,11 @@ pub fn parse_client_hello(bytes: &[u8]) -> Option<ClientHelloInfo> {
             }
         } else if typ == KEY_ID_EXT {
             ek_id = d.try_into().ok();
+        } else if typ == CLIENT_ID_EXT {
+            if client_id.is_some() || d.len() != 5 || d.first().copied()? != kestrel_crypto::WIRE_VERSION {
+                return None;
+            }
+            client_id = d.get(1..)?.try_into().ok();
         } else if typ == 0x0000 {
             let mut s = Cur::new(d);
             let _ = s.u16()?;
@@ -425,7 +440,7 @@ pub fn parse_client_hello(bytes: &[u8]) -> Option<ClientHelloInfo> {
             }
         }
     }
-    Some(ClientHelloInfo { x_pk: x_pk?, kem_ct: kem_ct?, session_id, sni, ek_id })
+    Some(ClientHelloInfo { x_pk: x_pk?, kem_ct: kem_ct?, session_id, sni, ek_id, client_id: client_id? })
 }
 
 /// session_id = timestamp(8) || nonce(8) || BLAKE3-keyed tag(16).
@@ -472,8 +487,9 @@ fn be_u64(s: &[u8]) -> u64 {
 pub struct ReplayFilter {
     words: Box<[AtomicU64; BLOOM_WORDS * 2]>,
     current: AtomicUsize,
-    started: Mutex<Instant>,
+    started: Mutex<(Instant, HashMap<[u8; 4], usize>)>,
     inserted: AtomicUsize,
+    admitted: AtomicUsize,
 }
 
 /// Backwards-compatible name used by `StealthServer` and older call sites.
@@ -482,11 +498,41 @@ pub type ReplayCache = ReplayFilter;
 impl Default for ReplayFilter {
     fn default() -> Self {
         let words = std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0));
-        Self { words: Box::new(words), current: AtomicUsize::new(0), started: Mutex::new(Instant::now()), inserted: AtomicUsize::new(0) }
+        Self { words: Box::new(words), current: AtomicUsize::new(0), started: Mutex::new((Instant::now(), HashMap::new())), inserted: AtomicUsize::new(0), admitted: AtomicUsize::new(0) }
     }
 }
 
 impl ReplayFilter {
+    fn rotate(&self, state: &mut (Instant, HashMap<[u8; 4], usize>)) {
+        if state.0.elapsed() >= GEN_DURATION {
+            let next = 1 - self.current.load(Ordering::Acquire);
+            self.clear(next);
+            if state.0.elapsed() >= CACHE_TTL {
+                self.clear(1 - next);
+            }
+            self.current.store(next, Ordering::Release);
+            self.inserted.store(0, Ordering::Release);
+            self.admitted.store(0, Ordering::Release);
+            *state = (Instant::now(), HashMap::new());
+        }
+    }
+    fn allow_client(&self, id: [u8; 4], quotas: &HashMap<[u8; 4], usize>) -> bool {
+        let Ok(mut state) = self.started.lock() else { return false };
+        self.rotate(&mut state);
+        let limit = if quotas.is_empty() { 64 } else { quotas.get(&id).copied().unwrap_or(0) };
+        if limit == 0 || self.budget_exhausted() || self.admitted.load(Ordering::Relaxed) >= BLOOM_MAX_INSERTS || (!state.1.contains_key(&id) && state.1.len() >= 512) {
+            BLOOM_REJECTED_TOTAL.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let count = state.1.entry(id).or_default();
+        if *count >= limit {
+            BLOOM_REJECTED_TOTAL.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        *count += 1;
+        self.admitted.fetch_add(1, Ordering::Relaxed);
+        true
+    }
     /// Maximum retention window for a session-id tag.
     pub fn ttl() -> Duration {
         CACHE_TTL
@@ -535,14 +581,7 @@ impl ReplayFilter {
             Ok(v) => v,
             Err(_) => return false,
         };
-        let now = Instant::now();
-        if now.duration_since(*started) >= GEN_DURATION {
-            let next = 1 - self.current.load(Ordering::Acquire);
-            self.clear(next);
-            self.current.store(next, Ordering::Release);
-            self.inserted.store(0, Ordering::Release);
-            *started = now;
-        }
+        self.rotate(&mut started);
         let cur = self.current.load(Ordering::Acquire);
         let prev = 1 - cur;
         let pos = Self::positions(&hash);
@@ -558,7 +597,7 @@ impl ReplayFilter {
     }
 
     /// True once the current generation has spent its insertion budget.
-    /// The caller must fail closed (relay to the decoy) and penalise the source.
+    /// The caller must fail closed (relay to the decoy).
     pub fn budget_exhausted(&self) -> bool {
         self.inserted.load(Ordering::Acquire) >= BLOOM_MAX_INSERTS
     }
@@ -579,6 +618,8 @@ pub enum Verdict {
 fn inspect_inner(bytes: &[u8], secret: &[u8; 32], now: u64) -> Verdict {
     let Some(info) = parse_client_hello(bytes) else { return Verdict::Fallback };
     let mut key_share = Vec::with_capacity(32 + info.kem_ct.len());
+    key_share.push(kestrel_crypto::WIRE_VERSION);
+    key_share.extend_from_slice(&info.client_id);
     key_share.extend_from_slice(&info.x_pk);
     key_share.extend_from_slice(&info.kem_ct);
     if !verify_session_id(secret, &info.session_id, &key_share, now) {
@@ -665,26 +706,37 @@ pub fn build_server_hello(server_x_pk: &[u8; 32], confirm: &[u8; 16], session_id
 }
 
 /// Wrap a Kestrel control/data frame in a TLS 1.3 application_data record
-/// with 900–1380 byte length jitter (vision padding, SPEC §6).
-pub fn wrap_app_data(frame: &[u8]) -> Vec<u8> {
-    let mut target = 900usize + (frame.len() % 481);
-    target = target.max(frame.len() + 2);
+/// with a random 900–1435 byte body and random padding (SPEC §6).
+pub fn wrap_app_data(frame: &[u8]) -> Result<Vec<u8>, StealthError> {
+    const MAX_BODY: usize = 1435; // IPv6(40) + TCP(20) + TLS(5) + body <= 1500.
+    let min = 900.max(frame.len().checked_add(2).ok_or(StealthError::Length)?);
+    if min > MAX_BODY {
+        return Err(StealthError::Length);
+    }
+    let mut random = [0; 4];
+    getrandom::fill(&mut random).map_err(|_| StealthError::Random)?;
+    let target = min + u32::from_be_bytes(random) as usize % (MAX_BODY - min + 1);
     let mut out = Vec::with_capacity(5 + target);
     out.push(APP_DATA_TYPE);
     out.extend_from_slice(&0x0303u16.to_be_bytes());
     out.extend_from_slice(&u16::try_from(target).unwrap_or(u16::MAX).to_be_bytes());
     out.extend_from_slice(&u16::try_from(frame.len()).unwrap_or(u16::MAX).to_be_bytes());
     out.extend_from_slice(frame);
+    let pad = out.len();
     out.resize(5 + target, 0);
-    out
+    getrandom::fill(&mut out[pad..]).map_err(|_| StealthError::Random)?;
+    Ok(out)
 }
 
 /// Reverse `wrap_app_data`. Returns the embedded frame, ignoring padding.
 pub fn unwrap_app_data(record: &[u8]) -> Option<Vec<u8>> {
-    if record.first().copied() != Some(APP_DATA_TYPE) {
+    if record.get(..3)? != [APP_DATA_TYPE, 3, 3] {
         return None;
     }
     let len = be_u16(record.get(3..5)?)? as usize;
+    if len > 16_384 || record.len() != 5 + len {
+        return None;
+    }
     let body = record.get(5..5 + len)?;
     let inner = be_u16(body.get(..2)?)? as usize;
     body.get(2..2 + inner).map(|v| v.to_vec())
@@ -762,24 +814,12 @@ pub struct StealthServer {
     cfg: StealthConfig,
     relay_permits: Arc<Semaphore>,
     clients: Mutex<HashMap<IpAddr, (Instant, u32)>>,
-    handshakes: Mutex<HashMap<IpAddr, (Instant, u32)>>,
-    /// Sources seen while the Bloom budget was exhausted: 1 handshake / 60 s.
-    penalized: Mutex<HashMap<IpAddr, Instant>>,
 }
 
 impl StealthServer {
     pub fn new(keys: KemKeySet, cfg: StealthConfig) -> Self {
         let secret = stealth_key(&cfg.stealth_psk);
-        Self {
-            keys,
-            secret,
-            cache: ReplayCache::default(),
-            cfg,
-            relay_permits: Arc::new(Semaphore::new(64)),
-            clients: Mutex::new(HashMap::new()),
-            handshakes: Mutex::new(HashMap::new()),
-            penalized: Mutex::new(HashMap::new()),
-        }
+        Self { keys, secret, cache: ReplayCache::default(), cfg, relay_permits: Arc::new(Semaphore::new(64)), clients: Mutex::new(HashMap::new()) }
     }
 
     fn allow_peer(&self, ip: Option<IpAddr>) -> bool {
@@ -795,32 +835,6 @@ impl StealthServer {
             *e = (now, 0);
         }
         if e.1 >= 8 {
-            return false;
-        }
-        e.1 += 1;
-        true
-    }
-
-    /// Separate budget for the expensive authentic path (16 / 10 s per IP).
-    /// Sources that hit an exhausted Bloom budget are reduced to 1 / 60 s.
-    fn allow_handshake(&self, ip: Option<IpAddr>) -> bool {
-        let Some(ip) = ip else { return false };
-        let now = Instant::now();
-        let penalized = match self.penalized.lock() {
-            Ok(mut g) => {
-                g.retain(|_, t| now.duration_since(*t) < Duration::from_secs(60));
-                g.contains_key(&ip)
-            }
-            Err(_) => false,
-        };
-        let (window, limit) = if penalized { (Duration::from_secs(60), 1) } else { (Duration::from_secs(10), 16) };
-        let mut g = match self.handshakes.lock() {
-            Ok(v) => v,
-            Err(_) => return false,
-        };
-        g.retain(|_, (t, _)| now.duration_since(*t) < window);
-        let e = g.entry(ip).or_insert((now, 0));
-        if e.1 >= limit {
             return false;
         }
         e.1 += 1;
@@ -855,6 +869,7 @@ impl StealthServer {
             let n = match tokio::time::timeout(self.cfg.read_timeout, stream.read(&mut chunk)).await {
                 Ok(Ok(v)) => v,
                 Ok(Err(e)) => return Err(StealthError::Io(e)),
+                Err(_) if first.first() == Some(&0x16) => break,
                 Err(_) => return Err(StealthError::Timeout),
             };
             if n == 0 {
@@ -889,9 +904,9 @@ impl StealthServer {
         match inspect_first_bytes_for_server(&first, &self.secret, now) {
             Verdict::Authentic(info) => {
                 // Cheap checks before the expensive X25519 + ML-KEM decap:
-                // per-IP handshake budget and a read-only replay membership test.
+                // read-only replay membership and per-client admission quotas.
                 let hash = session_id_hash(&info);
-                if !self.allow_handshake(stream.peer_addr().ok().map(|a| a.ip())) || self.cache.seen(hash) {
+                if self.cache.seen(hash) || !self.cache.allow_client(info.client_id, &self.cfg.client_quotas) {
                     return self.fallback(stream, first).await;
                 }
                 // The ServerHello must exist before the transcript hash, so the
@@ -908,12 +923,6 @@ impl StealthServer {
                 // a probe with a captured valid tag cannot burn it by forcing
                 // a decapsulation failure.
                 if !self.cache.insert_if_new(hash) {
-                    if self.cache.budget_exhausted()
-                        && let Some(ip) = stream.peer_addr().ok().map(|a| a.ip())
-                        && let Ok(mut g) = self.penalized.lock()
-                    {
-                        g.insert(ip, Instant::now());
-                    }
                     return self.fallback(stream, first).await;
                 }
                 stream.write_all(&reply).await?;
@@ -990,13 +999,6 @@ mod tests {
         (kp, c, now, ch, offer)
     }
 
-    async fn serve(server: StealthServer) -> (TcpStream, tokio::task::JoinHandle<Result<bool, StealthError>>) {
-        let listener = ok(TcpListener::bind("127.0.0.1:0").await);
-        let addr = ok(listener.local_addr());
-        let h = tokio::spawn(async move { server.handle(ok(listener.accept().await).0).await.map(|(v, _)| v.is_some()) });
-        (ok(TcpStream::connect(addr).await), h)
-    }
-
     async fn decoy(reply: &'static [u8]) -> (SocketAddr, tokio::task::JoinHandle<usize>) {
         let listener = ok(TcpListener::bind("127.0.0.1:0").await);
         let addr = ok(listener.local_addr());
@@ -1011,6 +1013,20 @@ mod tests {
         (addr, h)
     }
 
+    async fn exchange(server: impl Into<Arc<StealthServer>>, first: &[u8], len: usize, deadline: Duration) -> (Vec<u8>, bool, Duration) {
+        let server = server.into();
+        let listener = ok(TcpListener::bind("127.0.0.1:0").await);
+        let mut client = ok(TcpStream::connect(ok(listener.local_addr())).await);
+        let task = tokio::spawn(async move { server.handle(ok(listener.accept().await).0).await.map(|(v, _)| v.is_some()) });
+        let started = Instant::now();
+        ok(client.write_all(first).await);
+        let mut reply = vec![0; len];
+        ok(ok(tokio::time::timeout(deadline, client.read_exact(&mut reply)).await));
+        let elapsed = started.elapsed();
+        drop(client);
+        (reply, ok(ok(task.await)), elapsed)
+    }
+
     #[test]
     fn replay_filter_has_no_eviction_aliasing() {
         let filter = ReplayFilter::default();
@@ -1018,11 +1034,11 @@ mod tests {
         assert!(filter.insert_if_new(h));
         assert!(!filter.insert_if_new(h));
         // One generation tick: the tag is still remembered in the previous one.
-        *filter.started.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now() - GEN_DURATION - Duration::from_secs(1);
+        filter.started.lock().unwrap_or_else(|e| e.into_inner()).0 = Instant::now() - GEN_DURATION - Duration::from_secs(1);
         assert!(!filter.insert_if_new(h));
         // Two ticks: the generation holding the tag was cleared, no stale key
         // can evict a fresh one (the old ring-cache aliasing bug).
-        *filter.started.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now() - CACHE_TTL - Duration::from_secs(1);
+        filter.started.lock().unwrap_or_else(|e| e.into_inner()).0 = Instant::now() - CACHE_TTL - Duration::from_secs(1);
         assert!(filter.insert_if_new(h));
         assert_eq!(ReplayFilter::ttl(), Duration::from_secs(90));
     }
@@ -1033,14 +1049,17 @@ mod tests {
         let ct = vec![0xAAu8; 1088];
         let sh = build_server_hello(&[1u8; 32], &[2u8; 16], &sid, &ct);
         let info = parse_server_hello(&sh).expect("v3 ServerHello parse");
-        assert_eq!(info.x_pk, [1u8; 32]);
-        assert_eq!(info.kem_ct, ct);
-        assert_eq!(info.confirm, [2u8; 16]);
+        assert_eq!((info.x_pk, info.kem_ct, info.confirm), ([1u8; 32], ct, [2u8; 16]));
         assert!(sh.windows(32).any(|w| w == sid));
         let frame = [0x18u8, 1, 2, 3];
-        let rec = wrap_app_data(&frame);
+        let rec = ok(wrap_app_data(&frame));
         assert_eq!(rec.first().copied(), Some(APP_DATA_TYPE));
         assert_eq!(unwrap_app_data(&rec), Some(frame.to_vec()));
+        let records: Vec<_> = (0..16).map(|_| ok(wrap_app_data(&frame))).collect();
+        assert!(records.iter().all(|r| (905..=1440).contains(&r.len()) && r[7 + frame.len()..].iter().any(|b| *b != 0)));
+        assert!(records.windows(2).any(|r| r[0].len() != r[1].len()));
+        assert!(records.windows(2).all(|r| r[0] != r[1]));
+        assert!(wrap_app_data(&[0; 1434]).is_err());
     }
 
     #[test]
@@ -1149,12 +1168,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn slowloris_connection_times_out() {
-        let kp = KemKeypair::generate();
-        let cfg = StealthConfig { read_timeout: Duration::from_millis(120), connect_timeout: Duration::from_millis(120), relay_timeout: Duration::from_millis(200), ..StealthConfig::default() };
-        let (mut client, h) = serve(StealthServer::new(KemKeySet::new(kp), cfg)).await;
-        ok(client.write_all(b"\x16\x03\x01x").await);
-        assert!(matches!(tokio::time::timeout(Duration::from_secs(2), h).await, Ok(Ok(Err(StealthError::Timeout)))), "slowloris did not time out");
+    async fn incomplete_tls_timeout_relays_prefix() {
+        for prefix in [b"\x16\x03\x01x".as_slice(), b"\x16\x03\x01\x00\x60\x01\x02"] {
+            let (fallback_addr, mock) = decoy(b"DECOY").await;
+            let cfg = StealthConfig { fallback_addr, read_timeout: Duration::from_millis(120), ..StealthConfig::default() };
+            let (reply, authentic, _) = exchange(StealthServer::new(KemKeySet::new(KemKeypair::generate()), cfg), prefix, 5, Duration::from_secs(1)).await;
+            assert_eq!(reply, b"DECOY");
+            assert!(!authentic);
+            assert_eq!(ok(mock.await), prefix.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn client_quota_exhaustion_is_isolated() {
+        let (fallback, mock) = decoy(b"DECOY").await;
+        let (kp, mut cfg, now, _, _) = hello(fallback);
+        let ek = kp.ek.clone();
+        cfg.client_quotas = HashMap::from([([1; 4], 2), ([2; 4], 2)]);
+        let server = Arc::new(StealthServer::new(KemKeySet::new(kp), cfg.clone()));
+        for (id, authentic) in [(1, true), (1, true), (1, false), (2, true)] {
+            cfg.client_id = [id; 4];
+            let (hello, _) = ok(build_client_hello(&ek, &cfg, now));
+            let (reply, accepted, _) = exchange(server.clone(), &hello, 5, Duration::from_secs(1)).await;
+            assert_eq!(reply[0] == 0x16, authentic);
+            if !authentic {
+                assert_eq!(reply, b"DECOY");
+            }
+            assert_eq!(accepted, authentic);
+        }
+        assert!(ok(mock.await) > 0);
+    }
+
+    #[test]
+    fn client_identity_and_wire_version_are_authenticated() {
+        let (_, _, now, mut ch, _) = hello(([127, 0, 0, 1], 1).into());
+        let offset = ch.windows(4).position(|v| v == [0x4b, 0x47, 0, 5]).expect("identity extension") + 4;
+        ch[offset + 1] ^= 1;
+        assert!(matches!(inspect_first_bytes_for_server(&ch, &stealth_key(&TEST_PSK), now), Verdict::Fallback));
+        ch[offset] = 3;
+        assert!(parse_client_hello(&ch).is_none());
     }
 
     #[test]
@@ -1162,18 +1214,14 @@ mod tests {
         let secret = stealth_key(&TEST_PSK);
         let cache = ReplayCache::default();
         let mut state = 0x9E3779B97F4A7C15u64;
-        for _ in 0..10_000usize {
+        let mut random = || {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
-            let n = (state as usize) % 2048;
-            let mut v = vec![0u8; n];
-            for b in v.iter_mut() {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                *b = state as u8;
-            }
+            state
+        };
+        for _ in 0..10_000usize {
+            let v: Vec<u8> = (0..(random() as usize) % 2048).map(|_| random() as u8).collect();
             let _ = parse_client_hello(&v);
             let _ = inspect_first_bytes(&v, &secret, &cache, now_secs());
             let _ = parse_server_hello(&v);
@@ -1185,32 +1233,18 @@ mod tests {
         for case in 0..3 {
             let (fallback, mock) = decoy(b"MOCK-TLS-RESPONSE").await;
             let (kp, c, now, valid, _) = hello(fallback);
-            let first = match case {
-                0 => b"\x16\x03\x01garbage".to_vec(),
-                1 => {
-                    let mut v = valid.clone();
-                    v[60] ^= 0xFF; // inside the 32-byte session_id tag
-                    v
-                }
-                _ => valid.clone(),
-            };
+            let mut first = if case == 0 { b"\x16\x03\x01garbage".to_vec() } else { valid.clone() };
+            if case == 1 {
+                first[60] ^= 0xFF; // inside the 32-byte session_id tag
+            }
             let server = StealthServer::new(KemKeySet::new(kp), c);
             if case == 2 {
                 let _ = inspect_first_bytes(&valid, &server.secret, &server.cache, now);
             }
-            let (mut client, h) = serve(server).await;
-            ok(client.write_all(&first).await);
-            let mut rb = [0u8; 64];
-            let n = ok(client.read(&mut rb).await);
-            assert_eq!(&rb[..n], b"MOCK-TLS-RESPONSE");
-            drop(client);
-            let got = ok(ok(h.await));
+            let (reply, got, _) = exchange(server, &first, 17, Duration::from_secs(1)).await;
+            assert_eq!(reply, b"MOCK-TLS-RESPONSE");
             assert!(!got);
-            if case == 2 {
-                let _ = mock.await;
-            } else {
-                assert!(ok(mock.await) > 0);
-            }
+            assert!(ok(mock.await) > 0);
         }
     }
 
@@ -1219,18 +1253,11 @@ mod tests {
         let (decoy_addr, mock) = decoy(b"DECOY-CA-OK").await;
         let kp = KemKeypair::generate();
         let cfg = StealthConfig { fallback_addr: decoy_addr, ..StealthConfig::default() };
-        let (mut client, h) = serve(StealthServer::new(KemKeySet::new(kp), cfg)).await;
-
         let probe = b"GET / HTTP/1.1\r\nHost: cloudflare.com\r\n\r\n";
-        let started = Instant::now();
-        ok(client.write_all(probe).await);
         // Write half stays open: a slowloris-style prober waiting for a reply.
-        let mut rb = [0u8; 64];
-        let n = ok(ok(tokio::time::timeout(Duration::from_millis(200), client.read(&mut rb)).await));
-        assert!(started.elapsed() < Duration::from_millis(200));
-        assert_eq!(&rb[..n], b"DECOY-CA-OK");
-        drop(client);
-        let got = ok(ok(h.await));
+        let (reply, got, elapsed) = exchange(StealthServer::new(KemKeySet::new(kp), cfg), probe, 11, Duration::from_millis(200)).await;
+        assert!(elapsed < Duration::from_millis(200));
+        assert_eq!(reply, b"DECOY-CA-OK");
         assert!(!got);
         assert_eq!(ok(mock.await), probe.len()); // the decoy really received all probe bytes
     }
@@ -1250,12 +1277,7 @@ mod tests {
     fn bloom_budget_prevents_saturation() {
         let before = bloom_rejected_total();
         let f = ReplayFilter::default();
-        let mut accepted = 0u32;
-        for i in 0..3_000u32 {
-            if f.insert_if_new(*blake3::hash(&i.to_be_bytes()).as_bytes()) {
-                accepted += 1;
-            }
-        }
+        let accepted = (0..3_000u32).filter(|i| f.insert_if_new(*blake3::hash(&i.to_be_bytes()).as_bytes())).count();
         assert!(accepted <= 2_048, "budget not enforced: {accepted}");
         assert!(f.budget_exhausted());
         assert!(bloom_rejected_total() - before >= 100);

@@ -1,9 +1,9 @@
-# Kestrel v3.1.1 — Threat Model
+# Kestrel v3.2.0 — Threat Model
 
-Reviewed **2026-12-13** for **Wire v3**. This model covers Kestrel's own
+Reviewed **2026-12-13** for **Wire v4**, incompatible with Wire v3 (`v3.1.x`). This model covers Kestrel's own
 handshake, traffic protection and Linux integration. Read it alongside
 [SPEC.md](SPEC.md), the [v3.1.0 audit](AUDIT.md),
-[v3.1.1 verification](docs/VERIFICATION_V311.md) and the
+[v3.2.0 verification](docs/VERIFICATION_V320.md) and the
 [technical debt register](docs/TECH_DEBT.md).
 
 ## 1. Assets
@@ -27,7 +27,8 @@ endpoints, but cannot modify traffic.
 - **Defenses:** hybrid X25519 + ML-KEM-768 key exchange; directional AEAD;
   Chrome-shaped ClientHello; masked UDP header; port hopping and junk datagrams.
 - **Residual risks:** the eight-byte key hint is visible and stable within an
-  epoch. TCP padding is deterministic, larger records expose frame size and
+  epoch. TCP padding has a random length and random bytes within MTU; larger
+  frames have less padding headroom and
   traffic timing remains observable. The custom protocol has no proof of browser
   or QUIC indistinguishability. Global traffic correlation is out of scope.
 
@@ -43,12 +44,16 @@ block a transport; and attempt to exhaust handshake or relay resources.
 - **Defenses:** PSK-keyed stealth tag with a ±60-second timestamp window;
   constant-time server confirmation; full-record transcript binding;
   replay check → AEAD → commit for session packets; a two-generation Bloom
-  handshake filter with insertion budget; bounded relay and per-IP limits.
+  handshake filter, per-client admission quotas and global safeguards; bounded
+  relay and per-IP relay limits. Rekey has authenticated ACKs, RTT-adaptive retries
+  and a bounded overlap epoch on both UDP and TCP.
   Automatic decoy selection restricts SNI targets to public DNS/global addresses
   and pins the resolved destination. UDP degradation can trigger TCP fallback.
-- **Residual risks:** authentic/decoy timing differences and partial-record
-  timeouts are observable. Shared replay admission can refuse valid handshakes
-  under load. The attacker can deny both transports. Authenticated address
+- **Residual risks:** authentic/decoy timing differences remain observable.
+  Incomplete TLS records relay already-read bytes after the read deadline;
+  resource limits and decoy failures can still close the connection. Global
+  replay admission can refuse valid handshakes under load. The attacker can deny
+  both transports or delay rekey beyond overlap and force a fresh handshake. Authenticated address
   confirmation reduces replay races without binding every packet to an outer
   source address. Explicit fallback targets are trusted operator configuration.
 
@@ -73,12 +78,19 @@ Holds a valid connection URI and can open sessions or send chosen protected
 frames. Clients currently share a server-level stealth PSK.
 
 - **Defenses:** per-session AEAD keys, directional FEC keys/salts, replay windows,
-  source-address ownership checks, destination ACLs, bounded FEC state and
-  per-IP admission limits. The client validates assigned tunnel addresses.
-- **Residual risks:** distributed valid handshakes can exhaust a shared Bloom
-  insertion budget or the address pool. Migration validates the new session and
-  TCP source IP, but does not cryptographically prove possession of the old
-  session key; peers sharing NAT/CGNAT weaken this ownership boundary.
+  tunnel source ownership checks, destination ACLs and bounded FEC state.
+  Migration authenticates the new session, binds both connection IDs in AAD,
+  requires an active old session younger than 180 s and compares an old-master
+  keyed proof in constant time. Shared NAT or a changed source IP grants no
+  migration authority. PSK-authenticated client IDs have separate handshake
+  quotas; exhausting A's quota leaves B's available below the global safeguard.
+  The client validates assigned tunnel addresses.
+- **Residual risks:** all clients still share a server PSK. A holder can choose
+  another allowed client ID; quotas are accounting isolation, not independent
+  authorization. Personal client PSKs are not implemented. Many allowed IDs
+  can exhaust the global admission/Bloom budget or address pool. Explicit
+  allowlists limit ID creation but do not protect a victim ID from a shared-PSK
+  holder. Compromise of the old session master authorizes its migration.
 
 ### A5 — Local unprivileged process
 
@@ -98,7 +110,10 @@ signals and `/proc` depends on host permissions.
   compromised host remains outside the model. Abrupt termination requires an
   external/systemd cleanup hook.
 
-The current route/kill-switch implementation requires an IPv4 server endpoint.
+Outer endpoints support IPv4 and bracketed IPv6, with an original-gateway
+`/32` or `/128` exception and matching `ip`/`ip6` kill-switch allowance.
+IPv6 also allows neighbor solicitation/advertisement with code 0 and hop limit
+255 so neighbor resolution survives cache expiry.
 DNS pinning depends on host resolver integration; a blocked resolver may fail
 instead of resolving outside the tunnel.
 
@@ -121,6 +136,7 @@ Can attempt to substitute installer content, release binaries or dependencies.
 | STRIDE | Threat | Mitigation / limit |
 | :--- | :--- | :--- |
 | Spoofing | Forged ServerHello or replayed ClientHello | PSK-keyed confirmation, transcript binding, Bloom filter; shared-credential limits remain |
+| Spoofing | Another CGNAT client claims an old tunnel | New-session AEAD and constant-time proof under the active old session master |
 | Tampering | Modified handshake, data or FEC | Full-record transcript, directional AEAD, authenticated FEC metadata and recovery |
 | Repudiation | A peer denies having sent a packet | Non-repudiation is not a protocol goal |
 | Information disclosure | Payload disclosure and metadata correlation | Hybrid exchange and AEAD protect payloads; sizes, hints, timing and endpoints remain visible |
@@ -139,6 +155,8 @@ Can attempt to substitute installer content, release binaries or dependencies.
    `validate_tun_packet` destination/header policy are checked before writing
    to the device. IPv4 options (`IHL != 5`), short IPv4/IPv6 headers and unknown
    versions fail closed; the same policy applies to packets read from TUN.
+   Migration must prove old-master possession before changing ownership;
+   the outer source IP does not authorize adoption.
 4. **Config/URI → process:** parsers check key lengths, reject an all-zero PSK
    and validate supported parameters; they cannot establish PSK entropy or
    protect a credential already exposed by the operator.
@@ -160,8 +178,8 @@ Can attempt to substitute installer content, release binaries or dependencies.
   when they affect the project.
 
 Kestrel has undergone **four AI-assisted audits** and has **not received an
-independent human security audit**. The final v3.1.0 audit records **94 passing
-tests** at **5161 production / 2247 test LoC**. Stage 0 retains those tests and
-adds five regressions, reducing the implementation to **4925 / 1999 LoC**.
-The [v3.1.1 verification](docs/VERIFICATION_V311.md) records current checks and
+independent human security audit**. Stage 1 preserves the coverage of the
+99-test v3.1.1 baseline and adds migration, TCP/UDP rekey, quota isolation,
+padding, timeout relay and IPv6 regressions. The
+[v3.2.0 verification](docs/VERIFICATION_V320.md) records current counts, checks and
 their scope; [ROADMAP.md](ROADMAP.md) tracks planned assurance work.

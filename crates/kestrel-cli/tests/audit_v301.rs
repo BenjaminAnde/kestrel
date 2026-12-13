@@ -13,7 +13,7 @@ use kestrel_transport::migrate_aad;
 #[test]
 fn app_data_roundtrip_preserves_mtu_frame() {
     for frame in [0, 768, 769, 770, 1340, 1379, 1400].map(|n| vec![0x18; n]) {
-        let mut record = kestrel_stealth::wrap_app_data(&frame);
+        let mut record = ok(kestrel_stealth::wrap_app_data(&frame));
         assert_eq!(unwrap_app_data(&record).as_deref(), Some(frame.as_slice()));
         record.pop();
         assert!(unwrap_app_data(&record).is_none(), "truncated TLS record accepted at {}", frame.len());
@@ -69,14 +69,8 @@ fn reconnect_after_tcp_death() {
 
 #[test]
 fn acl_cgnat_canary_blocked() {
-    for ip in [
-        IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
-        IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
-        IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)),
-        IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-        IpAddr::V6(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1)),
-    ] {
-        assert!(is_forbidden_dst(ip), "{ip}");
+    for ip in ["100.100.100.200", "198.18.0.1", "224.0.0.1", "::", "ff02::1"] {
+        assert!(is_forbidden_dst(ok(ip.parse())), "{ip}");
     }
     assert!(!is_forbidden_dst(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))));
 }
@@ -156,17 +150,15 @@ fn reconnect_downlink_accepted() {
 
 #[test]
 fn migration_with_distinct_cids_works() {
-    let old_cid = 0x1111_2222_3333_4444u64;
-    let new_cid = 0xABCD_EF01_2345_6789u64;
+    let (old_cid, new_cid) = (0x1111_2222_3333_4444u64, 0xABCD_EF01_2345_6789u64);
     let (mut client, mut server) = pair();
-    let aad = migrate_aad(new_cid, 7);
-    let mut b = kestrel_crypto::alloc(8);
-    b[HEADROOM..].copy_from_slice(&old_cid.to_be_bytes());
+    let aad = migrate_aad(old_cid, new_cid, client.tx_seq());
+    let body = [old_cid.to_be_bytes().as_slice(), &kestrel_transport::migration_proof(client.master_secret(), old_cid, new_cid, client.tx_seq())].concat();
+    let mut b = kestrel_crypto::alloc(body.len());
+    b[HEADROOM..].copy_from_slice(&body);
     let seq = ok(client.seal(&aad, &mut b));
-    let ct = b.get(HEADROOM..).unwrap_or_default().to_vec();
-    let mut mbuf = bytes::BytesMut::from(ct.as_slice());
-    ok(server.open_raw(seq, &aad, &mut mbuf));
-    assert_eq!(mbuf.as_ref(), old_cid.to_be_bytes());
+    ok(server.open(seq, &aad, &mut b));
+    assert_eq!(&b[HEADROOM..], body);
 }
 
 #[test]

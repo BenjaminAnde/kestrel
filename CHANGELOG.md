@@ -4,12 +4,56 @@ All notable changes to Kestrel are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v3.0.0.html).
 
-Current release verification is in [VERIFICATION_V311.md](docs/VERIFICATION_V311.md);
+Current release verification is in [VERIFICATION_V320.md](docs/VERIFICATION_V320.md);
 the v3.1.0 review is in [AUDIT.md](AUDIT.md), and earlier audit reports
 are in the [archive](docs/audits/README.md). Older entries describe their release
 snapshots and may include plans or findings revised by later reviews.
 
 ## [Unreleased]
+
+## [3.2.0] - 2026-12-13
+
+**Wire v4 is incompatible with Wire v3 (`v3.1.x`). Upgrade clients and servers
+together.** The versioned identity extension and v4 KDF labels reject legacy
+peers; there is no downgrade negotiation.
+
+### Fixed
+
+- `TRP-07`: migration authenticates new-session AEAD with AAD
+  `old_conn_id || new_conn_id || seq`, then verifies a constant-time
+  `BLAKE3-keyed(old_master, "Kestrel-v4/migrate" || old_conn_id || new_conn_id || seq)[0..16]`
+  proof against an active old session younger than 180 seconds. The clear old ID
+  precedes ciphertext; the encrypted body is `old_conn_id || proof`.
+  Source-IP equality no longer authorizes migration: shared-NAT theft is rejected
+  and legitimate source-IP changes work.
+- `HIGH-05` residual / `MED-11`: both peers rekey within TLS-shaped `0x17` records
+  during TCP fallback. UDP and TCP share authenticated `0x09` ACK handling,
+  identical request retries, RTT-adaptive overlap, grace-key lookup and cleanup.
+  Colliding requests converge on the client's proposal; old FEC cannot enter a
+  new epoch. Retired epoch keys and rekey seed buffers are zeroized.
+- `CRIT-03` admission isolation: PSK-authenticated four-byte `client_id`, optional
+  URI/TOML identity, personal handshake budgets and optional server allowlists,
+  with global admission/Bloom safeguards. Exhausting A's quota leaves B available
+  below the global limit. Shared-PSK holders can still impersonate other IDs;
+  independent personal PSKs remain future work.
+- `LOW-15`: `wrap_app_data` uses `getrandom` for padding length and bytes within
+  the 1440-byte record ceiling, returning errors for oversize frames or RNG failure.
+- `B-022` / `LOW-04`: incomplete TLS record read timeouts relay the already-read
+  header and body prefix through the decoy fallback.
+- `MED-12`: IPv6 outer endpoints work in bracketed URI/config syntax, UDP pools
+  and rebinds, original-gateway `/128` route exceptions, kill-switch allowances
+  and cleanup. The IPv6 kill-switch permits neighbor solicitation/advertisement
+  with hop limit 255 and code 0 so cache expiry does not block the endpoint.
+
+### Changed
+
+- Workspace/local/fuzz manifests, both lockfiles and the standalone installer
+  default now use `3.2.0`; configuration examples include identities and quotas.
+- Deduplicate transport, relay, routing and crypto test setup while retaining
+  baseline coverage; replace obsolete TCP-rekey deferral and timeout-close
+  expectations with the Wire v4 behavior.
+- Synchronize the specification, threat model, technical debt and README;
+  [verification](docs/VERIFICATION_V320.md) records final tests, LoC and combat QA.
 
 ## [3.1.1] - 2026-12-13
 

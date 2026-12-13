@@ -1,17 +1,17 @@
-# Kestrel v3.1.1 — Protocol Specification
+# Kestrel v3.2.0 — Protocol Specification
 
-Reviewed **2026-12-13** against the v3.1.1 implementation. This is the specification
-of the shipped **Wire v3** behavior. See [THREAT_MODEL.md](THREAT_MODEL.md)
-for trust assumptions and [AUDIT.md](AUDIT.md) for release verification.
+Reviewed **2026-12-13** against the v3.2.0 implementation. This specifies **Wire v4**.
+See [THREAT_MODEL.md](THREAT_MODEL.md) for trust assumptions and
+[v3.2.0 verification](docs/VERIFICATION_V320.md) for release checks.
 
 ## 1. Scope and Conventions
 
 Kestrel is a Layer-3 (L3) VPN that carries IP packets over a UDP data plane with a custom
 binary-framed TCP control/fallback plane inside TLS-shaped records. This document
-describes Wire v3, unchanged between v3.1.0 and v3.1.1. Legacy wire peers are not interoperable:
-the KDF transcript, labels and handshake extensions changed. Peers must also
-agree on the migration AAD described in Section 6; upgrade both endpoints when
-moving from an incompatible implementation (see [CHANGELOG.md](CHANGELOG.md)).
+describes **Wire v4, incompatible with Wire v3 (`v3.1.x`)**. Upgrade clients and
+servers together. The versioned identity extension, KDF labels, migration proof
+and rekey acknowledgment change the protocol; there is no legacy negotiation
+or downgrade path (see [CHANGELOG.md](CHANGELOG.md)).
 The key words **MUST**,
 **MUST NOT**, **SHOULD**, and **MAY** are to be interpreted as described in RFC 2119. All integers
 are big-endian. All KDF/MAC operations use BLAKE3; AEAD uses AES-256-GCM when the CPU
@@ -26,7 +26,7 @@ exposes AES-NI/PCLMUL (or ARMv8 AES/PMULL), and XChaCha20-Poly1305 otherwise.
  AllowedIps trie ──► AEAD session ──► transport (UDP / TCP failover)
     │                                     │               │
     │                            masked 17-B hdr   TLS-shaped records
-    │                            XOR-FEC 8+1       0x18 / 0x1A / 0x4D
+    │                            XOR-FEC 8+1       0x18 / 0x1A / 0x4D / 0x52 / 0x09
     │                            port hopping
     │
     ├── TLS 1.3-shaped ClientHello with X25519 + ML-KEM-768
@@ -53,23 +53,21 @@ Every crate starts with `#![forbid(unsafe_code)]`.
 | AEAD             | AES-256-GCM (hardware) or XChaCha20-Poly1305 (software fallback)       |
 | Transcript       | `BLAKE3(full_client_hello || full_server_hello || kem_ct)`             |
 
-The master secret is derived with context `Kestrel-v2` from
+The master secret is derived with context `Kestrel-v4` from
 `X25519_ss || MLKEM_ss || transcript`. Directional keys and nonce salts use contexts
-`Kestrel-v2/c2s`, `Kestrel-v2/s2c`, `Kestrel-v2/salt-c2s`, and `Kestrel-v2/salt-s2c`.
-These literal KDF labels are retained in Wire v3 for compatibility; their
-`v2` suffix does not identify the current wire version. The same applies to
-the older literal header, hopping and stealth labels shown below.
+`Kestrel-v4/c2s`, `Kestrel-v4/s2c`, `Kestrel-v4/salt-c2s`, and `Kestrel-v4/salt-s2c`.
 FEC uses separate directional keys and salts derived with contexts
-`Kestrel-v3/fec-c2s`, `Kestrel-v3/fec-s2c`, `Kestrel-v3/fec-salt-c2s`, and
-`Kestrel-v3/fec-salt-s2c`. A peer always seals with its TX context and opens with
+`Kestrel-v4/fec-c2s`, `Kestrel-v4/fec-s2c`, `Kestrel-v4/fec-salt-c2s`, and
+`Kestrel-v4/fec-salt-s2c`. A peer always seals with its TX context and opens with
 its RX context, so a key/nonce pair can never be shared across directions.
 Nonces are counter-based; a `KEY + nonce` pair **MUST NOT** repeat. After
 `REKEY_THRESHOLD = 2^20` packets the sender emits an authenticated `0x52` epoch
 change carrying a 32-byte seed; both peers derive the next master as
-`input = BLAKE3-derive_key("Kestrel-v2/rekey-seed", old_master || seed)` followed by
-`new_master = BLAKE3-derive_key("Kestrel-v2/rekey", input)`. Peers reset `tx_seq`
-to 0 and start fresh replay windows; the old receive epoch has a two-second
-grace period (Section 6a). Old `Cipher` instances are zeroized on drop.
+`input = BLAKE3-derive_key("Kestrel-v4/rekey-seed", old_master || seed)` followed by
+`new_master = BLAKE3-derive_key("Kestrel-v4/rekey", input)`. Peers reset `tx_seq`
+to 0 and start fresh replay windows. Section 6a defines acknowledgments,
+retries and the RTT-adaptive grace epoch. Retired session keys, header keys,
+FEC salts, rekey seeds and decrypted seed buffers are zeroized on drop.
 
 The server keeps the primary encapsulation key and operator-configured rotation
 keys with `valid_from`/`valid_until` windows. Keeping a small overlapping set is
@@ -107,6 +105,10 @@ struct {
 - **KEM key selection:** extension `0x4B45` carries `BLAKE3(server_ek)[0..4]`.
   The server MUST reject an unknown or expired id and attempt the bounded
   decoy relay described in Section 5.
+- **Version and identity:** required extension `0x4B47` contains exactly
+  `wire_version[1] = 4 || client_id[4]`. The stealth tag authenticates both fields.
+  Missing, duplicate or non-v4 extensions fail to the decoy path. Identity defaults
+  to four zero bytes; a configured server quota list also acts as an allowlist.
 - **Browser shape:** GREASE values are inserted into `cipher_suites`,
   `supported_groups`, `signature_algorithms`, `supported_versions`, and `key_share`,
   as well as at the edges of the extension list. Extensions are emitted in Chrome's order
@@ -120,14 +122,14 @@ struct {
   structural target, not verified equality to every Chrome version or JA3/JA4
   fingerprint; Kestrel-specific extensions and payloads remain present.
 
-**Wire v3 ServerHello** (`handshake_type = 0x02`) uses a TLS 1.3-shaped
+**Wire v4 ServerHello** (`handshake_type = 0x02`) uses a TLS 1.3-shaped
 ServerHello: 32-byte `random = BLAKE3(confirm || session_id)`, the client's
 32-byte `session_id` echoed, cipher
 `0x1302`, `key_share` for group `0x11EC` carrying `server_x_pk[32] || kem_ct[1088]`
 (1,120 bytes), plus extension `0x4B46` with the 16-byte possession proof.
 `confirm = BLAKE3-keyed(stealth_secret, session_id || server_x_pk)[0..16]`.
 Post-handshake TCP control/data frames use TLS-shaped application_data (`0x17`)
-records with the deterministic padding described in Section 6. The client MUST verify
+records with the random padding described in Section 6. The client MUST verify
 `confirm` in constant time against
 `BLAKE3-keyed(stealth_secret, session_id || server_x_pk)[0..16]`
 **before** calling `client_finish`, and MUST bind both complete wire records into
@@ -140,28 +142,33 @@ the session key and the following `0x1A` assign frame fails to authenticate.
 struct {                          // exactly 32 bytes = TLS session_id
   uint64 timestamp_unix;
   uint64 nonce;                   // random
-  uint8  tag[16];                 // BLAKE3-keyed(stealth_secret, ts || nonce || key_share)[0..16]
+  uint8  tag[16];                 // BLAKE3-keyed(secret, ts || nonce || 4 || client_id || key_share)[0..16]
 } SessionId;
 ```
 
-`stealth_secret = BLAKE3-derive_key("Kestrel-stealth/v1.1", stealth_psk)`, where
+`stealth_secret = BLAKE3-derive_key("Kestrel-stealth/v4", stealth_psk)`, where
 `stealth_psk` is a 32-byte secret generated by `kestrel --genkey` and distributed
 out-of-band in the `kestrel://<ek>:<psk>@host:port` URI. The
 public encapsulation key is deliberately not an input: knowing the EK must not
 let an active prober mint fresh valid session IDs. Verification proceeds in order:
 **(1)** `abs(now - timestamp) <= 60 s`; **(2)** constant-time tag comparison;
-**(3)** a per-IP authentic-handshake budget and read-only Bloom replay check
+**(3)** a read-only Bloom replay check and per-client admission budget
 before KEM work; **(4)** KEM acceptance and transcript derivation; **(5)**
 test-and-insert `BLAKE3(session_id)` only after successful acceptance.
 
-The replay filter uses two 16,384-bit Bloom generations with a 45 s generation
-duration and a nominal 90 s retention window. It caps insertions at 2048 per
-generation. Budget exhaustion increments `BLOOM_REJECTED_TOTAL`, sends the
-connection to the decoy and penalizes its source to one handshake per 60 s.
-False positives and shared-budget exhaustion can reject fresh valid handshakes;
-see [technical debt](docs/TECH_DEBT.md#protocol-and-authentication).
+The replay filter uses two 16,384-bit Bloom generations with 45 s rotation and
+45–90 s retention. Before KEM, each authenticated `client_id` is charged one
+attempt: the default is 64 per generation; `[[client_quotas]]` can assign 1–1024
+attempts to each of at most 512 distinct IDs, rejecting unlisted IDs. Global
+safeguards cap admissions and successful Bloom insertions at 2048 per generation.
+Exhausting A's personal quota leaves B's quota available while global capacity
+remains. Rejections increment `BLOOM_REJECTED_TOTAL` and attempt the decoy relay.
+Bloom false positives and global exhaustion can still refuse fresh handshakes.
+The shared PSK authenticates the ID; a holder of it can choose another ID, so
+these quotas do not provide independent credentials or a reserved-capacity SLA.
 Authentication, replay and key-selection failures attempt a transparent relay
-of the already-read bytes to `fallback_addr`:
+of the already-read bytes to `fallback_addr`. A read timeout after an incomplete
+`0x16` record takes this same path, preserving its header and partial body:
 
 - `auto` — take the SNI from the probe's ClientHello and connect to `<sni>:443`
   only if it is a public DNS name (no IP literals) and every resolved address is
@@ -171,23 +178,25 @@ of the already-read bytes to `fallback_addr`:
 
 Relays are bounded by a global semaphore (64 concurrent sessions), a per-IP rate
 limit (8 relay attempts / 10 s), and a single 300 s deadline covering the whole
-`handle()` call (10 s to obtain a permit). Authentic handshakes have a separate
-limit of 16 / 10 s per source IP before any penalty. When a relay succeeds,
+`handle()` call (10 s to obtain a permit). Authentic admission uses the identity
+quotas above. When a relay succeeds,
 the decoy provides its own TLS response and certificate. Limits, timeouts and
 connection errors may close the connection; no Kestrel protocol error is emitted.
 
-## 6. TCP Control/Data Framing (`0x18` / `0x1A` / `0x4D`)
+## 6. TCP Control/Data Framing (`0x18` / `0x1A` / `0x4D` / `0x52` / `0x09`)
 
 TCP frames are wrapped in a TLS-shaped application record:
 
 ```text
-0x17 || 0x0303 || record_length[2] || inner_length[2] || inner_frame || zero_padding
+0x17 || 0x0303 || record_length[2] || inner_length[2] || inner_frame || random_padding
 ```
 
-For inner frame length `n`, the record body length is
-`max(900 + (n mod 481), n + 2)`. Padding is implemented for these wrapped frames,
-not limited to the first twelve records. Its length is deterministic and the
-record length reveals larger frame sizes; it is not TLS ciphertext.
+For inner frame length `n <= 1433`, the record body length is selected randomly
+in `max(900, n + 2)..=1435`. `getrandom` supplies both length selection and padding
+bytes. The complete record is at most 1440 bytes; oversize frames or randomness
+failure return an error. Every wrapped frame uses padding. Decoding requires
+the exact record length, version `0x0303`, and an inner length within its body.
+Larger frames have less padding headroom; the envelope does not hide all sizes.
 
 Data and migration frames use a 19-byte inner header:
 
@@ -208,21 +217,29 @@ uint8  ciphertext[ciphertext_length];
   `assign_ip_from_server = false` is unsupported.
 - **`0x18` (data):** AEAD-protected IP packet with `aad = seq[8]`. The enclosing
   frame's `conn_id` is checked against the connection's session separately.
-- **`0x4D` (migration):** AEAD-protected
-  `old_conn_id[8] || migrate_seq[8] || migrate_seq[8]` with
-  `aad = new_conn_id || seq`, used when a client falls back from UDP to TCP.
-  The old id is plaintext *inside* the ciphertext and MUST be read only after
-  successful `open_raw()` — it can never be part of the AAD.
-  The two trailing sequence copies are part of the current emitted payload;
-  they do not prove possession of the old session key. The receiver uses the
-  old id, source-IP binding and session freshness checks to adopt ownership.
+- **`0x4D` (migration):** the header's `conn_id` is the new TCP session id;
+  its body is `old_conn_id[8] || AEAD_new(old_conn_id[8] || proof[16])`.
+  The clear old id is included in `ciphertext_length` and enables AAD construction:
 
-## 6a. Rekey Frame (`0x52`)
+  ```text
+  aad   = old_conn_id[8] || new_conn_id[8] || seq[8]
+  proof = BLAKE3-keyed(old_master_secret,
+            "Kestrel-v4/migrate" || old_conn_id || new_conn_id || seq)[0..16]
+  ```
+
+  The server MUST authenticate new-session AEAD first, then require a distinct,
+  active old session no older than `PEER_TTL = 180 s`, check the encrypted old id,
+  and compare the proof in constant time before adopting the tunnel addresses.
+  Source-IP equality is not an authorization condition. The proof allows a
+  legitimate network change and prevents another client behind the same NAT
+  from adopting a session whose master it does not know.
+
+## 6a. Rekey Request (`0x52`) and Acknowledgment (`0x09`)
 
 The crypto-layer helper represents an epoch change with this internal frame:
 
 ```c
-uint8  magic = 0x52;      // internal frame; emitted on UDP as masked flags 0x08
+uint8  magic = 0x52;      // TLS-wrapped on TCP; masked flags 0x08 on UDP
 uint64 conn_id;
 uint16 ciphertext_length; // 48
 uint64 seq;
@@ -233,14 +250,30 @@ On UDP, the transmitted form is the eight-byte key hint, masked 17-byte UDP
 header (`flags = 0x08`, `conn_id`, `seq`) and the 48-byte ciphertext. The header
 mask and hint use the **old** epoch's header key. The receiver authenticates
 with the old key, derives the next master, then rekeys both directional AEAD
-instances and starts fresh sequence/replay state. Previous session and FEC
-receive keys are retained for a two-second grace period with their own replay
-state, so in-flight old-epoch packets can still be authenticated.
+instances, header/FEC keys and salts and starts fresh sequence/replay state.
+TCP transports the same `0x52` frame inside `0x17`, including throughout
+`TCP_FALLBACK`; both peers can initiate it. The retained UDP session continues
+handling its own controls while TCP uses a separate session and epoch.
 
-Epoch datagrams are sent repeatedly, but there is no explicit rekey ACK. Losing
-all copies can require reconnect. **In-band TCP rekey is not implemented**;
-the client defers it until UDP returns. See
-[TECH_DEBT.md](docs/TECH_DEBT.md#protocol-and-authentication).
+ACKs use the same 19-byte header with magic/UDP flag `0x09`, a fresh new-epoch
+sequence number, and body `epoch_seq[8] || AEAD_new(empty)`, where `epoch_seq`
+is the request's old-epoch sequence. ACK AAD is `conn_id[8] || epoch_seq[8]`.
+The initiator retires its pending request only after authenticating this ACK
+and matching `epoch_seq`. Duplicate authenticated requests are recognized by
+sequence and ciphertext digest during grace and produce a fresh ACK, without
+deriving the epoch twice. If proposals cross, the client's proposal wins;
+the server derives it from the retained old master and cancels its own request.
+
+RTT starts at 50 ms and uses an EWMA from ACKs of requests not retransmitted.
+The retry interval is `clamp(2 * RTT, 100 ms, 2 s)`; the overlap is
+`clamp(16 * retry_interval, 3 s, 30 s)`. The initiator retransmits the identical
+request until ACK, retaining the old session with its own replay state. Old
+data is authenticated during overlap, while old FEC is discarded and cannot
+enter the new epoch's decoder. Both FEC accumulators reset at epoch changes.
+Server lookup indexes both current and grace hints and removes expired hints.
+Polling removes expired key material; pending requests beyond overlap fail
+with a timeout and require a fresh handshake. The server polls every 50 ms;
+client receive/send polls also drive retries while idle.
 
 ## 7. UDP Datagram: Masked 17-Byte Header
 
@@ -256,7 +289,7 @@ by the masked header shown above and the protected payload. Junk startup packets
 not protocol datagrams. This custom framing does not implement QUIC.
 
 Headers are **not sent in cleartext**. Let
-`K = BLAKE3-derive_key("Kestrel-v1.1/hdr", master_secret)`; `K` is per-session and
+`K = BLAKE3-derive_key("Kestrel-v4/hdr", master_secret)`; `K` is per-session and
 never derivable from the public EK. For each datagram the sender computes:
 
 ```text
@@ -276,15 +309,16 @@ The prefix is `key_hint = BLAKE3(hdr_key)[0..8]`, enabling indexed peer lookup
 with a candidate list for collisions. It remains stable within a key epoch and
 can be used to correlate packets despite header masking.
 
-**Flags:** `0x00` data, `0x40` FEC, `0x20` probe, `0x21` probe reply, `0x08` rekey.
+**Flags:** `0x00` data, `0x40` FEC, `0x20` probe, `0x21` probe reply,
+`0x08` rekey request, `0x09` rekey ACK.
 Data AEAD AAD is the *cleartext* header (`flags || conn_id || seq`) and deliberately
 excludes `SocketAddr` for NAT and hopping. Probe and Pong AAD use flags `0x20`;
 the Pong's on-wire reply bit is not included in that AAD. FEC includes the
 length vector in its AAD, and rekey uses `conn_id || seq` as described above.
 Replay state is committed after successful AEAD. Data-address changes require
 authenticated confirmation; an authenticated probe can update the UDP return
-address. This does not eliminate every on-path address race or the shared-NAT
-migration limitation in [THREAT_MODEL.md](THREAT_MODEL.md).
+address. On-path address races remain within the limits described in
+[THREAT_MODEL.md](THREAT_MODEL.md); migration separately proves old-key ownership.
 
 ## 8. BLAKE3 Port Hopping
 
@@ -295,7 +329,7 @@ H    = BLAKE3(hop_secret || "kestrel-hop-v1" || uint64_be(S))
 port = lo + (u32_be(H[0..4]) mod (hi - lo + 1))
 ```
 
-`hop_secret = BLAKE3-derive_key("Kestrel-v1.1/hop", master_secret)` — per-session
+`hop_secret = BLAKE3-derive_key("Kestrel-v4/hop", master_secret)` — per-session
 and secret. Clients connecting via `kestrel://` URI enable hopping by default with
 the range `[58300, 58399]`. The client derives its destination port from the
 current wall-clock slot without extra signaling. The server installs an
@@ -358,10 +392,9 @@ reported immediately. Empty one-way keepalives do not count as missing replies.
 Sent and received IP counts are a traffic heuristic, not protocol ACKs.
 
 On failover, the client opens a fresh stealth ClientHello over TCP and sends a
-`0x4D` migration frame. The server **MUST** bind `old_conn_id` to the source IP of
-that same TCP connection before adopting any address; unbound migrations are
-dropped. This source-IP check is not proof of the old session key behind shared
-NAT. While in fallback, the CLI attempts three `0x20` UDP probes every five
+`0x4D` migration frame. The server MUST verify new-session AEAD and the old-master
+ownership proof from Section 6 before adopting any address, regardless of the
+outer source IP. While in fallback, the CLI attempts three `0x20` UDP probes every five
 seconds; the server answers `0x21`, capped at four replies per 30 s per session.
 A valid reply restores the retained UDP session and closes the TCP stream.
 The server retains UDP address-ownership aliases during migration and restores
@@ -389,8 +422,9 @@ Client `auto_route` defaults to **true**; disabling it requires the explicit
 `--no-auto-route` CLI flag. With automatic routing, the client installs split routes (`0.0.0.0/1`,
 `128.0.0.0/1`, `::/1`, `8000::/1`) plus an explicit exception for the server's
 address through the original gateway, and enables forwarding plus an `nftables`
-`kestrel_nat` masquerade on the server. An `inet kestrel_kill` output rule drops
-every egress interface except loopback, the TUN and the server address, so
+`kestrel_nat` masquerade on the server. An `inet kestrel_kill` output rule permits
+loopback, the TUN, the server address and the IPv6 neighbor discovery described
+below, and drops other egress traffic, so
 interface-bound resolvers cannot leak queries; when `resolvectl` is available
 the client additionally pins the tunnel resolver (`KESTREL_DNS`, default
 `1.1.1.1`) and `~.` routing domain to the TUN. `RouteGuard`, `NftGuard`, and the
@@ -401,8 +435,15 @@ watchdog. On Unix, config files MUST be regular, non-symlink files with exact
 mode `0600` and owner equal to the effective UID or root. Runtime system commands
 execute in `spawn_blocking` under GNU coreutils `timeout --signal=KILL 8s`;
 synchronous Drop/panic rollback uses the same deadline and ignores command errors.
-The current client requires an **IPv4 outer server endpoint**;
-dual-stack tunnel traffic does not imply IPv6 endpoint support.
+Outer endpoints support IPv4 and bracketed IPv6 (`[2001:db8::1]:58321`), including
+`kestrel://` URIs. UDP pools and rebinds use the endpoint's address family.
+`RouteGuard` reads that family's original default gateway and installs a `/32`
+or `/128` server exception before split routes. The kill-switch uses `ip daddr`
+or `ip6 daddr` accordingly; rollback and explicit cleanup remove the family-specific
+exception. IPv6 outer transport requires a working original IPv6 default gateway.
+For an IPv6 endpoint, the kill-switch also permits ICMPv6 neighbor solicitation
+and advertisement with code 0 and hop limit 255. This keeps gateway/server
+neighbor resolution working when the neighbor cache expires.
 
 ## 12. Security Considerations
 
