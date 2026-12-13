@@ -1,22 +1,24 @@
-# Kestrel v3.1.0 — Technical Debt
+# Kestrel v3.1.1 — Technical Debt
 
 Reviewed **2026-12-13**. This register describes current implementation limits
-and deferred engineering work. The [roadmap](../ROADMAP.md) owns optimization
-proposals and future features; the [protocol specification](../SPEC.md) and
+and deferred engineering work. The [release plan](ROADMAP_V325.md) owns the
+v3.1.1–v3.2.5 sequence; the [optimization register](../ROADMAP.md),
+[protocol specification](../SPEC.md) and
 [threat model](../THREAT_MODEL.md) describe the shipped behavior.
 
-The final [release verification](../AUDIT.md#итоговая-проверка-v310--2026-12-13)
-records **5161 / 5200 production LoC**, **2247 / 2250 test LoC**, **94 passing
-tests**, and combat **`FAIL_COUNT=0`**, exit 0. All seven confirmed V304 P0/P1
-findings are closed. Earlier combat failures and intermediate LoC measurements
-remain in the audit history; they are not the current release result.
+Stage 0 reduces the implementation to **4925 / 5200 production LoC** and
+**1999 / 2250 test LoC**, within its stricter **4980 / 2000** acceptance budget.
+Phase A passed all original **94 tests** at **4897 / 1949 LoC** before behavior
+fixes. Current checks are recorded in the [v3.1.1 verification](VERIFICATION_V311.md).
+All seven confirmed V304 P0/P1 findings remain closed; the
+[v3.1.0 audit](../AUDIT.md) preserves their original verification history.
 
 ## Protocol and authentication
 
 | Limitation | Current mitigation | Remaining work |
 | :--- | :--- | :--- |
 | Shared stealth PSK and replay budget (`CRIT-03` residual) | Two 16,384-bit Bloom generations, 45-second rotation, 2,048 insertions per generation; exhaustion fails closed to the decoy and penalizes the source | Isolate clients so a distributed authenticated load cannot exhaust the shared admission budget; evaluate per-client credentials |
-| TCP fallback rekey (`HIGH-05` residual) | The client defers rekey while on TCP and performs it after returning to UDP | Add authenticated in-band TCP rekey, epoch handling and hint updates; this is not implemented in v3.1.0 |
+| TCP fallback rekey (`HIGH-05` residual) | The client defers rekey while on TCP and performs it after returning to UDP | Add authenticated in-band TCP rekey, epoch handling and hint updates in Wire v4 |
 | Rekey delivery (`MED-11`) | Repeated UDP epoch frames and a two-second receive grace epoch | Explicit acknowledgment/retry state and RTT-aware overlap; losing every copy can still require a new handshake |
 | Migration ownership (`TRP-07`) | AEAD under the new session, source-IP binding to the TCP connection, freshness checks and retained UDP ownership aliases | Prove possession of the old session cryptographically; source-IP equality is weak for clients sharing NAT/CGNAT |
 | Replay membership false positives | Bounded Bloom filter instead of an unbounded per-handshake map | Measure admission behavior under realistic concurrent load; valid fresh handshakes can be sent to the decoy |
@@ -55,43 +57,34 @@ architectural concern in the [archived reports](audits/README.md).
   heuristic, rather than protocol acknowledgments. It waits for a two-second
   recovery window and reserves one FEC group; asymmetric workloads and real
   filtering networks still need validation.
-- **Failover cancellation (`CON-11`).** Callers apply deadlines to connection
-  and write operations. A complete design for cancellation during a partially
-  written TCP frame remains a useful lifecycle improvement.
 - **Owner/timing stress.** The production reader regression covers UDP ownership,
   changed ports, IPv4/IPv6, a second client and stale cleanup. Longer stress
   runs combining delayed FEC, repeated failover and concurrent ownership changes
   remain useful; the final zero-failure combat run is a single release result.
-- **Peer resources.** The decoder retains at most 16 FEC groups (roughly
-  256 KiB for typical bounded packets). This is a group limit, not a general
-  byte quota. TCP readers can allocate up to the 16-bit record length before
-  authenticating the frame. Measure aggregate memory with many peers.
+- **Aggregate peer resources.** FEC now enforces independent limits of 16 groups
+  and 256 KiB of retained payload per peer; TCP record bodies are capped at
+  16,384 bytes before allocation. These do not bound all per-peer metadata,
+  queued packets or total memory across connections. Measure aggregate memory
+  with many peers.
 - **Admission bookkeeping (`MED-10`).** Per-IP limiter maps use retain scans;
   bucketed expiry and explicit global admission accounting remain candidates.
 - **Peer capacity.** The default address pool is `10.0.0.2..254`, excluding the
   server's own address, with a 180-second idle reaper. Operators need explicit
   capacity accounting before scaling beyond a small server.
-- **Socket pool (`LOW-14`, `B-021`).** Data and probes use the primary UDP socket;
-  the pool's active index is not a promise of multipath scheduling. Review
-  port-overflow behavior before configuring fixed binds near port 65535.
+- **Socket scheduling (`B-021`).** Data and probes use the primary UDP socket;
+  the pool's active index is not a promise of multipath scheduling. Empty pools
+  and fixed-bind ranges that overflow port 65535 are rejected (`LOW-14` closed).
 - **OS cleanup.** Normal signal exits, panic hooks and explicit error exits
   invoke rollback. `SIGKILL`/OOM requires the external cleanup command or systemd
   `ExecStopPost`; cleanup must be exercised in the deployment environment.
-- **Blocking system commands.** `ip`, `nft`, `sysctl` and `resolvectl` run through
-  synchronous subprocess calls in async code. Evaluate bounded execution and
-  `spawn_blocking` if profiling shows stalled workers.
-- **Config permissions.** Operators should set config files to `0600`.
-  The current Unix check rejects group/world permission bits; it does not
-  enforce an exact owner-mode match, reject symlinks or validate file ownership.
-- **Standalone installer defaults.** With `set -euo pipefail`, the version lookup
-  exits when no local `Cargo.toml` exists, before its fallback can run. The
-  installer template's `[30000, 40000]` range also differs from URI clients'
-  `[58300, 58399]`. The [README command](../README.md#server-deployment) handles
-  both in the streamed installer. Fix and regression-test these defaults in a
-  separate code change.
-- **Parser contract (`LOW-13`).** `blocked_packet` must be combined with the
-  fail-closed address/ACL checks. IPv4 options are deliberately unsupported;
-  the destination predicate alone does not reject every malformed packet.
+- **Command runtime dependency.** `ip`, `nft`, `sysctl` and `resolvectl` execute
+  through `spawn_blocking` under GNU coreutils `timeout --signal=KILL 8s`.
+  Synchronous Drop/panic rollback also has an eight-second deadline per command;
+  multiple undo operations can add up to a longer shutdown.
+- **Config path races.** Unix loading rejects symlinks, non-regular files,
+  modes other than `0600`, and owners other than the effective UID or root.
+  Metadata validation and reading remain separate operations: protect parent
+  directories against replacement by other users.
 
 ## Assurance and measurements
 
@@ -111,19 +104,21 @@ that were run; it does not establish reliability across every environment.
 
 ## Size budget and ecosystem scope
 
-The enforced ceilings are **5,200 production / 2,250 test LoC**, with **39 / 3**
-lines of headroom. The reduction target is **5,000 / 2,000**; current totals
-require at least **161 / 247** lines of savings. Earlier optimization estimates
-cannot be reused without measuring the current source.
+The enforced ceilings remain **5,200 production / 2,250 test LoC**, with
+**275 / 251** lines of headroom. Stage 0's stricter **4,980 / 2,000** budget has
+**55 / 1** lines of headroom. Current totals save **236 production / 248 test**
+lines against v3.1.0 while adding five regression tests. Further changes must
+account for the small remaining Stage 0 test budget.
 
 SOCKS5/HTTP CONNECT, HTTPS/WebSocket transport, a Unix socket API, Prometheus
 metrics, a GUI and mobile/FFI integrations remain future work. They are not
-included in v3.1.0 and have no assigned release version. See
-[Future Features](../ROADMAP.md#future-features) for the consolidated proposals.
+included in v3.1.1. The [release plan](ROADMAP_V325.md) schedules the core
+protocol, control-plane and ecosystem work; see
+[Future Features](../ROADMAP.md#future-features) for the wider proposal register.
 
 ## Resolved findings and superseded claims
 
-| Area | v3.1.0 state |
+| Area | v3.1.1 state |
 | :--- | :--- |
 | `V304-UDP`, `V304-TLS`, `V304-PONG` | Prompt UDP sends, correct TLS length decoding and complete hinted production Pong datagrams |
 | `V304-OWNER` | UDP ownership aliases retained/restored across TCP fallback; stale cleanup cannot overwrite a newer owner |
@@ -136,6 +131,12 @@ included in v3.1.0 and have no assigned release version. See
 | Lifecycle | SIGINT/SIGTERM handling, undo before `die()`, systemd cleanup hooks and sysctl/DNS rollback paths |
 | Supply chain | Mandatory cosign signature/checksum verification; unavailable tarballs stop the installer; no automatic source fallback |
 | Formatting and test accounting | rustfmt is enforced; the audit integration test is under the measured crate test tree |
+| `LOW-13` TUN contract | `validate_tun_packet` shares fail-closed header parsing with ACL checks; both TUN directions reject options and short headers |
+| `CON-11` failover cancellation | Migration owns the unsplit stream until the complete frame is written; error, timeout or cancellation closes both directions |
+| `LOW-14` socket overflow | Empty pools and overflowing fixed-port ranges fail before socket allocation; ephemeral binds remain distinct |
+| FEC/TCP allocation bounds | 256 KiB retained FEC payload plus 16-group cap per peer; record bodies over 16,384 bytes rejected before allocation |
+| Standalone installation | Built-in v3.1.1 default, URI-compatible `[58300, 58399]`, shell regression in CI |
+| Config permissions and subprocesses | Exact `0600`, effective UID/root ownership, symlink rejection, bounded blocking executor and synchronous rollback |
 
 The [changelog](../CHANGELOG.md) records release-by-release changes. The
 [audit archive](audits/README.md) preserves the original findings and verdicts

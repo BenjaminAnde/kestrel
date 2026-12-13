@@ -1,6 +1,6 @@
-# Kestrel v3.1.0 — Protocol Specification
+# Kestrel v3.1.1 — Protocol Specification
 
-Reviewed **2026-12-13** against the v3.1.0 release. This is the specification
+Reviewed **2026-12-13** against the v3.1.1 implementation. This is the specification
 of the shipped **Wire v3** behavior. See [THREAT_MODEL.md](THREAT_MODEL.md)
 for trust assumptions and [AUDIT.md](AUDIT.md) for release verification.
 
@@ -8,7 +8,7 @@ for trust assumptions and [AUDIT.md](AUDIT.md) for release verification.
 
 Kestrel is a Layer-3 (L3) VPN that carries IP packets over a UDP data plane with a custom
 binary-framed TCP control/fallback plane inside TLS-shaped records. This document
-describes Wire v3, retained in v3.1.0. Legacy wire peers are not interoperable:
+describes Wire v3, unchanged between v3.1.0 and v3.1.1. Legacy wire peers are not interoperable:
 the KDF transcript, labels and handshake extensions changed. Peers must also
 agree on the migration AAD described in Section 6; upgrade both endpoints when
 moving from an incompatible implementation (see [CHANGELOG.md](CHANGELOG.md)).
@@ -305,8 +305,9 @@ buffers; production data and probes use the primary socket, which can be rebound
 after local send errors. The pool's active index is not multipath scheduling.
 
 The server redirect range must cover the client's configured range. The
-installer template uses `[30000, 40000]`, while URI clients use `[58300, 58399]`;
-the [README deployment command](README.md#server-deployment) aligns them.
+standalone installer, example configurations and URI clients use
+`[58300, 58399]` by default. Fixed socket pools reject empty or overflowing
+port ranges before allocation; port zero requests independent ephemeral binds.
 
 ## 9. XOR-FEC (8+1)
 
@@ -327,9 +328,11 @@ packet's ciphertext plus its AEAD tag, zero-extended to the maximum length.
 A receiver holding any seven packets plus the authenticated parity reconstructs
 the missing ciphertext as
 `XOR(received, padded) XOR xor_payload`, truncated to `lengths[missing]`, with no
-retransmission request. The decoder keeps at most **16 groups**, uses bounded
-recency eviction and rejects stored data/parity larger than 2048 bytes. The
-on-wire header is masked and the whole datagram has the key hint from Section 7.
+retransmission request. Each peer's decoder keeps at most **16 groups** and
+**256 KiB** of data/parity payload, evicts older unfinished groups before an
+insertion would exceed the byte quota, and rejects payloads over 2048 bytes.
+Confirmed recoveries release group buffers while retaining completion markers.
+The on-wire header is masked and the whole datagram has the key hint from Section 7.
 A completed group is immutable:
 late FEC cannot overwrite its lengths or payload. Since Wire v3 every FEC packet
 carries an AEAD tag over `header || lens || xor`; the decoder verifies it before
@@ -363,6 +366,9 @@ seconds; the server answers `0x21`, capped at four replies per 30 s per session.
 A valid reply restores the retained UDP session and closes the TCP stream.
 The server retains UDP address-ownership aliases during migration and restores
 them when the TCP reader ends, without overwriting newer ownership.
+Migration writes have an eight-second deadline and retain ownership of the
+unsplit stream until complete. Error, timeout or cancellation closes the stream
+before any fallback state is installed.
 
 ## 11. Cryptokey Routing, Dual Stack, and Kill Switch
 
@@ -372,6 +378,12 @@ are accepted only if their source matches the peer's assigned entry. Peers
 receive `10.0.0.X/32` and `fd00:6b65:7374::X/64` (the IPv6 suffix mirrors the
 IPv4 host part). Dynamic host routes are added on connect and removed after
 180 s of inactivity.
+
+Malformed and unsupported headers fail closed: IPv4 `IHL != 5` and truncated
+IPv4/IPv6 headers are rejected by the shared address parser. The CLI's
+`validate_tun_packet` also applies destination policy on both TUN directions;
+`blocked_packet` is its inverse. TCP record lengths above 16,384 bytes are
+rejected before body allocation, including before authentication.
 
 Client `auto_route` defaults to **true**; disabling it requires the explicit
 `--no-auto-route` CLI flag. With automatic routing, the client installs split routes (`0.0.0.0/1`,
@@ -385,8 +397,11 @@ the client additionally pins the tunnel resolver (`KESTREL_DNS`, default
 sysctl rollback restore managed state during normal exits, `SIGINT` and
 `SIGTERM`; panic/error paths also invoke an undo registry. `SIGKILL`/OOM cannot
 run destructors and require the systemd `ExecStopPost` cleanup or an external
-watchdog. Config files should be mode `0600`; startup rejects group/world
-permissions. The current client requires an **IPv4 outer server endpoint**;
+watchdog. On Unix, config files MUST be regular, non-symlink files with exact
+mode `0600` and owner equal to the effective UID or root. Runtime system commands
+execute in `spawn_blocking` under GNU coreutils `timeout --signal=KILL 8s`;
+synchronous Drop/panic rollback uses the same deadline and ignores command errors.
+The current client requires an **IPv4 outer server endpoint**;
 dual-stack tunnel traffic does not imply IPv6 endpoint support.
 
 ## 12. Security Considerations

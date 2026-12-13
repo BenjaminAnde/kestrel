@@ -4,8 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use kestrel_cli::{
-    ClientConfig, RotationKeyConfig, ServerConfig, build_allowed, is_forbidden_dst, load_client, make_assign_frame, parse_assign_frame, reconnect_backoff, resync_allowed, valid_tunnel_ip,
-    valid_tunnel_ip6,
+    RotationKeyConfig, ServerConfig, build_allowed, is_forbidden_dst, load_client, make_assign_frame, parse_assign_frame, reconnect_backoff, resync_allowed, valid_tunnel_ip, valid_tunnel_ip6,
 };
 use kestrel_crypto::{HEADROOM, HandshakeInput, KemKeySet, KemKeypair, client_finish, client_offer, make_rekey_frame, parse_rekey_frame, server_accept, server_offer};
 use kestrel_stealth::unwrap_app_data;
@@ -22,10 +21,7 @@ fn app_data_roundtrip_preserves_mtu_frame() {
 }
 
 fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
-    match r {
-        Ok(v) => v,
-        Err(e) => panic!("{e:?}"),
-    }
+    r.unwrap_or_else(|e| panic!("{e:?}"))
 }
 
 fn pair() -> (kestrel_crypto::Session, kestrel_crypto::Session) {
@@ -90,47 +86,31 @@ fn ipv4_options_spoof_rejected() {
     let mut p = vec![0x46, 0, 0, 24, 0, 0, 0, 0, 64, 1, 0, 0];
     p.extend_from_slice(&[10, 0, 0, 2, 10, 0, 0, 3, 169, 254, 169, 254]); // options, real src, real dst
     assert!(kestrel_tun::extract_addrs(&p).is_none());
-    assert!(!kestrel_cli::blocked_packet(&p)); // caller drops unparsable packets
+    let acl = ok(build_allowed(&["0.0.0.0/0".into(), "::/0".into()], 7));
+    for malformed in [p.as_slice(), &p[..19], &[0x60; 39], &[]] {
+        assert!(kestrel_cli::blocked_packet(malformed));
+        assert!(!kestrel_cli::validate_tun_packet(malformed));
+        assert!(!acl.allows_in(malformed, 7));
+        assert_eq!(acl.route_out(malformed), None);
+    }
+    p[0] = 0x45;
+    assert!(kestrel_cli::validate_tun_packet(&p));
 }
 
 #[test]
 fn config_debug_does_not_leak_secrets() {
-    let server = ServerConfig {
-        listen: "127.0.0.1:58321".into(),
-        fallback_addr: "1.1.1.1:443".into(),
-        sni: "cloudflare.com".into(),
-        stealth_psk: "DEADBEEFDEADBEEF".into(),
-        server_seed_hex: "CAFEBABECAFEBABE".into(),
-        tun_name: "kestrel0".into(),
-        tun_ip: "10.0.0.1".into(),
-        tun_ip6: "fd00:6b65:7374::1".into(),
-        allowed_ips: vec!["10.0.0.0/24".into()],
-        brutal_mbps: None,
-        udp_port_range: None,
-        auto_route: true,
-        rotation_keys: vec![RotationKeyConfig { seed_hex: "BADSEEDBADSEED".into(), valid_from: 0, valid_until: 1 }],
-    };
+    let mut server: ServerConfig = ok(toml::from_str(include_str!("../../../server.toml.example")));
+    server.stealth_psk = "DEADBEEFDEADBEEF".into();
+    server.server_seed_hex = "CAFEBABECAFEBABE".into();
+    server.rotation_keys.push(RotationKeyConfig { seed_hex: "BADSEEDBADSEED".into(), valid_from: 0, valid_until: 1 });
     let d = format!("{server:?}");
     assert!(!d.contains("DEADBEEF"), "PSK leaked: {d}");
     assert!(!d.contains("CAFEBABE"), "KEM seed leaked: {d}");
     assert!(!d.contains("BADSEED"), "rotation seed leaked: {d}");
     assert!(d.contains("<redacted>"));
 
-    let client = ClientConfig {
-        server: "127.0.0.1:58321".into(),
-        server_ek_b64: "AAAA".into(),
-        stealth_psk: "DEADBEEFDEADBEEF".into(),
-        sni: "cloudflare.com".into(),
-        tun_name: "kestrel0".into(),
-        tun_ip: "10.0.0.2".into(),
-        tun_ip6: "fd00:6b65:7374::2".into(),
-        allowed_ips: vec!["0.0.0.0/0".into()],
-        brutal_mbps: None,
-        fallback_addr: "1.1.1.1:443".into(),
-        assign_ip_from_server: true,
-        udp_port_range: None,
-        auto_route: true,
-    };
+    let mut client = ok(kestrel_cli::ConnectionUri::parse(&ok(kestrel_cli::genkey("127.0.0.1", 58321, "cloudflare.com")).uri)).into_client_config("1.1.1.1:443");
+    client.stealth_psk = "DEADBEEFDEADBEEF".into();
     let d = format!("{client:?}");
     assert!(!d.contains("DEADBEEF"), "PSK leaked: {d}");
 
@@ -141,18 +121,20 @@ fn config_debug_does_not_leak_secrets() {
 
 #[test]
 fn config_rejects_world_readable() {
-    use std::io::Write as _;
     use std::os::unix::fs::PermissionsExt;
 
     let path = std::env::temp_dir().join(format!("kestrel-world-readable-{}.toml", std::process::id()));
-    {
-        let mut f = ok(std::fs::File::create(&path));
-        ok(f.write_all(b"server = \"127.0.0.1:58321\"\n"));
-        ok(std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)));
+    let c = ok(kestrel_cli::ConnectionUri::parse(&ok(kestrel_cli::genkey("127.0.0.1", 58321, "cloudflare.com")).uri)).into_client_config("1.1.1.1:443");
+    ok(std::fs::write(&path, ok(toml::to_string(&c))));
+    for mode in [0o644, 0o700, 0o600] {
+        ok(std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)));
+        assert_eq!(load_client(path.to_str().expect("path")).is_ok(), mode == 0o600, "mode={mode:o}");
     }
-    let result = load_client(path.to_str().unwrap_or(""));
-    let _ = std::fs::remove_file(&path);
-    assert!(result.is_err(), "world-readable config was accepted");
+    let link = path.with_extension("symlink");
+    ok(std::os::unix::fs::symlink(&path, &link));
+    assert!(load_client(link.to_str().expect("path")).is_err(), "symlink accepted");
+    ok(std::fs::remove_file(link));
+    ok(std::fs::remove_file(path));
 }
 
 #[test]
@@ -179,14 +161,10 @@ fn migration_with_distinct_cids_works() {
     let (mut client, mut server) = pair();
     let aad = migrate_aad(new_cid, 7);
     let mut b = kestrel_crypto::alloc(8);
-    if let Some(p) = b.get_mut(HEADROOM..) {
-        p.copy_from_slice(&old_cid.to_be_bytes());
-    }
+    b[HEADROOM..].copy_from_slice(&old_cid.to_be_bytes());
     let seq = ok(client.seal(&aad, &mut b));
     let ct = b.get(HEADROOM..).unwrap_or_default().to_vec();
-    let mut mbuf = kestrel_crypto::alloc(0);
-    mbuf.clear();
-    mbuf.extend_from_slice(&ct);
+    let mut mbuf = bytes::BytesMut::from(ct.as_slice());
     ok(server.open_raw(seq, &aad, &mut mbuf));
     assert_eq!(mbuf.as_ref(), old_cid.to_be_bytes());
 }

@@ -8,5 +8,5 @@ tun_ip = "10.0.0.1"
 tun_ip6 = "fd00:6b65:7374::1"
 allowed_ips = ["10.0.0.0/24", "fd00:6b65:7374::/64"]
 brutal_mbps = 200
-udp_port_range = [30000, 40000]        # remove or set to one port to disable
+udp_port_range = [58300, 58399]        # must match client range
 auto_route = true                      # forwarding + nftables kestrel_nat

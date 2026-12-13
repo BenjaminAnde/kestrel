@@ -4,11 +4,57 @@ All notable changes to Kestrel are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v3.0.0.html).
 
-Current release verification is in [AUDIT.md](AUDIT.md); earlier audit reports
+Current release verification is in [VERIFICATION_V311.md](docs/VERIFICATION_V311.md);
+the v3.1.0 review is in [AUDIT.md](AUDIT.md), and earlier audit reports
 are in the [archive](docs/audits/README.md). Older entries describe their release
 snapshots and may include plans or findings revised by later reviews.
 
 ## [Unreleased]
+
+## [3.1.1] - 2026-12-13
+
+Wire v3 remains compatible with v3.1.0: handshake records, frame headers, KDF
+labels, directional keys and AEAD AAD are unchanged.
+
+### Fixed
+
+- The standalone installer uses a built-in `VERSION_DEFAULT=v3.1.1` and the
+  URI-compatible UDP range `[58300, 58399]`; it runs without `Cargo.toml`.
+- FEC retains at most 16 groups and 256 KiB of payload per peer, evicting older
+  unfinished groups before allocation and releasing confirmed recovery buffers.
+- TCP readers reject record bodies over 16,384 bytes before allocation.
+- TUN ingress/egress and ACL parsing reject unsupported IPv4 options (`IHL != 5`)
+  and truncated headers; `blocked_packet` now fails closed (`LOW-13`).
+- `ip`, `nft`, `sysctl` and `resolvectl` run through `spawn_blocking` with an
+  eight-second hard process-group timeout. Drop and panic rollback remain
+  synchronous and tolerate command failures. GNU coreutils `timeout` is required.
+- Failed, timed-out or cancelled TCP migration writes close the unsplit stream
+  before installing fallback state (`CON-11`). UDP socket pools reject port
+  overflow and empty pools (`LOW-14`).
+- Unix config loading rejects symlinks, non-regular files, modes other than
+  `0600`, and owners other than the effective UID or root.
+
+### Changed
+
+- Shared UDP framing, handshake parsing, prefix handling, interface setup and
+  table-driven fixtures reduce production and test code. Phase A passed all
+  original 94 tests at **4897 production / 1949 test LoC** before behavior fixes.
+- Regression coverage includes FEC eviction/accounting, TCP allocation bounds,
+  failover cancellation, socket overflow, malformed TUN packets, config modes,
+  bounded subprocesses and standalone installation. CI runs the installer test.
+- Both workspace and fuzz lockfiles track version `3.1.1`; the fuzz lockfile
+  is included in source control and CI compiles all seven targets with `--locked`.
+
+### Validation
+
+- **4925 production / 1999 test LoC**, meeting Stage 0's **≤ 4980 / ≤ 2000**
+  targets and the unchanged default **5200 / 2250** gates; **99 tests passed**.
+- Formatting, Clippy, audit, deny, seven locked fuzz builds, ShellCheck, release
+  binaries and both shell regressions passed. `cargo deny` only reports two
+  unused license allowances.
+- Release binaries passed netns/veth combat QA with **`FAIL_COUNT=0`**, exit 0.
+  The [verification record](docs/VERIFICATION_V311.md) records scenario results
+  and the harness's hopping, loopback and ServerHello coverage limits.
 
 ## [3.1.0] - 2026-12-13
 

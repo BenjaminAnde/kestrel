@@ -16,8 +16,9 @@ pub const HEADER_LEN: usize = 17;
 /// Wire v3: 8-byte cleartext key hint prepended to every UDP datagram.
 pub const KEY_HINT_LEN: usize = 8;
 pub const FEC_GROUP: usize = 8;
-/// Hard cap on buffered FEC groups per peer (~64 KiB instead of ~8 MiB).
-pub const MAX_FEC_GROUPS: usize = 16; // ~256 KiB per peer
+/// Independent caps on group metadata and retained FEC payload bytes per peer.
+pub const MAX_FEC_GROUPS: usize = 16;
+pub const MAX_FEC_BYTES_PER_PEER: usize = 256 * 1024;
 const FLAG_FEC: u8 = 0x40;
 pub const FLAG_PROBE: u8 = 0x20;
 /// Wire v2: masked datagram carrying an encrypted rekey seed (epoch change).
@@ -89,9 +90,7 @@ pub fn parse_header(b: &[u8]) -> Option<UdpHeader> {
 }
 
 pub fn write_header(out: &mut [u8], h: UdpHeader) -> Result<(), TransportError> {
-    *out.get_mut(0).ok_or(TransportError::Length)? = h.flags;
-    out.get_mut(1..9).ok_or(TransportError::Length)?.copy_from_slice(&h.conn_id.to_be_bytes());
-    out.get_mut(9..17).ok_or(TransportError::Length)?.copy_from_slice(&h.seq.to_be_bytes());
+    out.get_mut(..HEADER_LEN).ok_or(TransportError::Length)?.copy_from_slice(&data_aad(h));
     Ok(())
 }
 
@@ -103,7 +102,9 @@ pub fn write_header(out: &mut [u8], h: UdpHeader) -> Result<(), TransportError> 
 /// ReplayWindow: `peer.addr` is updated only after `session.open()` succeeds.
 pub fn data_aad(hdr: UdpHeader) -> [u8; HEADER_LEN] {
     let mut out = [0u8; HEADER_LEN];
-    let _ = write_header(&mut out, hdr);
+    out[0] = hdr.flags;
+    out[1..9].copy_from_slice(&hdr.conn_id.to_be_bytes());
+    out[9..17].copy_from_slice(&hdr.seq.to_be_bytes());
     out
 }
 
@@ -139,7 +140,7 @@ fn prepend_hint(datagram: &mut Vec<u8>, key: &[u8; 32]) {
 }
 
 fn strip_hint(raw: &[u8]) -> Option<&[u8]> {
-    if raw.len() < KEY_HINT_LEN { None } else { raw.get(KEY_HINT_LEN..) }
+    raw.get(KEY_HINT_LEN..)
 }
 
 pub fn header_mask(key: &[u8; 32], ct: &[u8]) -> [u8; HEADER_LEN] {
@@ -159,6 +160,32 @@ pub fn apply_mask(hdr: &mut [u8], mask: &[u8; HEADER_LEN]) {
     for (b, m) in hdr.iter_mut().zip(mask.iter()) {
         *b ^= *m;
     }
+}
+
+fn mask_datagram(raw: &mut [u8], key: &[u8; 32]) -> Result<(), TransportError> {
+    let (hdr, ct) = raw.split_at_mut_checked(HEADER_LEN).ok_or(TransportError::Length)?;
+    apply_mask(hdr, &header_mask(key, ct));
+    Ok(())
+}
+
+fn finish_udp(mut b: BytesMut, hdr: UdpHeader, key: &[u8; 32]) -> Result<BytesMut, TransportError> {
+    let off = HEADROOM - HEADER_LEN;
+    write_header(b.get_mut(off..HEADROOM).ok_or(TransportError::Length)?, hdr)?;
+    b.advance(off);
+    mask_datagram(&mut b, key)?;
+    Ok(b)
+}
+
+fn seal_payload(s: &mut Session, aad: &[u8], plain: &[u8]) -> Result<(u64, BytesMut), TransportError> {
+    let mut b = alloc(plain.len());
+    b.get_mut(HEADROOM..).ok_or(TransportError::Length)?.copy_from_slice(plain);
+    Ok((s.seal(aad, &mut b)?, b))
+}
+
+fn seal_udp(shared: &Mutex<Session>, flags: u8, conn_id: u64, plain: &[u8]) -> Result<(u64, BytesMut), TransportError> {
+    let mut s = shared.lock().map_err(|_| TransportError::Lock)?;
+    let aad = data_aad(UdpHeader { flags, conn_id, seq: s.tx_seq() });
+    seal_payload(&mut s, &aad, plain)
 }
 
 /// Wire v3: FEC packets carry an AEAD tag over `header || lens || xor`, so an
@@ -224,9 +251,7 @@ impl OldEpoch {
 
 fn fec_aad(hdr: UdpHeader, lens: &[u16; FEC_GROUP]) -> [u8; HEADER_LEN + 16] {
     let mut aad = [0u8; HEADER_LEN + 16];
-    if let Some(v) = aad.get_mut(..HEADER_LEN) {
-        let _ = write_header(v, UdpHeader { flags: hdr.flags, conn_id: hdr.conn_id, seq: hdr.seq });
-    }
+    aad[..HEADER_LEN].copy_from_slice(&data_aad(hdr));
     for (i, l) in lens.iter().enumerate() {
         if let Some(v) = aad.get_mut(HEADER_LEN + i * 2..HEADER_LEN + i * 2 + 2) {
             v.copy_from_slice(&l.to_be_bytes());
@@ -244,9 +269,7 @@ fn seal_fec(cipher: &Cipher, salt: &[u8; 16], hdr: UdpHeader, lens: &[u16; FEC_G
     seal(cipher, salt, hdr.seq, &aad, &mut b)?;
     let ct = b.get(HEADROOM..).ok_or(TransportError::Length)?;
     let mut out = Vec::with_capacity(HEADER_LEN + 16 + ct.len());
-    let mut h = [0u8; HEADER_LEN];
-    write_header(&mut h, hdr)?;
-    out.extend_from_slice(&h);
+    out.extend_from_slice(&data_aad(hdr));
     for l in lens {
         out.extend_from_slice(&l.to_be_bytes());
     }
@@ -273,18 +296,8 @@ fn rekey_datagram(session: &mut Session, conn_id: u64, key: &[u8; 32]) -> Result
     let seq = frame.get(11..19).and_then(|v| v.try_into().ok()).map(u64::from_be_bytes).ok_or(TransportError::Length)?;
     let ct = frame.get(19..).ok_or(TransportError::Length)?;
     let mut b = alloc(ct.len());
-    if let Some(p) = b.get_mut(HEADROOM..HEADROOM + ct.len()) {
-        p.copy_from_slice(ct);
-    }
-    let off = HEADROOM - HEADER_LEN;
-    if let Some(h) = b.get_mut(off..off + HEADER_LEN) {
-        write_header(h, UdpHeader { flags: FLAG_REKEY, conn_id, seq })?;
-    }
-    b.advance(off);
-    let m = header_mask(key, b.get(HEADER_LEN..).unwrap_or_default());
-    if let Some(h) = b.get_mut(..HEADER_LEN) {
-        apply_mask(h, &m);
-    }
+    b.get_mut(HEADROOM..).ok_or(TransportError::Length)?.copy_from_slice(ct);
+    let b = finish_udp(b, UdpHeader { flags: FLAG_REKEY, conn_id, seq }, key)?;
     Ok((b.to_vec(), input))
 }
 
@@ -318,10 +331,7 @@ fn seal_fec_dg(cipher: &Cipher, salt: &[u8; 16], key: &[u8; 32], conn_id: u64, b
     let lens = parse_lens(raw, HEADER_LEN)?;
     let xor = raw.get(HEADER_LEN + 16..).ok_or(TransportError::Length)?;
     let mut sealed = seal_fec(cipher, salt, UdpHeader { flags: FLAG_FEC, conn_id, seq: base }, &lens, xor)?;
-    let m = header_mask(key, sealed.get(HEADER_LEN..).unwrap_or_default());
-    if let Some(h) = sealed.get_mut(..HEADER_LEN) {
-        apply_mask(h, &m);
-    }
+    mask_datagram(&mut sealed, key)?;
     prepend_hint(&mut sealed, key);
     Ok(sealed)
 }
@@ -376,9 +386,7 @@ impl FecEncoder {
         let max = lens.iter().copied().max().unwrap_or(0) as usize;
         xor.truncate(max.min(MAX_PAYLOAD));
         let mut out = Vec::with_capacity(HEADER_LEN + 16 + xor.len());
-        let mut h = vec![0u8; HEADER_LEN];
-        let _ = write_header(&mut h, UdpHeader { flags: FLAG_FEC, conn_id: 0, seq: base });
-        out.extend_from_slice(&h);
+        out.extend_from_slice(&data_aad(UdpHeader { flags: FLAG_FEC, conn_id: 0, seq: base }));
         for l in lens {
             out.extend_from_slice(&l.to_be_bytes());
         }
@@ -413,11 +421,16 @@ impl FecDecoder {
         self.data.is_empty()
     }
 
-    fn touch(&mut self, base: u64) {
+    pub fn buffered_bytes(&self) -> usize {
+        self.data.values().flat_map(|slots| slots.iter().flatten()).chain(self.fec.values()).map(Vec::len).sum()
+    }
+
+    fn touch(&mut self, base: u64, additional: usize) {
         self.order.retain(|b| *b != base);
         self.order.push_back(base);
-        while self.order.len() > MAX_FEC_GROUPS {
-            if let Some(old) = self.order.pop_front() {
+        while self.order.len() > MAX_FEC_GROUPS || self.buffered_bytes() + additional > MAX_FEC_BYTES_PER_PEER {
+            let at = if self.order.len() > MAX_FEC_GROUPS { 0 } else { self.order.iter().position(|b| !self.completed.contains(b)).unwrap_or(0) };
+            if let Some(old) = self.order.remove(at) {
                 self.data.remove(&old);
                 self.lens.remove(&old);
                 self.fec.remove(&old);
@@ -435,6 +448,8 @@ impl FecDecoder {
             return None;
         }
         let slot = Self::slot(seq);
+        let old = self.data.get(&base).and_then(|slots| slots[slot].as_ref()).map_or(0, Vec::len);
+        self.touch(base, payload.len().saturating_sub(old));
         let entry = self.data.entry(base).or_insert_with(|| std::array::from_fn(|_| None));
         if let Some(s) = entry.get_mut(slot) {
             *s = Some(payload.to_vec());
@@ -443,7 +458,6 @@ impl FecDecoder {
         if let Some(l) = lengths.get_mut(slot) {
             *l = payload.len() as u16;
         }
-        self.touch(base);
         self.try_recover(base)
     }
 
@@ -454,6 +468,7 @@ impl FecDecoder {
         if self.completed.contains(&base) {
             return None;
         }
+        self.touch(base, xor.len().saturating_sub(self.fec.get(&base).map_or(0, Vec::len)));
         // Never let an unauthenticated FEC overwrite lengths learned from
         // already-authenticated data packets.
         if let Some(cur) = self.lens.get_mut(&base) {
@@ -468,7 +483,6 @@ impl FecDecoder {
             self.lens.insert(base, lens);
         }
         self.fec.insert(base, xor.to_vec());
-        self.touch(base);
         self.try_recover(base)
     }
 
@@ -510,6 +524,8 @@ impl FecDecoder {
     /// Called only after the reconstructed packet passed AEAD verification.
     pub fn confirm(&mut self, base: u64) {
         self.completed.insert(base);
+        self.data.remove(&base);
+        self.lens.remove(&base);
         self.fec.remove(&base);
     }
 
@@ -672,12 +688,15 @@ pub struct PortHopper {
 }
 impl PortHopper {
     pub fn new(bind: SocketAddr, count: usize) -> Result<Self, TransportError> {
+        if count == 0 || (bind.port() != 0 && count > usize::from(u16::MAX - bind.port()) + 1) {
+            return Err(TransportError::Length);
+        }
         let mut socks = Vec::with_capacity(count);
         for i in 0..count {
             let s = socket2::Socket::new(socket2::Domain::for_address(bind), socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
             s.set_recv_buffer_size(SOCK_BUF)?;
             s.set_send_buffer_size(SOCK_BUF)?;
-            let port = if bind.port() == 0 { 0 } else { bind.port().saturating_add(i as u16) };
+            let port = if bind.port() == 0 { 0 } else { bind.port().checked_add(u16::try_from(i).map_err(|_| TransportError::Length)?).ok_or(TransportError::Length)? };
             s.bind(&socket2::SockAddr::from(SocketAddr::new(bind.ip(), port)))?;
             s.set_nonblocking(true)?;
             let std: std::net::UdpSocket = s.into();
@@ -691,16 +710,10 @@ impl PortHopper {
         self.socks.get(i).and_then(|s| s.read().ok().map(|g| g.clone()))
     }
     pub fn store(&self, i: usize, sock: UdpSocket) -> bool {
-        match self.socks.get(i) {
-            Some(cell) => match cell.write() {
-                Ok(mut g) => {
-                    *g = Arc::new(sock);
-                    true
-                }
-                Err(_) => false,
-            },
-            None => false,
-        }
+        let Some(cell) = self.socks.get(i) else { return false };
+        let Ok(mut g) = cell.write() else { return false };
+        *g = Arc::new(sock);
+        true
     }
     pub fn active(&self) -> Option<Arc<UdpSocket>> {
         self.load(self.active).or_else(|| self.load(0))
@@ -758,6 +771,9 @@ async fn read_timed<R: tokio::io::AsyncReadExt + Unpin>(r: &mut R, n: usize) -> 
 }
 
 async fn read_exact_checked<R: AsyncReadExt + Unpin>(r: &mut R, n: usize) -> Result<Vec<u8>, TransportError> {
+    if n > 16_384 {
+        return Err(TransportError::Length);
+    }
     let mut b = vec![0u8; n];
     let mut off = 0usize;
     while off < n {
@@ -779,34 +795,22 @@ pub fn spawn_tcp_reader(r: tokio::net::tcp::OwnedReadHalf) -> mpsc::Receiver<Tcp
                 Ok(Ok(v)) => v,
                 _ => break,
             };
-            let rec_len = match u16_at(&rec_head, 3) {
-                Some(v) => v as usize,
-                None => break,
-            };
-            let body = match tokio::time::timeout(Duration::from_secs(180), read_exact_checked(&mut r, rec_len)).await {
+            let Some(rec_len) = u16_at(&rec_head, 3) else { break };
+            let body = match tokio::time::timeout(Duration::from_secs(180), read_exact_checked(&mut r, rec_len as usize)).await {
                 Ok(Ok(v)) => v,
                 _ => break,
             };
             let mut record = rec_head;
             record.extend_from_slice(&body);
-            let frame = match unwrap_app_data(&record) {
-                Some(v) => v,
-                None => break,
-            };
+            let Some(frame) = unwrap_app_data(&record) else { break };
             if frame.len() < 19 {
                 break;
             }
             let magic = frame.first().copied().unwrap_or(0);
             let cid = u64::from_be_bytes(frame.get(1..9).unwrap_or(&[0; 8]).try_into().unwrap_or([0; 8]));
-            let len = match u16_at(&frame, 9) {
-                Some(v) => v as usize,
-                None => break,
-            };
+            let Some(len) = u16_at(&frame, 9).map(usize::from) else { break };
             let seq = u64::from_be_bytes(frame.get(11..19).unwrap_or(&[0; 8]).try_into().unwrap_or([0; 8]));
-            let ct = match frame.get(19..19 + len) {
-                Some(v) => v.to_vec(),
-                None => break,
-            };
+            let Some(ct) = frame.get(19..19 + len).map(<[u8]>::to_vec) else { break };
             if magic == MIGRATE_MAGIC {
                 if tx.send(TcpMsg::Migration(cid, seq, ct)).await.is_err() {
                     break;
@@ -825,19 +829,11 @@ pub fn spawn_tcp_reader(r: tokio::net::tcp::OwnedReadHalf) -> mpsc::Receiver<Tcp
 
 async fn write_tcp_hdr<W: AsyncWriteExt + Unpin>(w: &mut W, magic: u8, conn_id: u64, seq: u64, ct: &[u8]) -> Result<(), TransportError> {
     let mut head = vec![0u8; 19];
-    if let Some(v) = head.first_mut() {
-        *v = magic;
-    }
-    if let Some(v) = head.get_mut(1..9) {
-        v.copy_from_slice(&conn_id.to_be_bytes());
-    }
+    head[0] = magic;
+    head[1..9].copy_from_slice(&conn_id.to_be_bytes());
     let len = u16::try_from(ct.len()).map_err(|_| TransportError::Length)?;
-    if let Some(v) = head.get_mut(9..11) {
-        v.copy_from_slice(&len.to_be_bytes());
-    }
-    if let Some(v) = head.get_mut(11..19) {
-        v.copy_from_slice(&seq.to_be_bytes());
-    }
+    head[9..11].copy_from_slice(&len.to_be_bytes());
+    head[11..19].copy_from_slice(&seq.to_be_bytes());
     head.extend_from_slice(ct);
     w.write_all(&wrap_app_data(&head)).await?;
     Ok(())
@@ -851,6 +847,13 @@ pub async fn write_tcp_frame<W: AsyncWriteExt + Unpin>(w: &mut W, conn_id: u64, 
 /// used 11 bytes and desynchronized spawn_tcp_reader.
 pub async fn write_migration_frame<W: AsyncWriteExt + Unpin>(w: &mut W, conn_id: u64, seq: u64, ct: &[u8]) -> Result<(), TransportError> {
     write_tcp_hdr(w, MIGRATE_MAGIC, conn_id, seq, ct).await
+}
+
+// Own the unsplit stream until the whole migration is written: cancellation,
+// errors and timeouts drop both directions instead of retaining a partial frame.
+async fn finish_failover<W: AsyncWriteExt + Unpin>(mut stream: W, cid: u64, seq: u64, ct: &[u8]) -> Result<W, TransportError> {
+    tokio::time::timeout(Duration::from_secs(8), write_migration_frame(&mut stream, cid, seq, ct)).await.map_err(|_| TransportError::Timeout)??;
+    Ok(stream)
 }
 
 pub struct ClientTransport {
@@ -1157,13 +1160,8 @@ impl ClientTransport {
         if self.tcp_write.is_some() {
             let (seq, ct) = {
                 let mut s = self.session.lock().map_err(|_| TransportError::Lock)?;
-                let seq = s.tx_seq();
-                let aad = seq.to_be_bytes();
-                let mut b = alloc(plain.len());
-                if let Some(p) = b.get_mut(HEADROOM..) {
-                    p.copy_from_slice(plain);
-                }
-                let _ = s.seal(&aad, &mut b)?;
+                let aad = s.tx_seq().to_be_bytes();
+                let (seq, b) = seal_payload(&mut s, &aad, plain)?;
                 (seq, b.get(HEADROOM..).ok_or(TransportError::Length)?.to_vec())
             };
             let res = match self.tcp_write.as_mut() {
@@ -1185,29 +1183,8 @@ impl ClientTransport {
 
         // The primary socket is resolved inside send_udp_rebind() so an EPERM
         // can trigger a fresh local port instead of a transport oscillation.
-        let (seq, mut buf) = {
-            let mut s = self.session.lock().map_err(|_| TransportError::Lock)?;
-            let seq = s.tx_seq();
-            let aad = data_aad(UdpHeader { flags: 0, conn_id: self.conn_id, seq });
-            let mut b = alloc(plain.len());
-            if let Some(p) = b.get_mut(HEADROOM..) {
-                p.copy_from_slice(plain);
-            }
-            let real_seq = s.seal(&aad, &mut b)?;
-            (real_seq, b)
-        };
-
-        let off = HEADROOM - HEADER_LEN;
-        if let Some(h) = buf.get_mut(off..off + HEADER_LEN) {
-            write_header(h, UdpHeader { flags: 0, conn_id: self.conn_id, seq })?;
-        } else {
-            return Err(TransportError::Length);
-        }
-        buf.advance(off);
-        let hmask = header_mask(&self.hdr_key, buf.get(HEADER_LEN..).unwrap_or_default());
-        if let Some(h) = buf.get_mut(..HEADER_LEN) {
-            apply_mask(h, &hmask);
-        }
+        let (seq, buf) = seal_udp(&self.session, 0, self.conn_id, plain)?;
+        let buf = finish_udp(buf, UdpHeader { flags: 0, conn_id: self.conn_id, seq }, &self.hdr_key)?;
         let fec = self.fec_enc.push(seq, buf.get(HEADER_LEN..).ok_or(TransportError::Length)?);
         self.pacer.wait(buf.len()).await;
         if !plain.is_empty() {
@@ -1233,8 +1210,7 @@ impl ClientTransport {
             if hdr.flags & PROBE_REPLY != 0
                 && let Some(udps) = self.udp_session.clone()
             {
-                let mut aad = [0u8; HEADER_LEN];
-                write_header(&mut aad, UdpHeader { flags: FLAG_PROBE, conn_id: hdr.conn_id, seq: hdr.seq })?;
+                let aad = data_aad(UdpHeader { flags: FLAG_PROBE, ..hdr });
                 let mut pbuf = BytesMut::from(payload);
                 let ok = match udps.lock() {
                     Ok(mut s) => s.open_raw(hdr.seq, &aad, &mut pbuf).is_ok(),
@@ -1450,7 +1426,7 @@ impl ClientTransport {
         stream.set_nodelay(true)?;
         let (ch, offer) = build_client_hello(server_ek, cfg, kestrel_stealth_now())?;
         let mut s = stream;
-        s.write_all(&ch).await?;
+        tokio::time::timeout(Duration::from_secs(8), s.write_all(&ch)).await.map_err(|_| TransportError::Timeout)??;
 
         // Exact TLS record read: ServerHello and 0x1A may arrive in one TCP chunk.
         let head = read_timed(&mut s, 5).await?;
@@ -1521,8 +1497,7 @@ impl ClientTransport {
         let seq_used = sess.seal(&aad, &mut mb)?;
         let sig = mb.get(HEADROOM..).ok_or(TransportError::Length)?.to_vec();
 
-        let (r, mut w) = s.into_split();
-        write_migration_frame(&mut w, new_cid, seq_used, &sig).await?;
+        let (r, w) = finish_failover(s, new_cid, seq_used, &sig).await?.into_split();
 
         self.tcp_rx = Some(spawn_tcp_reader(r));
         self.tcp_write = Some(w);
@@ -1554,35 +1529,15 @@ impl ClientTransport {
 
     /// Send three UDP probe datagrams while in TCP fallback mode.
     pub async fn send_probes(&mut self) -> Result<(), TransportError> {
-        let udps = match self.udp_session.as_ref() {
-            Some(v) => v.clone(),
-            None => return Ok(()),
-        };
+        let Some(udps) = self.udp_session.clone() else { return Ok(()) };
         // A 60 s TCP fallback spans more than one hop slot: never probe the
         // port cached before the block.
         let _dest = self.refresh_slot_now();
         // Probe from the primary socket that recv_once() always polls: using
         // hopper.active() may pick a different local port than the reader sees.
         for _ in 0..3 {
-            let _sock = self.hopper.load(0).ok_or(TransportError::Length)?;
-            let mut b = alloc(0);
-            let seq = {
-                let mut s = udps.lock().map_err(|_| TransportError::Lock)?;
-                let seq = s.tx_seq();
-                let mut aad = [0u8; HEADER_LEN];
-                write_header(&mut aad, UdpHeader { flags: FLAG_PROBE, conn_id: self.udp_conn_id, seq })?;
-                let _ = s.seal(&aad, &mut b)?;
-                seq
-            };
-            let off = HEADROOM - HEADER_LEN;
-            if let Some(h) = b.get_mut(off..off + HEADER_LEN) {
-                write_header(h, UdpHeader { flags: FLAG_PROBE, conn_id: self.udp_conn_id, seq })?;
-            }
-            b.advance(off);
-            let hmask = header_mask(&self.hdr_key, b.get(HEADER_LEN..).unwrap_or_default());
-            if let Some(h) = b.get_mut(..HEADER_LEN) {
-                apply_mask(h, &hmask);
-            }
+            let (seq, b) = seal_udp(&udps, FLAG_PROBE, self.udp_conn_id, &[])?;
+            let b = finish_udp(b, UdpHeader { flags: FLAG_PROBE, conn_id: self.udp_conn_id, seq }, &self.hdr_key)?;
             let mut probe = b.to_vec();
             prepend_hint(&mut probe, &self.hdr_key);
             if let Err(e) = self.send_udp_rebind(&probe, self.server_udp).await {
@@ -1841,28 +1796,12 @@ impl ServerTransport {
 
     /// Accept a probe only with a valid AEAD tag and at most 4 replies / 30 s / peer.
     pub fn check_probe(&self, raw: &[u8]) -> Option<UdpHeader> {
-        let (_, _, payload, key, _) = match self.unmask_peer(raw) {
-            Some(v) => v,
-            None => {
-                return None;
-            }
-        };
+        let (_, _, payload, key, _) = self.unmask_peer(raw)?;
         let body = strip_hint(raw)?;
-        let hdr = match ServerTransport::is_probe(body, &key) {
-            Some(v) => v,
-            None => {
-                return None;
-            }
-        };
-        let shared = match self.session(hdr.conn_id) {
-            Some(v) => v,
-            None => {
-                return None;
-            }
-        };
+        let hdr = ServerTransport::is_probe(body, &key)?;
+        let shared = self.session(hdr.conn_id)?;
         let mut buf = BytesMut::from(payload);
-        let mut aad = [0u8; HEADER_LEN];
-        write_header(&mut aad, UdpHeader { flags: FLAG_PROBE, conn_id: hdr.conn_id, seq: hdr.seq }).ok()?;
+        let aad = data_aad(UdpHeader { flags: FLAG_PROBE, ..hdr });
         let ok = match shared.lock() {
             Ok(mut s) => s.open_raw(hdr.seq, &aad, &mut buf).is_ok(),
             Err(_) => false,
@@ -1888,24 +1827,8 @@ impl ServerTransport {
     /// Build a sealed Pong datagram without performing network I/O.
     pub fn build_probe_reply(&self, hdr: UdpHeader) -> Option<Vec<u8>> {
         let (shared, hdr_key) = self.peers.read().ok().and_then(|p| p.get(&hdr.conn_id).map(|v| (v.session.clone(), v.hdr_key)))?;
-        let mut b = alloc(0);
-        let pong_seq = {
-            let mut s = shared.lock().ok()?;
-            let seq = s.tx_seq();
-            let mut aad = [0u8; HEADER_LEN];
-            write_header(&mut aad, UdpHeader { flags: FLAG_PROBE, conn_id: hdr.conn_id, seq }).ok()?;
-            let _ = s.seal(&aad, &mut b).ok()?;
-            seq
-        };
-        let off = HEADROOM - HEADER_LEN;
-        if let Some(h) = b.get_mut(off..off + HEADER_LEN) {
-            write_header(h, UdpHeader { flags: FLAG_PROBE | PROBE_REPLY, conn_id: hdr.conn_id, seq: pong_seq }).ok()?;
-        }
-        b.advance(off);
-        let hmask = header_mask(&hdr_key, b.get(HEADER_LEN..).unwrap_or_default());
-        if let Some(h) = b.get_mut(..HEADER_LEN) {
-            apply_mask(h, &hmask);
-        }
+        let (seq, b) = seal_udp(&shared, FLAG_PROBE, hdr.conn_id, &[]).ok()?;
+        let b = finish_udp(b, UdpHeader { flags: FLAG_PROBE | PROBE_REPLY, conn_id: hdr.conn_id, seq }, &hdr_key).ok()?;
         let mut dg = b.to_vec();
         prepend_hint(&mut dg, &hdr_key);
         Some(dg)
@@ -2047,42 +1970,22 @@ impl ServerTransport {
             let peer = peers.get(&conn_id).ok_or(TransportError::Length)?;
             (peer.addr, peer.session.clone(), peer.hdr_key, peer.hdr_hint)
         };
-        let mut b = alloc(plain.len());
-        if let Some(dst) = b.get_mut(HEADROOM..) {
-            dst.copy_from_slice(plain);
-        }
-        let seq = {
-            let mut s = shared.lock().map_err(|_| TransportError::Lock)?;
-            let seq = s.tx_seq();
-            let aad = data_aad(UdpHeader { flags: 0, conn_id, seq });
-            let _ = s.seal(&aad, &mut b)?;
-            let off = HEADROOM - HEADER_LEN;
-            if let Some(h) = b.get_mut(off..off + HEADER_LEN) {
-                write_header(h, UdpHeader { flags: 0, conn_id, seq })?;
-            }
-            b.advance(off);
-            seq
-        };
-        let hmask = header_mask(&hdr_key, b.get(HEADER_LEN..).unwrap_or_default());
-        if let Some(h) = b.get_mut(..HEADER_LEN) {
-            apply_mask(h, &hmask);
-        }
+        let (seq, b) = seal_udp(&shared, 0, conn_id, plain)?;
+        let b = finish_udp(b, UdpHeader { flags: 0, conn_id, seq }, &hdr_key)?;
         let mut data_dg = Vec::with_capacity(KEY_HINT_LEN + b.len());
         data_dg.extend_from_slice(&hdr_hint);
         data_dg.extend_from_slice(b.as_ref());
         let data = (self.socket.clone(), data_dg, addr);
 
-        let mut peers = self.peers.write().map_err(|_| TransportError::Lock)?;
-        let peer = match peers.get_mut(&conn_id) {
-            Some(v) => v,
-            None => return Err(TransportError::Length),
-        };
-        let raw = match peer.fec_enc.push(seq, b.get(HEADER_LEN..).unwrap_or_default()) {
-            Some(v) => v,
-            None => return Ok((data, None)),
+        // Snapshot FEC keys and release the peer write lock before AEAD.
+        let (raw, cipher, salt) = {
+            let mut peers = self.peers.write().map_err(|_| TransportError::Lock)?;
+            let peer = peers.get_mut(&conn_id).ok_or(TransportError::Length)?;
+            let Some(raw) = peer.fec_enc.push(seq, b.get(HEADER_LEN..).unwrap_or_default()) else { return Ok((data, None)) };
+            (raw, peer.fec_cipher_tx.clone(), peer.fec_salt_tx)
         };
         let base = parse_header(&raw).map(|h| h.seq).ok_or(TransportError::Length)?;
-        let sealed = seal_fec_dg(&peer.fec_cipher_tx, &peer.fec_salt_tx, &hdr_key, conn_id, base, &raw)?;
+        let sealed = seal_fec_dg(&cipher, &salt, &hdr_key, conn_id, base, &raw)?;
         Ok((data, Some((self.socket.clone(), sealed, addr))))
     }
 
@@ -2118,18 +2021,42 @@ mod tests {
     use kestrel_crypto::{HandshakeInput, KemKeySet, KemKeypair, REKEY_THRESHOLD, client_finish, rekey_input, rekey_seed, server_accept, server_offer};
 
     const TEST_PSK: [u8; 32] = [5u8; 32];
+    const BIND: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0));
 
     fn pair() -> (Session, Session, Vec<u8>) {
         let kp = KemKeypair::generate();
         let ek = kp.ek.clone();
         let offer = kestrel_crypto::client_offer(&kp.ek).unwrap_or_else(|_| panic!("offer"));
-        let acc = server_accept(server_offer(), &KemKeySet::new(kp), HandshakeInput { ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct, client_hello: &[], server_hello: &[], now: 0 })
-            .unwrap_or_else(|_| panic!("accept"));
+        let acc = ok(server_accept(server_offer(), &KemKeySet::new(kp), HandshakeInput { ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct, client_hello: &[], server_hello: &[], now: 0 }));
         let c = client_finish(offer, &acc.x_pk, &[], &[]).unwrap_or_else(|_| panic!("finish"));
         (c, acc.session, ek)
     }
     fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
         r.unwrap_or_else(|e| panic!("{e:?}"))
+    }
+
+    fn transports(cid: u64) -> (ClientTransport, ServerTransport) {
+        let (client, server, _) = pair();
+        let srv = server_peer(cid, server);
+        let dest = ok(srv.socket().local_addr());
+        let c = ok(ClientTransport::new(BIND, dest, dest, cid, client, None));
+        ok(srv.peers.write()).get_mut(&cid).expect("peer").addr = ([127, 0, 0, 1], c.probe_source_port()).into();
+        (c, srv)
+    }
+
+    fn server_peer(cid: u64, session: Session) -> ServerTransport {
+        let srv = ok(ServerTransport::new(BIND));
+        ok(srv.register(cid, ok(srv.socket().local_addr()), session));
+        srv
+    }
+
+    fn packet(session: &mut Session, flags: u8, cid: u64, plain: &[u8]) -> Vec<u8> {
+        let key = header_key(session.master_secret());
+        let hdr = UdpHeader { flags, conn_id: cid, seq: session.tx_seq() };
+        let (_, b) = ok(seal_payload(session, &data_aad(hdr), plain));
+        let mut wire = ok(finish_udp(b, hdr, &key)).to_vec();
+        prepend_hint(&mut wire, &key);
+        wire
     }
 
     async fn fallback_client(cid: u64) -> (ClientTransport, TcpStream) {
@@ -2144,19 +2071,19 @@ mod tests {
         (c, peer)
     }
 
+    async fn datagram(srv: &ServerTransport) -> (Vec<u8>, SocketAddr) {
+        let mut raw = BytesMut::new();
+        let (_, from) = ok(ok(tokio::time::timeout(Duration::from_secs(2), srv.recv_from(&mut raw)).await));
+        (raw.to_vec(), from)
+    }
+
     #[tokio::test]
     async fn active_udp_second_send_is_prompt() {
-        let (client_s, server_s, _) = pair();
-        let bind = SocketAddr::from(([127, 0, 0, 1], 0));
-        let srv = ok(ServerTransport::new(bind));
-        let dest = ok(srv.socket().local_addr());
-        ok(srv.register(7, dest, server_s));
-        let mut c = ok(ClientTransport::new(bind, dest, dest, 7, client_s, None));
+        let (mut c, srv) = transports(7);
         ok(c.send(b"first").await);
         ok(ok(tokio::time::timeout(Duration::from_millis(500), c.send(b"second")).await));
-        let mut raw = BytesMut::new();
         for expected in [b"first".as_slice(), b"second"] {
-            let (_, from) = ok(ok(tokio::time::timeout(Duration::from_millis(500), srv.recv_from(&mut raw)).await));
+            let (raw, from) = datagram(&srv).await;
             assert_eq!(ok(srv.handle_datagram(&raw, from))[0].2, expected);
         }
     }
@@ -2164,8 +2091,7 @@ mod tests {
     #[tokio::test]
     async fn production_probe_reply_includes_key_hint() {
         let (mut client_s, server_s, _) = pair();
-        let srv = ok(ServerTransport::new(SocketAddr::from(([127, 0, 0, 1], 0))));
-        ok(srv.register(7, ok(srv.socket().local_addr()), server_s));
+        let srv = server_peer(7, server_s);
         let reply = srv.build_probe_reply(UdpHeader { flags: FLAG_PROBE, conn_id: 7, seq: 0 }).expect("Pong");
         assert_eq!(reply.get(..KEY_HINT_LEN), Some(key_hint(&header_key(client_s.master_secret())).as_slice()));
         let (h, p) = unmask_header(strip_hint(&reply).expect("hint"), &header_key(client_s.master_secret())).expect("Pong header");
@@ -2173,18 +2099,9 @@ mod tests {
     }
 
     async fn accept_fallback(listener: tokio::net::TcpListener, kp: KemKeypair, cid: u64) -> (TcpStream, Session) {
-        let (mut stream, _) = ok(listener.accept().await);
-        let ch = ok(read_timed(&mut stream, 5).await);
-        let body = ok(read_timed(&mut stream, u16_at(&ch, 3).expect("length") as usize).await);
-        let mut ch = ch;
-        ch.extend_from_slice(&body);
-        let info = parse_client_hello(&ch).expect("ClientHello");
-        let srv = server_offer();
-        let conf = kestrel_stealth::server_confirm(&stealth_key(&TEST_PSK), &info.session_id, &srv.x_pk);
-        let sh = kestrel_stealth::build_server_hello(&srv.x_pk, &conf, &info.session_id, &info.kem_ct);
-        let acc = ok(server_accept(srv, &KemKeySet::new(kp), HandshakeInput { ek_id: info.ek_id, client_x_pk: &info.x_pk, kem_ct: &info.kem_ct, client_hello: &ch, server_hello: &sh, now: 0 }));
-        ok(stream.write_all(&sh).await);
-        let mut session = acc.session;
+        let stealth = kestrel_stealth::StealthServer::new(KemKeySet::new(kp), StealthConfig { stealth_psk: TEST_PSK, ..Default::default() });
+        let (hs, mut stream) = ok(stealth.handle(ok(listener.accept().await).0).await);
+        let mut session = hs.expect("handshake").accepted.session;
         ok(stream.write_all(&wrap_app_data(&mock_assign(&mut session, cid))).await);
         (stream, session)
     }
@@ -2199,46 +2116,25 @@ mod tests {
     }
 
     fn mask_raw(raw: &mut Vec<u8>, key: &[u8; 32]) {
-        if raw.len() < HEADER_LEN {
-            return;
-        }
-        let m = header_mask(key, raw.get(HEADER_LEN..).unwrap_or_default());
-        if let Some(h) = raw.get_mut(..HEADER_LEN) {
-            apply_mask(h, &m);
-        }
+        ok(mask_datagram(raw, key));
         prepend_hint(raw, key);
     }
 
     fn mock_assign(session: &mut Session, cid: u64) -> Vec<u8> {
         let mut b = alloc(20);
-        if let Some(p) = b.get_mut(HEADROOM..) {
-            if let Some(v) = p.get_mut(..4) {
-                v.copy_from_slice(&[10u8, 0, 0, 9]);
-            }
-            if let Some(v) = p.get_mut(4..20) {
-                v.copy_from_slice(&[0xfd, 0, 0x6b, 0x65, 0x73, 0x74, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
-            }
-        }
-        let _ = session.seal(&cid.to_be_bytes(), &mut b);
+        b[HEADROOM..HEADROOM + 4].copy_from_slice(&[10u8, 0, 0, 9]);
+        b[HEADROOM + 4..].copy_from_slice(&[0xfd, 0, 0x6b, 0x65, 0x73, 0x74, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
+        ok(session.seal(&cid.to_be_bytes(), &mut b));
         let ct = b.get(HEADROOM..).unwrap_or_default();
-        let mut out = vec![ASSIGN_MAGIC];
-        out.extend_from_slice(&cid.to_be_bytes());
-        out.extend_from_slice(&(ct.len() as u16).to_be_bytes());
-        out.extend_from_slice(ct);
-        out
+        [vec![ASSIGN_MAGIC], cid.to_be_bytes().to_vec(), (ct.len() as u16).to_be_bytes().to_vec(), ct.to_vec()].concat()
     }
 
     async fn fec_recovery_with_reordering(uplink: bool) {
-        let bind = SocketAddr::from(([127, 0, 0, 1], 0));
         for lost in 0..=FEC_GROUP {
             for parity_first in [false, true] {
-                let (client_s, server_s, _) = pair();
-                let key = header_key(client_s.master_secret());
-                let srv = ok(ServerTransport::new(bind));
-                let dest = ok(srv.socket().local_addr());
-                let mut c = ok(ClientTransport::new(bind, dest, dest, 7, client_s, None));
+                let (mut c, srv) = transports(7);
+                let key = c.hdr_key;
                 let from = ok(c.hopper.load(0).expect("primary").local_addr());
-                ok(srv.register(7, from, server_s));
                 let expected: Vec<Vec<u8>> = (0..FEC_GROUP).map(|i| vec![i as u8 + 1; 64 + i]).collect();
                 let mut wire = Vec::new();
                 for plain in &expected {
@@ -2251,10 +2147,8 @@ mod tests {
                     }
                 }
                 if uplink {
-                    let mut raw = BytesMut::new();
                     for _ in 0..=FEC_GROUP {
-                        ok(ok(tokio::time::timeout(Duration::from_secs(1), srv.recv_from(&mut raw)).await));
-                        wire.push(raw.to_vec());
+                        wire.push(datagram(&srv).await.0);
                     }
                 }
                 wire.sort_by_key(|dg| {
@@ -2304,14 +2198,11 @@ mod tests {
 
     #[tokio::test]
     async fn failover_not_triggered_by_fec_recoverable_loss() {
-        let bind = SocketAddr::from(([127, 0, 0, 1], 0));
-        let listener = ok(tokio::net::TcpListener::bind(bind).await);
-        let (client, server, ek) = pair();
-        let srv = ok(ServerTransport::new(bind));
-        let dest = ok(srv.socket().local_addr());
-        let mut c = ok(ClientTransport::new(bind, dest, ok(listener.local_addr()), 7, client, None));
+        let listener = ok(tokio::net::TcpListener::bind(BIND).await);
+        let (mut c, srv) = transports(7);
+        c.server_tcp = ok(listener.local_addr());
+        let ek = KemKeypair::generate().ek;
         let from = SocketAddr::from(([127, 0, 0, 1], c.probe_source_port()));
-        ok(srv.register(7, from, server));
         let cfg = StealthConfig { stealth_psk: TEST_PSK, ..Default::default() };
         for _ in 0..2 {
             let mut parity = None;
@@ -2344,29 +2235,19 @@ mod tests {
 
     #[tokio::test]
     async fn port_hopping_and_roaming() {
-        let (client_s, server_s, _) = pair();
-        let srv = ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())).unwrap_or_else(|_| panic!("bind"));
-        let sid = ok(srv.socket.local_addr());
         let cid: u64 = 0x1122334455667788;
-        let _ = srv.register(cid, sid, server_s);
-        let client = ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), sid, sid, cid, client_s, None).unwrap_or_else(|_| panic!("client"));
-        let p0 = client.active_port();
-        let mut c = client;
+        let (mut c, srv) = transports(cid);
+        let p0 = c.active_port();
         assert!(c.maybe_hop(Duration::from_millis(400)));
-        let p1 = c.active_port();
-        assert_ne!(p0, p1);
+        assert_ne!(p0, c.active_port());
         ok(c.send(b"roam").await);
         ok(c.send(b"roam2").await);
-        let mut b = BytesMut::with_capacity(2048);
-        let (n, _) = ok(srv.recv_from(&mut b).await);
-        let raw = b.get(..n).unwrap_or_default().to_vec();
-        let (n, from) = ok(srv.recv_from(&mut b).await);
-        let raw2 = b.get(..n).unwrap_or_default().to_vec();
+        let (raw, _) = datagram(&srv).await;
+        let (raw2, from) = datagram(&srv).await;
         let primary = c.hopper.load(0).and_then(|s| s.local_addr().ok()).expect("primary");
         assert_eq!(from.port(), primary.port());
-        let server = srv;
-        let _ = ok(server.handle_datagram(&raw, from));
-        let out = ok(server.handle_datagram(&raw2, from));
+        let _ = ok(srv.handle_datagram(&raw, from));
+        let out = ok(srv.handle_datagram(&raw2, from));
         let (id, addr, p) = out.into_iter().next().expect("no decrypt");
         assert_eq!(id, cid);
         assert_eq!(addr.port(), primary.port());
@@ -2377,42 +2258,28 @@ mod tests {
     async fn fec_decoders_are_isolated_per_peer() {
         let (_, a_srv, _) = pair();
         let (_, b_srv, _) = pair();
-        let srv = ok(ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())));
-        let _ = srv.register(1, srv.socket().local_addr().unwrap_or_else(|_| unreachable!()), a_srv);
-        let _ = srv.register(2, srv.socket().local_addr().unwrap_or_else(|_| unreachable!()), b_srv);
-        if let Ok(mut peers) = srv.peers.write() {
-            if let Some(a) = peers.get_mut(&1) {
-                let _ = a.fec.on_fec(0, [8u16; FEC_GROUP], &[1u8; 8]);
-            }
-            if let Some(b) = peers.get_mut(&2) {
-                let _ = b.fec.on_fec(0, [8u16; FEC_GROUP], &[2u8; 8]);
-            }
-            assert_eq!(peers.get(&1).map(|v| v.fec.fec.get(&0)), Some(Some(&vec![1u8; 8])));
-            assert_eq!(peers.get(&2).map(|v| v.fec.fec.get(&0)), Some(Some(&vec![2u8; 8])));
+        let srv = server_peer(1, a_srv);
+        ok(srv.register(2, ok(srv.socket().local_addr()), b_srv));
+        let mut peers = ok(srv.peers.write());
+        for id in [1, 2] {
+            let _ = peers.get_mut(&id).expect("peer").fec.on_fec(0, [8u16; FEC_GROUP], &[id as u8; 8]);
+            assert_eq!(peers.get(&id).map(|v| v.fec.fec.get(&0)), Some(Some(&vec![id as u8; 8])));
         }
     }
 
     #[tokio::test]
     async fn recv_once_is_bounded_and_delivers() {
-        let (client_s, server_s, _) = pair();
         let cid = 0x77u64;
-        let srv = ok(ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())));
-        let dest = ok(srv.socket().local_addr());
-        let mut c = ok(ClientTransport::new(SocketAddr::from(([127, 0, 0, 1], 0)), dest, dest, cid, client_s, None));
-        let c_addr = c.hopper.active().and_then(|s| s.local_addr().ok()).expect("local addr");
-        let _ = srv.register(cid, c_addr, server_s);
+        let (mut c, srv) = transports(cid);
         assert!(c.recv_once().await.is_none());
         ok(srv.send(cid, b"once!").await);
-        let got = ok(c.recv_once().await.expect("no datagram"));
-        assert_eq!(got, RecvEvent::Data(b"once!".to_vec()));
+        assert_eq!(ok(c.recv_once().await.expect("no datagram")), RecvEvent::Data(b"once!".to_vec()));
     }
 
     #[test]
     fn quality_monitor_reset_clears_window() {
         let mut q = QualityMonitor::default();
-        for _ in 0..10 {
-            q.on_sent();
-        }
+        (0..10).for_each(|_| q.on_sent());
         assert!(!q.degraded());
         q.waiting = Some(Instant::now() - Duration::from_secs(3));
         q.last_rx = Instant::now() - Duration::from_secs(3);
@@ -2424,30 +2291,11 @@ mod tests {
     #[tokio::test]
     async fn valid_probe_touches_peer_last_seen() {
         let (mut client_s, server_s, _) = pair();
-        let srv = ok(ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())));
         let cid = 0x1234u64;
-        let _ = srv.register(cid, "127.0.0.1:1".parse().unwrap_or_else(|_| unreachable!()), server_s);
-        let hkey = ok(srv.peers.read()).get(&cid).map(|v| v.hdr_key).unwrap_or([0; 32]);
-        if let Some(p) = ok(srv.peers.write()).get_mut(&cid) {
-            p.last_seen = Instant::now() - Duration::from_secs(200);
-        }
+        let srv = server_peer(cid, server_s);
+        ok(srv.peers.write()).get_mut(&cid).expect("peer").last_seen = Instant::now() - Duration::from_secs(200);
         assert!(srv.inactive_since(Duration::from_secs(180)).contains(&cid));
-        let seq = client_s.tx_seq();
-        let mut aad = [0u8; HEADER_LEN];
-        ok(write_header(&mut aad, UdpHeader { flags: FLAG_PROBE, conn_id: cid, seq }));
-        let mut b = alloc(0);
-        ok(client_s.seal(&aad, &mut b));
-        let off = HEADROOM - HEADER_LEN;
-        if let Some(h) = b.get_mut(off..off + HEADER_LEN) {
-            ok(write_header(h, UdpHeader { flags: FLAG_PROBE, conn_id: cid, seq }));
-        }
-        b.advance(off);
-        let m = header_mask(&hkey, b.get(HEADER_LEN..).unwrap_or_default());
-        if let Some(h) = b.get_mut(..HEADER_LEN) {
-            apply_mask(h, &m);
-        }
-        let mut probe = b.to_vec();
-        prepend_hint(&mut probe, &hkey);
+        let probe = packet(&mut client_s, FLAG_PROBE, cid, &[]);
         assert!(srv.check_probe(&probe).is_some());
         assert!(!srv.inactive_since(Duration::from_secs(180)).contains(&cid));
     }
@@ -2458,9 +2306,74 @@ mod tests {
         for i in 0..600u64 {
             let _ = dec.on_data(i * FEC_GROUP as u64, b"x");
         }
-        assert!(dec.len() <= 512);
+        assert!(dec.len() <= MAX_FEC_GROUPS);
         dec.completed.insert(7);
         assert!(dec.on_fec(7, [8u16; FEC_GROUP], &[0u8; 8]).is_none());
+    }
+
+    #[test]
+    fn fec_byte_quota_evicts_and_releases_buffers() {
+        let mut d = FecDecoder::default();
+        for seq in 0..(MAX_FEC_GROUPS * FEC_GROUP) as u64 {
+            assert!(d.on_data(seq, &[1; 2048]).is_none());
+            assert!(d.buffered_bytes() <= MAX_FEC_BYTES_PER_PEER);
+        }
+        assert_eq!(d.buffered_bytes(), MAX_FEC_BYTES_PER_PEER);
+        assert!(d.on_fec(8, [2048; FEC_GROUP], &[1; 2048]).is_none());
+        assert!(!d.data.contains_key(&0), "oldest group retained above quota");
+        assert!(d.data.contains_key(&8));
+        assert!(d.buffered_bytes() <= MAX_FEC_BYTES_PER_PEER);
+        let before = d.buffered_bytes();
+        d.on_data(8, &[1; 2048]);
+        assert_eq!(d.buffered_bytes(), before, "duplicate counted twice");
+        d.confirm(8);
+        assert_eq!(d.buffered_bytes(), before - 9 * 2048);
+        d.prune(u64::MAX);
+        assert_eq!(d.buffered_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn socket_pool_rejects_port_overflow() {
+        for (port, count) in [(65535, 2), (65534, 3), (65535, 65537), (0, 0)] {
+            assert!(matches!(PortHopper::new(([127, 0, 0, 1], port).into(), count), Err(TransportError::Length)));
+        }
+        let pool = ok(PortHopper::new(BIND, 4));
+        let ports: HashSet<_> = (0..4).map(|i| ok(pool.load(i).expect("socket").local_addr()).port()).collect();
+        assert_eq!(ports.len(), 4);
+        assert!(!ports.contains(&0));
+    }
+
+    #[tokio::test]
+    async fn tcp_reader_rejects_oversized_record_before_body() {
+        for len in [16384u16, 16385, 65535] {
+            let (c, mut s) = fallback_client(7).await;
+            ok(s.write_all(&[&[0x17, 3, 3], len.to_be_bytes().as_slice()].concat()).await);
+            let mut rx = c.tcp_rx.expect("reader");
+            let result = tokio::time::timeout(Duration::from_millis(50), rx.recv()).await;
+            if len > 16384 {
+                assert!(ok(result).is_none(), "oversized header waited for body");
+            } else {
+                assert!(result.is_err(), "legal maximum rejected");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failover_write_error_timeout_and_cancellation_close_stream() {
+        for cancel in [false, true] {
+            let (writer, mut reader) = tokio::io::duplex(1);
+            let write = finish_failover(writer, 7, 0, b"migration");
+            if cancel {
+                assert!(tokio::time::timeout(Duration::from_secs(1), write).await.is_err());
+            } else {
+                assert!(matches!(write.await, Err(TransportError::Timeout)));
+            }
+            let mut partial = Vec::new();
+            assert_eq!(ok(reader.read_to_end(&mut partial).await), 1, "partial stream remained open");
+        }
+        let (writer, reader) = tokio::io::duplex(1);
+        drop(reader);
+        assert!(matches!(finish_failover(writer, 7, 0, b"migration").await, Err(TransportError::Io(_))));
     }
 
     #[tokio::test]
@@ -2488,10 +2401,8 @@ mod tests {
 
         ok(c.send_probes().await);
         assert_eq!(c.server_udp.port(), port);
-        let mut buf = BytesMut::with_capacity(2048);
-        let (n, from) = ok(srv.recv_from(&mut buf).await);
+        let (raw, from) = datagram(&srv).await;
         assert_eq!(from.port(), probe_src.port());
-        let raw = buf.get(..n).map(|v| v.to_vec()).expect("short");
         let hdr = srv.check_probe(&raw).expect("probe rejected");
         ok(srv.reply_probe(hdr, from).await);
         for _ in 0..8 {
@@ -2505,31 +2416,28 @@ mod tests {
 
     #[test]
     fn quality_detects_degradation() {
-        let mut q = QualityMonitor::default();
-        for _ in 0..32 {
-            q.on_sent();
+        type Step = (fn(&mut QualityMonitor), bool);
+        let window: fn(&mut QualityMonitor) = |q| q.window = Instant::now() - Duration::from_secs(2);
+        let scenarios: &[&[Step]] = &[
+            &[(|q| (0..32).for_each(|_| q.on_sent()), false), (QualityMonitor::on_recv, false), (window, true), (QualityMonitor::on_sent, true)],
+            &[
+                (QualityMonitor::reset, false),
+                (|q| q.last_rx = Instant::now() - Duration::from_secs(5), false),
+                (QualityMonitor::on_sent, false),
+                (|q| (q.waiting, q.last_rx) = (Some(Instant::now() - Duration::from_secs(3)), Instant::now() - Duration::from_secs(3)), true),
+                (|q| (1..FEC_GROUP).for_each(|_| q.on_sent()), true),
+                (window, true),
+                (QualityMonitor::on_sent, true),
+            ],
+            &[(QualityMonitor::reset, false), (QualityMonitor::note_blocked, true)],
+        ];
+        for steps in scenarios {
+            let mut q = QualityMonitor::default();
+            for (step, want) in *steps {
+                step(&mut q);
+                assert_eq!(q.degraded(), *want, "quality transition");
+            }
         }
-        q.on_recv();
-        assert!(!q.degraded());
-        q.window = Instant::now() - Duration::from_secs(2);
-        assert!(q.degraded());
-        q.on_sent();
-        assert!(q.degraded(), "rollover must retain the completed loss window");
-        q.reset();
-        q.last_rx = Instant::now() - Duration::from_secs(5);
-        q.on_sent();
-        assert!(!q.degraded(), "idle before the first send is not a blackhole");
-        q.waiting = Some(Instant::now() - Duration::from_secs(3));
-        q.last_rx = Instant::now() - Duration::from_secs(3);
-        for _ in 1..FEC_GROUP {
-            q.on_sent();
-        }
-        q.window = Instant::now() - Duration::from_secs(2);
-        q.on_sent();
-        assert!(q.degraded(), "continuous sends must not hide a blackhole");
-        q.reset();
-        q.note_blocked();
-        assert!(q.degraded(), "local blocking must trigger immediately");
     }
 
     #[tokio::test]
@@ -2552,12 +2460,8 @@ mod tests {
             let mut plain = BytesMut::from(fr.ciphertext.as_slice());
             ok(sess.open_raw(fr.seq, &fr.seq.to_be_bytes(), &mut plain));
             let up: Vec<u8> = plain.iter().map(|b| b.to_ascii_uppercase()).collect();
-            let mut out = alloc(up.len());
-            if let Some(p) = out.get_mut(HEADROOM..) {
-                p.copy_from_slice(&up);
-            }
-            let out_seq = sess.tx_seq();
-            let seq = ok(sess.seal(&out_seq.to_be_bytes(), &mut out));
+            let aad = sess.tx_seq().to_be_bytes();
+            let (seq, out) = ok(seal_payload(&mut sess, &aad, &up));
             let ct = out.get(HEADROOM..).unwrap_or_default();
             ok(write_tcp_frame(&mut w, cid, seq, ct).await);
         });
@@ -2569,8 +2473,7 @@ mod tests {
         assert!(ok(c.maybe_failover(&ek, &cfg).await));
         assert!(c.on_tcp());
         ok(c.send(b"hello").await);
-        let got = ok(c.recv().await);
-        assert_eq!(got, b"HELLO");
+        assert_eq!(ok(c.recv().await), b"HELLO");
         ok(server.await);
     }
 
@@ -2581,17 +2484,12 @@ mod tests {
         let packets: Vec<Vec<u8>> = (0..8u64).map(|i| vec![i as u8 + 1; 64]).collect();
         let mut fec = None;
         for (i, p) in packets.iter().enumerate() {
-            if let Some(f) = enc.push(i as u64, p) {
-                fec = Some(f);
-            }
+            fec = enc.push(i as u64, p).or(fec);
         }
         let f = fec.expect("no fec");
         let h = parse_header(&f).expect("fec header");
         let body = f.get(HEADER_LEN..).unwrap_or_default();
-        let mut lens = [0u16; FEC_GROUP];
-        for (i, l) in lens.iter_mut().enumerate() {
-            *l = u16_at(body, i * 2).unwrap_or(0);
-        }
+        let lens = ok(parse_lens(body, 0));
         let xor = body.get(16..).unwrap_or_default();
         // Reorder: deliver 6,2,0,4,7, then FEC, then 3; index 1 and 5 are lost.
         for i in [6usize, 2, 0, 4, 7] {
@@ -2606,25 +2504,18 @@ mod tests {
         for i in [6usize, 2, 0, 4, 7, 3, 1] {
             let _ = dec2.on_data(i as u64, packets.get(i).unwrap_or(&vec![]));
         }
-        let rec = dec2.on_fec(h.seq, lens, xor);
-        let (seq, p) = rec.expect("single-loss recovery failed");
+        let (seq, p) = dec2.on_fec(h.seq, lens, xor).expect("single-loss recovery failed");
         assert_eq!(seq, 5);
         assert_eq!(p, *packets.get(5).unwrap_or(&vec![]));
     }
 
     #[tokio::test]
     async fn replayed_packet_cannot_hijack_address() {
-        let (client_s, server_s, _) = pair();
-        let srv = ok(ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())));
-        let srv_addr = ok(srv.socket().local_addr());
         let cid = 0xC1C2C3C4C5C6C7C8u64;
-        let _ = srv.register(cid, srv_addr, server_s);
-        let hkey = header_key(client_s.master_secret());
-        let mut c = ok(ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), srv_addr, srv_addr, cid, client_s, None));
+        let (mut c, srv) = transports(cid);
+        let hkey = c.hdr_key;
         ok(c.send(b"legit").await);
-        let mut buf = BytesMut::with_capacity(2048);
-        let (n, from) = ok(srv.recv_from(&mut buf).await);
-        let raw = buf.get(..n).map(|v| v.to_vec()).expect("short");
+        let (raw, from) = datagram(&srv).await;
         assert_eq!(ok(srv.handle_datagram(&raw, from)).len(), 1);
         let fake: SocketAddr = "127.0.0.1:54321".parse().unwrap_or_else(|_| unreachable!());
         let before = srv.addr_of(cid);
@@ -2637,11 +2528,9 @@ mod tests {
     #[tokio::test]
     async fn spoofed_probe_without_valid_tag_is_not_answered() {
         let (_client_s, server_s, _) = pair();
-        let srv = ok(ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())));
-        let addr = ok(srv.socket.local_addr());
         let cid = 0x5151u64;
         let hkey = header_key(server_s.master_secret());
-        let _ = srv.register(cid, addr, server_s);
+        let srv = server_peer(cid, server_s);
         let mut raw = vec![0u8; HEADER_LEN + 16];
         ok(write_header(&mut raw, UdpHeader { flags: FLAG_PROBE, conn_id: cid, seq: u64::MAX }));
         mask_raw(&mut raw, &hkey);
@@ -2651,49 +2540,22 @@ mod tests {
 
     #[tokio::test]
     async fn nat_rewritten_source_is_accepted_and_addr_updated_after_open() {
-        let (client_s, server_s, _) = pair();
-        let srv = ok(ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())));
-        let srv_addr = ok(srv.socket().local_addr());
         let cid = 0x1234567887654321u64;
+        let (c, srv) = transports(cid);
+        let srv_addr = ok(srv.socket().local_addr());
         let stale: SocketAddr = "127.0.0.1:40000".parse().unwrap_or_else(|_| unreachable!());
-        let _ = srv.register(cid, stale, server_s);
-        let hkey = header_key(client_s.master_secret());
-        let c = ok(ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), srv_addr, srv_addr, cid, client_s, None));
-
-        let seq = ok(c.session.lock()).tx_seq();
+        ok(srv.peers.write()).get_mut(&cid).expect("peer").addr = stale;
         let nat_sock = ok(UdpSocket::bind("127.0.0.1:0").await);
-        let mut buf = BytesMut::with_capacity(2048);
-        let mut out = None;
-        for (i, sq) in [seq, seq + 1].into_iter().enumerate() {
-            let mut b = alloc(4);
-            if let Some(p) = b.get_mut(HEADROOM..) {
-                p.copy_from_slice(b"nat!");
-            }
-            {
-                let mut sess = ok(c.session.lock());
-                ok(sess.seal(&data_aad(UdpHeader { flags: 0, conn_id: cid, seq: sq }), &mut b));
-            }
-            let off = HEADROOM - HEADER_LEN;
-            if let Some(h) = b.get_mut(off..off + HEADER_LEN) {
-                let _ = write_header(h, UdpHeader { flags: 0, conn_id: cid, seq: sq });
-            }
-            b.advance(off);
-            let mut wire = b.to_vec();
-            mask_raw(&mut wire, &hkey);
+        for first in [true, false] {
+            let wire = packet(&mut c.session.lock().expect("session"), 0, cid, b"nat!");
             ok(nat_sock.send_to(&wire, srv_addr).await);
-            let (n, from) = ok(srv.recv_from(&mut buf).await);
-            let raw = buf.get(..n).map(|v| v.to_vec()).expect("short");
-            let r = ok(srv.handle_datagram(&raw, from));
-            if i == 1 {
-                out = Some((r, from));
-            }
+            let (raw, from) = datagram(&srv).await;
+            let (id, addr, plain) = ok(srv.handle_datagram(&raw, from)).into_iter().next().expect("NAT packet rejected");
+            assert_eq!(id, cid);
+            assert_eq!(plain, b"nat!");
+            assert_eq!(addr, if first { stale } else { from }); // two authenticated packets confirm roaming
+            assert_ne!(from, stale);
         }
-        let (out, from) = out.expect("two packets");
-        let (id, addr, plain) = out.into_iter().next().expect("NAT packet rejected");
-        assert_eq!(id, cid);
-        assert_eq!(plain, b"nat!");
-        assert_eq!(addr, from); // roaming updated only after successful open
-        assert_ne!(addr, stale);
     }
 
     #[test]
@@ -2704,15 +2566,14 @@ mod tests {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
-            let n = (state as usize) % 2048;
-            let mut v = vec![0u8; n];
+            let mut v = vec![0u8; (state as usize) % 2048];
             for b in v.iter_mut() {
                 state ^= state << 13;
                 state ^= state >> 7;
                 state ^= state << 17;
                 *b = state as u8;
             }
-            let h = parse_header(&v);
+            let _ = parse_header(&v);
             let _ = ServerTransport::is_probe(&v, &[0u8; 32]);
             let _ = dec.on_data(i, &v);
             let mut lens = [0u16; FEC_GROUP];
@@ -2725,31 +2586,25 @@ mod tests {
             if i % 512 == 0 {
                 dec.prune(i.saturating_sub(512));
             }
-            let _ = h;
         }
     }
 
     #[tokio::test]
     async fn two_clients_isolation_and_full_failback() {
-        let (a_s, a_srv_s, _) = pair();
         let (b_s, b_srv_s, _) = pair();
         let ca = 0xA000000000000001u64;
         let cb = 0xB000000000000002u64;
-        let srv = ok(ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())));
+        let (mut a, srv) = transports(ca);
         let srv_addr = ok(srv.socket.local_addr());
-        let _ = srv.register(ca, srv_addr, a_srv_s);
-        let _ = srv.register(cb, srv_addr, b_srv_s);
+        ok(srv.register(cb, srv_addr, b_srv_s));
         let srv = Arc::new(tokio::sync::Mutex::new(srv));
-        let mut a = ok(ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), srv_addr, srv_addr, ca, a_s, None));
-        let mut b = ok(ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), srv_addr, srv_addr, cb, b_s, None));
+        let mut b = ok(ClientTransport::new(BIND, srv_addr, srv_addr, cb, b_s, None));
         ok(a.send(b"alpha").await);
         ok(b.send(b"beta").await);
         let mut seen = Vec::new();
         for _ in 0..2 {
-            let mut buf = BytesMut::with_capacity(2048);
             let g = srv.lock().await;
-            let (n, from) = ok(g.recv_from(&mut buf).await);
-            let raw = buf.get(..n).expect("short datagram").to_vec();
+            let (raw, from) = datagram(&g).await;
             for out in ok(g.handle_datagram(&raw, from)) {
                 seen.push(out.2);
             }
@@ -2776,16 +2631,11 @@ mod tests {
         // UDP probe responder on the server side.
         let srv_probe = srv.clone();
         tokio::spawn(async move {
-            let mut answered = 0u32;
-            while answered < 3 {
-                let mut buf = BytesMut::with_capacity(2048);
+            for _ in 0..3 {
                 let g = srv_probe.lock().await;
-                if let Ok((n, from)) = g.recv_from(&mut buf).await
-                    && let Some(h) = g.check_probe(buf.get(..n).unwrap_or_default())
-                {
-                    let _ = g.reply_probe(h, from).await;
-                    answered += 1;
-                }
+                let (raw, from) = datagram(&g).await;
+                let h = g.check_probe(&raw).expect("probe");
+                ok(g.reply_probe(h, from).await);
             }
         });
 
@@ -2795,10 +2645,8 @@ mod tests {
         assert!(!a.on_tcp());
 
         ok(a.send(b"after").await);
-        let mut buf = BytesMut::with_capacity(2048);
         let g = srv.lock().await;
-        let (n, from) = ok(ok(tokio::time::timeout(Duration::from_secs(2), g.recv_from(&mut buf)).await));
-        let raw = buf.get(..n).map(|v| v.to_vec()).expect("short");
+        let (raw, from) = datagram(&g).await;
         for out in ok(g.handle_datagram(&raw, from)) {
             assert_eq!(out.2, b"after");
         }
@@ -2808,37 +2656,24 @@ mod tests {
     fn handshake_session_direction_roundtrip() {
         let (mut client_s, mut server_s, _) = pair();
         let plain = [0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 1, 10, 0, 0, 2, 10, 0, 0, 1, 0, 0];
-        let seq = server_s.tx_seq();
-        let aad = data_aad(UdpHeader { flags: 0, conn_id: 42, seq });
-        let mut b = alloc(plain.len());
-        if let Some(p) = b.get_mut(HEADROOM..) {
-            p.copy_from_slice(&plain);
-        }
-        let _ = server_s.seal(&aad, &mut b);
-        let ct = b.get(HEADROOM..).unwrap_or_default().to_vec();
-        let mut buf = BytesMut::from(ct.as_slice());
+        let aad = data_aad(UdpHeader { flags: 0, conn_id: 42, seq: server_s.tx_seq() });
+        let (seq, b) = ok(seal_payload(&mut server_s, &aad, &plain));
+        let mut buf = BytesMut::from(&b[HEADROOM..]);
         ok(client_s.open_raw(seq, &aad, &mut buf));
         assert_eq!(buf.as_ref(), &plain);
     }
 
     #[tokio::test]
     async fn process_payload_returns_decrypted_ipv4() {
-        let (client_s, server_s, _) = pair();
         let cid = 42u64;
-        let srv = ok(ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())));
-        let sink = ok(std::net::UdpSocket::bind("127.0.0.1:0"));
-        let sink_addr = ok(sink.local_addr());
-        let _ = sink.set_nonblocking(true);
-        let _ = srv.register(cid, sink_addr, server_s);
-        let hkey = header_key(client_s.master_secret());
-        let mut c = ok(ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), sink_addr, sink_addr, cid, client_s, None));
+        let (mut c, srv) = transports(cid);
+        let sink = c.hopper.load(0).expect("primary");
         let payload = [0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 1, 10, 0, 0, 2, 10, 0, 0, 1, 0, 0];
         ok(srv.send(cid, &payload).await);
         let mut raw = [0u8; 2048];
-        let (n, _) = ok(sink.recv_from(&mut raw));
-        let (hdr, p) = unmask_header(strip_hint(&raw[..n]).unwrap_or_default(), &hkey).expect("bad header");
-        let out = ok(c.process_payload(hdr, p, false).await);
-        let out = out.expect("no plaintext");
+        let (n, _) = ok(sink.recv_from(&mut raw).await);
+        let (hdr, p) = unmask_header(strip_hint(&raw[..n]).unwrap_or_default(), &c.hdr_key).expect("bad header");
+        let out = ok(c.process_payload(hdr, p, false).await).expect("no plaintext");
         assert_eq!(out.get(..2), Some(&[0x45, 0x00][..]));
         assert_eq!(out.as_slice(), &payload);
     }
@@ -2848,8 +2683,7 @@ mod tests {
         let (mut client, server, _ek) = pair();
         let cid = 0xABCDEFu64;
         let addr: SocketAddr = "127.0.0.1:4242".parse().unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 4242)));
-        let st = ServerTransport::new(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap_or_else(|_| panic!("server transport"));
-        let _ = st.register(cid, addr, server);
+        let st = server_peer(cid, server);
         let old_key = st.peers.read().map(|p| p.get(&cid).map(|v| v.hdr_key).unwrap_or([0; 32])).unwrap_or([0; 32]);
         client.set_tx_seq(REKEY_THRESHOLD);
         let (mut dg, input) = rekey_datagram(&mut client, cid, &old_key).unwrap_or_else(|_| panic!("rekey datagram"));
@@ -2876,16 +2710,12 @@ mod tests {
     #[test]
     fn header_mask_roundtrip() {
         let key = [7u8; 32];
-        let mut raw = Vec::new();
-        let _ = write_header(&mut [0u8; HEADER_LEN], UdpHeader { flags: 0, conn_id: 42, seq: 9 });
-        let mut hdr = [0u8; HEADER_LEN];
-        let _ = write_header(&mut hdr, UdpHeader { flags: 0, conn_id: 42, seq: 9 });
-        raw.extend_from_slice(&hdr);
+        let hdr = data_aad(UdpHeader { flags: 0, conn_id: 42, seq: 9 });
+        let mut raw = hdr.to_vec();
         raw.extend_from_slice(&[0xAA; 32]);
         mask_raw(&mut raw, &key);
         assert_ne!(raw.get(KEY_HINT_LEN..KEY_HINT_LEN + HEADER_LEN), Some(hdr.as_slice()));
-        let body = strip_hint(&raw).unwrap_or_default();
-        let (h, p) = unmask_header(body, &key).expect("unmask");
+        let (h, p) = unmask_header(strip_hint(&raw).expect("hint"), &key).expect("unmask");
         assert_eq!(h, UdpHeader { flags: 0, conn_id: 42, seq: 9 });
         assert_eq!(p, &[0xAA; 32]);
     }
@@ -2895,11 +2725,9 @@ mod tests {
         let secret = [9u8; 32];
         let range = [30000u16, 30100];
         let a = derive_hop_port(&secret, 7, range);
-        let b = derive_hop_port(&secret, 7, range);
-        assert_eq!(a, b);
+        assert_eq!(a, derive_hop_port(&secret, 7, range));
         assert!((30000..=30100).contains(&a));
-        let next = derive_hop_port(&secret, 8, range);
-        assert!((30000..=30100).contains(&next));
+        assert!((30000..=30100).contains(&derive_hop_port(&secret, 8, range)));
     }
 
     #[test]
@@ -2909,9 +2737,7 @@ mod tests {
         ok(write_header(&mut b, h));
         assert_eq!(parse_header(&b), Some(h));
         let mut bad = b;
-        if let Some(f) = bad.get_mut(0) {
-            *f |= 0x80;
-        }
+        bad[0] |= 0x80;
         assert_eq!(parse_header(&bad), None);
     }
     #[test]
@@ -2919,22 +2745,12 @@ mod tests {
         let (mut client, server, _) = pair();
         let shared = Arc::new(Mutex::new(server));
         let aad = data_aad(UdpHeader { flags: 0, conn_id: 7, seq: 1 });
-        let mut b = alloc(4);
-        if let Some(p) = b.get_mut(HEADROOM..) {
-            p.copy_from_slice(b"oldp");
-        }
-        let master = {
-            let s = ok(shared.lock());
-            *s.master_secret()
-        };
-        let seq = ok(client.seal(&aad, &mut b));
+        let master = *ok(shared.lock()).master_secret();
+        let (seq, b) = ok(seal_payload(&mut client, &aad, b"oldp"));
         let km = ok(KeyMaterial::new(&master, false));
         let old = ok(OldEpoch::capture(&shared, km.hdr, key_hint(&km.hdr), &km.fec_rx, km.salt_rx));
         let input = rekey_input(&master, &ok(rekey_seed()));
-        {
-            let mut s = ok(shared.lock());
-            ok(s.rekey(&input));
-        }
+        ok(ok(shared.lock()).rekey(&input));
         let ct = b.get(HEADROOM..).unwrap_or_default();
         let mut new_buf = BytesMut::from(ct);
         assert!(ok(shared.lock()).open_raw(seq, &aad, &mut new_buf).is_err());
@@ -2945,14 +2761,9 @@ mod tests {
 
     #[tokio::test]
     async fn server_rekey_reaches_client() {
-        let (client_s, mut server_s, _) = pair();
         let cid = 0x52u64;
-        let srv = ok(ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())));
-        let sa = ok(srv.socket().local_addr());
-        server_s.set_tx_seq(REKEY_THRESHOLD);
-        let mut cli = ok(ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), sa, sa, cid, client_s, None));
-        let ca = SocketAddr::from(([127, 0, 0, 1], cli.active_port()));
-        let _ = srv.register(cid, ca, server_s);
+        let (mut cli, srv) = transports(cid);
+        ok(srv.session(cid).expect("session").lock()).set_tx_seq(REKEY_THRESHOLD);
         ok(srv.send(cid, b"x").await);
         let want = *ok(ok(srv.session(cid).ok_or(TransportError::Length)).lock()).master_secret();
         for _ in 0..12 {
@@ -2964,10 +2775,7 @@ mod tests {
     #[tokio::test]
     async fn rekey_in_tcp_is_deferred() {
         let (mut c, _peer) = fallback_client(0x7B).await;
-        {
-            let mut s = ok(c.session.lock());
-            s.set_tx_seq(REKEY_THRESHOLD);
-        }
+        ok(c.session.lock()).set_tx_seq(REKEY_THRESHOLD);
         assert!(c.should_defer_rekey());
         c.leave_tcp_fallback();
         assert!(!c.should_defer_rekey());
@@ -2975,15 +2783,12 @@ mod tests {
 
     #[tokio::test]
     async fn server_rekey_reindex_hint() {
-        let kp = KemKeypair::generate();
-        let offer = kestrel_crypto::client_offer(&kp.ek).unwrap_or_else(|_| panic!("offer"));
-        let acc = ok(server_accept(server_offer(), &KemKeySet::new(kp), HandshakeInput { ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct, client_hello: &[], server_hello: &[], now: 0 }));
-        let mut server_s = acc.session;
+        let (_, mut server_s, _) = pair();
         server_s.set_tx_seq(REKEY_THRESHOLD);
         let cid = 0x99u64;
         let addr: SocketAddr = "127.0.0.1:4242".parse().unwrap_or_else(|_| unreachable!());
-        let st = ok(ServerTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!())));
-        ok(st.register(cid, addr, server_s));
+        let st = server_peer(cid, server_s);
+        ok(st.peers.write()).get_mut(&cid).expect("peer").addr = addr;
         let old_hint = ok(st.peers.read()).get(&cid).map(|p| p.hdr_hint).unwrap_or_default();
         ok(st.send(cid, b"x").await);
         let new_hint = ok(st.peers.read()).get(&cid).map(|p| p.hdr_hint).unwrap_or_default();

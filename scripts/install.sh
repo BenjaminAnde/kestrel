@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# Kestrel v3.1.0 — one-liner VPS installer for Linux (x86_64 / aarch64).
+# Kestrel v3.1.1 — one-liner VPS installer for Linux (x86_64 / aarch64).
 #
-#   curl -fsSL https://raw.githubusercontent.com/BenjaminAnde/kestrel/v3.1.0/scripts/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/BenjaminAnde/kestrel/v3.1.1/scripts/install.sh | sudo bash
 #
-# Overrides: KESTREL_REPO=owner/repo KESTREL_VERSION=v3.1.0 KESTREL_HOST=1.2.3.4
+# Overrides: KESTREL_REPO=owner/repo KESTREL_VERSION=v3.1.1 KESTREL_HOST=1.2.3.4
 #            KESTREL_PORT=58321 KESTREL_SNI=cloudflare.com KESTREL_MBPS=200
 set -euo pipefail
 
 REPO="${KESTREL_REPO:-BenjaminAnde/kestrel}"
 # Standalone `curl | bash` has no Cargo.toml; keep the fallback in sync with
 # the workspace version (CI job `installer-version` checks both).
-VERSION_DEFAULT="$(sed -n 's/^version = "\(.*\)"/v\1/p' Cargo.toml 2>/dev/null | head -1)"
-VERSION="${KESTREL_VERSION:-${VERSION_DEFAULT:-v3.1.0}}"
+VERSION_DEFAULT=v3.1.1
+VERSION="${KESTREL_VERSION:-$VERSION_DEFAULT}"
 SNI="${KESTREL_SNI:-cloudflare.com}"
 PORT="${KESTREL_PORT:-58321}"
 MBPS="${KESTREL_MBPS:-200}"
@@ -57,7 +57,7 @@ fi
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-# 2. Prefer a signed release tarball; fall back to building from source.
+# 2. Download a signed release tarball; fail closed if unavailable.
 ASSET="kestrel-${VERSION}-linux-${ARCH}.tar.gz"
 URL="https://github.com/${REPO}/releases/download/${VERSION}/${ASSET}"
 BIN_CLIENT=""
@@ -127,7 +127,7 @@ tun_ip = "10.0.0.1"
 tun_ip6 = "fd00:6b65:7374::1"
 allowed_ips = ["10.0.0.0/24", "fd00:6b65:7374::/64"]
 brutal_mbps = ${MBPS}
-udp_port_range = [30000, 40000] # BLAKE3 port hopping window
+udp_port_range = [58300, 58399] # BLAKE3 port hopping window
 auto_route = true               # forwarding + nftables NAT, rolled back on stop
 EOF
 umask 022

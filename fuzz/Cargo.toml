@@ -1,6 +1,6 @@
 [package]
 name = "kestrel-fuzz"
-version = "3.1.0"
+version = "3.1.1"
 edition = "2021"
 publish = false
 
@@ -40,7 +40,7 @@ path = "fuzz_targets/fuzz_acl.rs"
 [dependencies]
 bytes = "1"
 libfuzzer-sys = "0.4"
-kestrel-crypto = { path = "../crates/kestrel-crypto" }
-kestrel-stealth = { path = "../crates/kestrel-stealth" }
-kestrel-transport = { path = "../crates/kestrel-transport" }
-kestrel-tun = { path = "../crates/kestrel-tun" }
+kestrel-crypto = { version = "3.1.1", path = "../crates/kestrel-crypto" }
+kestrel-stealth = { version = "3.1.1", path = "../crates/kestrel-stealth" }
+kestrel-transport = { version = "3.1.1", path = "../crates/kestrel-transport" }
+kestrel-tun = { version = "3.1.1", path = "../crates/kestrel-tun" }

@@ -445,27 +445,15 @@ pub fn make_session_id(secret: &[u8; 32], now: u64, key_share: &[u8]) -> Result<
 }
 
 pub fn verify_session_id(secret: &[u8; 32], sid: &[u8; 32], key_share: &[u8], now: u64) -> bool {
-    let Some(ts_bytes) = sid.get(..8) else {
-        return false;
-    };
-    let ts = be_u64(ts_bytes);
+    let ts = be_u64(&sid[..8]);
     if ts.abs_diff(now) > WINDOW {
         return false;
     }
     let mut h = Hasher::new_keyed(secret);
-    let Some(prefix) = sid.get(..16) else {
-        return false;
-    };
-    h.update(prefix);
+    h.update(&sid[..16]);
     h.update(key_share);
     let tag = h.finalize();
-    let Some(expected) = tag.as_bytes().get(..16) else {
-        return false;
-    };
-    let Some(got) = sid.get(16..) else {
-        return false;
-    };
-    kestrel_crypto::ct_eq(expected, got)
+    kestrel_crypto::ct_eq(&tag.as_bytes()[..16], &sid[16..])
 }
 
 fn be_u64(s: &[u8]) -> u64 {
@@ -589,12 +577,7 @@ pub enum Verdict {
 /// Parse and authenticate the stealth tag. Does not consume the replay entry:
 /// the server must only commit it after KEM decapsulation succeeds.
 fn inspect_inner(bytes: &[u8], secret: &[u8; 32], now: u64) -> Verdict {
-    let info = match parse_client_hello(bytes) {
-        Some(v) => v,
-        None => {
-            return Verdict::Fallback;
-        }
-    };
+    let Some(info) = parse_client_hello(bytes) else { return Verdict::Fallback };
     let mut key_share = Vec::with_capacity(32 + info.kem_ct.len());
     key_share.extend_from_slice(&info.x_pk);
     key_share.extend_from_slice(&info.kem_ct);
@@ -800,10 +783,7 @@ impl StealthServer {
     }
 
     fn allow_peer(&self, ip: Option<IpAddr>) -> bool {
-        let ip = match ip {
-            Some(v) => v,
-            None => return false,
-        };
+        let Some(ip) = ip else { return false };
         let mut g = match self.clients.lock() {
             Ok(v) => v,
             Err(_) => return false,
@@ -824,10 +804,7 @@ impl StealthServer {
     /// Separate budget for the expensive authentic path (16 / 10 s per IP).
     /// Sources that hit an exhausted Bloom budget are reduced to 1 / 60 s.
     fn allow_handshake(&self, ip: Option<IpAddr>) -> bool {
-        let ip = match ip {
-            Some(v) => v,
-            None => return false,
-        };
+        let Some(ip) = ip else { return false };
         let now = Instant::now();
         let penalized = match self.penalized.lock() {
             Ok(mut g) => {
@@ -991,22 +968,47 @@ impl StealthServer {
 mod tests {
     use super::*;
     use kestrel_crypto::{HEADROOM, KemKeypair, alloc, client_finish};
-    use std::net::{Ipv4Addr, Ipv6Addr};
-    use std::sync::Arc;
+    use std::net::Ipv4Addr;
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
 
     fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
-        match r {
-            Ok(v) => v,
-            Err(e) => panic!("unexpected error: {e:?}"),
-        }
+        r.unwrap_or_else(|e| panic!("unexpected error: {e:?}"))
     }
 
     const TEST_PSK: [u8; 32] = [7u8; 32];
 
     fn cfg(fallback: SocketAddr) -> StealthConfig {
         StealthConfig { fallback_addr: fallback, stealth_psk: TEST_PSK, ..StealthConfig::default() }
+    }
+
+    fn hello(fallback: SocketAddr) -> (KemKeypair, StealthConfig, u64, Vec<u8>, Offer) {
+        let kp = KemKeypair::generate();
+        let c = cfg(fallback);
+        let now = now_secs();
+        let (ch, offer) = ok(build_client_hello(&kp.ek, &c, now));
+        (kp, c, now, ch, offer)
+    }
+
+    async fn serve(server: StealthServer) -> (TcpStream, tokio::task::JoinHandle<Result<bool, StealthError>>) {
+        let listener = ok(TcpListener::bind("127.0.0.1:0").await);
+        let addr = ok(listener.local_addr());
+        let h = tokio::spawn(async move { server.handle(ok(listener.accept().await).0).await.map(|(v, _)| v.is_some()) });
+        (ok(TcpStream::connect(addr).await), h)
+    }
+
+    async fn decoy(reply: &'static [u8]) -> (SocketAddr, tokio::task::JoinHandle<usize>) {
+        let listener = ok(TcpListener::bind("127.0.0.1:0").await);
+        let addr = ok(listener.local_addr());
+        let h = tokio::spawn(async move {
+            let (mut s, _) = ok(ok(tokio::time::timeout(Duration::from_secs(2), listener.accept()).await));
+            let mut b = [0u8; 8192];
+            let n = ok(s.read(&mut b).await);
+            ok(s.write_all(reply).await);
+            while s.read(&mut b).await.unwrap_or(0) > 0 {}
+            n
+        });
+        (addr, h)
     }
 
     #[test]
@@ -1030,10 +1032,7 @@ mod tests {
         let sid = [7u8; 32];
         let ct = vec![0xAAu8; 1088];
         let sh = build_server_hello(&[1u8; 32], &[2u8; 16], &sid, &ct);
-        let info = match parse_server_hello(&sh) {
-            Some(v) => v,
-            None => panic!("v3 ServerHello parse"),
-        };
+        let info = parse_server_hello(&sh).expect("v3 ServerHello parse");
         assert_eq!(info.x_pk, [1u8; 32]);
         assert_eq!(info.kem_ct, ct);
         assert_eq!(info.confirm, [2u8; 16]);
@@ -1061,34 +1060,22 @@ mod tests {
             (v & 0x0F) == 0x0A && ((v >> 8) & 0x0F) == 0x0A && v != 0x0A0A
         });
         assert!(grease, "no GREASE value found");
-        let info = match parse_client_hello(&hello) {
-            Some(v) => v,
-            None => panic!("parse failed"),
-        };
+        let info = parse_client_hello(&hello).expect("parse failed");
         assert_eq!(info.sni, "cloudflare.com");
     }
 
     #[test]
     fn full_handshake_seals_data() {
-        let kp = KemKeypair::generate();
-        let c = cfg(SocketAddr::from(([127, 0, 0, 1], 1)));
-        let now = now_secs();
-        let (ch, offer) = ok(build_client_hello(&kp.ek, &c, now));
+        let (kp, _, now, ch, offer) = hello(([127, 0, 0, 1], 1).into());
         assert_eq!(ch.first().copied(), Some(0x16));
         assert_eq!(ch.get(1..3), Some(&[0x03, 0x01][..]));
         assert!(ch.len() >= 1300 && ch.len() <= 1600, "CH len {}", ch.len());
 
-        let info = match parse_client_hello(&ch) {
-            Some(v) => v,
-            None => panic!("parse_client_hello failed"),
-        };
+        let info = parse_client_hello(&ch).expect("parse_client_hello failed");
         assert_eq!(info.sni, "cloudflare.com");
         let secret = stealth_key(&TEST_PSK);
         let cache = ReplayCache::default();
-        let accepted = match inspect_first_bytes(&ch, &secret, &cache, now) {
-            Verdict::Authentic(v) => v,
-            Verdict::Fallback => panic!("valid hello rejected"),
-        };
+        let Verdict::Authentic(accepted) = inspect_first_bytes(&ch, &secret, &cache, now) else { panic!("valid hello rejected") };
         assert!(matches!(inspect_first_bytes(&ch, &secret, &cache, now), Verdict::Fallback));
 
         let srv_offer = server_offer();
@@ -1099,10 +1086,7 @@ mod tests {
             &KemKeySet::new(kp),
             HandshakeInput { ek_id: accepted.ek_id, client_x_pk: &accepted.x_pk, kem_ct: &accepted.kem_ct, client_hello: &ch, server_hello: &sh, now },
         ));
-        let shi = match parse_server_hello(&sh) {
-            Some(v) => v,
-            None => panic!("SH parse failed"),
-        };
+        let shi = parse_server_hello(&sh).expect("SH parse failed");
         assert_eq!(shi.x_pk, srv.x_pk);
         assert_eq!(shi.confirm, conf);
         assert!(verify_confirm(&secret, &accepted.session_id, &shi.x_pk, &shi.confirm));
@@ -1111,9 +1095,7 @@ mod tests {
 
         for _ in 0..14u32 {
             let mut b = alloc(24);
-            if let Some(p) = b.get_mut(HEADROOM..) {
-                p.copy_from_slice(b"0123456789abcdefghijkl12");
-            }
+            b[HEADROOM..].copy_from_slice(b"0123456789abcdefghijkl12");
             let seq = ok(client_session.seal(b"aad", &mut b));
             ok(server_session.open(seq, b"aad", &mut b));
             assert_eq!(&b.get(HEADROOM..).unwrap_or_default(), b"0123456789abcdefghijkl12");
@@ -1132,31 +1114,25 @@ mod tests {
 
     #[test]
     fn fallback_allowlist_rejects_ip_literals_and_reserved_ranges() {
-        assert!("169.254.169.254".parse::<IpAddr>().is_ok());
-        assert!("127.0.0.1".parse::<IpAddr>().is_ok());
+        for s in ["169.254.169.254", "127.0.0.1"] {
+            assert!(s.parse::<IpAddr>().is_ok());
+        }
         assert!(!valid_dns_name("a_b.example.com"));
         assert!(valid_dns_name("cloudflare.com"));
         for s in ["127.0.0.1", "169.254.169.254", "10.0.0.1", "::1", "::ffff:127.0.0.1", "::ffff:169.254.169.254", "2001:db8::1", "2001:2::1", "2002::1"] {
-            let ip: IpAddr = s.parse().unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED));
-            assert!(!is_public_ip(ip), "{s} must not be a fallback target");
+            assert!(!is_public_ip(ok(s.parse())), "{s} must not be a fallback target");
         }
         assert!(is_public_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
     }
 
     #[test]
     fn server_inspection_defers_replay_commit() {
-        let kp = KemKeypair::generate();
-        let c = cfg(SocketAddr::from(([127, 0, 0, 1], 1)));
-        let now = now_secs();
-        let (ch, _) = ok(build_client_hello(&kp.ek, &c, now));
+        let (_, _, now, ch, _) = hello(([127, 0, 0, 1], 1).into());
         let secret = stealth_key(&TEST_PSK);
         // Without a cache argument the server path is pure: two calls both pass.
         assert!(matches!(inspect_first_bytes_for_server(&ch, &secret, now), Verdict::Authentic(_)));
         assert!(matches!(inspect_first_bytes_for_server(&ch, &secret, now), Verdict::Authentic(_)));
-        let info = match inspect_first_bytes_for_server(&ch, &secret, now) {
-            Verdict::Authentic(v) => v,
-            Verdict::Fallback => panic!("authentic"),
-        };
+        let Verdict::Authentic(info) = inspect_first_bytes_for_server(&ch, &secret, now) else { panic!("authentic") };
         let cache = ReplayCache::default();
         assert!(cache.insert_if_new(session_id_hash(&info)));
         assert!(!cache.insert_if_new(session_id_hash(&info)));
@@ -1164,10 +1140,7 @@ mod tests {
 
     #[test]
     fn stealth_tag_is_bound_to_psk_not_to_public_ek() {
-        let kp = KemKeypair::generate();
-        let c = cfg(SocketAddr::from(([127, 0, 0, 1], 1)));
-        let now = now_secs();
-        let (ch, _) = ok(build_client_hello(&kp.ek, &c, now));
+        let (_, _, now, ch, _) = hello(([127, 0, 0, 1], 1).into());
         let cache = ReplayCache::default();
         let wrong = stealth_key(&[9u8; 32]);
         assert!(matches!(inspect_first_bytes(&ch, &wrong, &cache, now), Verdict::Fallback));
@@ -1179,20 +1152,9 @@ mod tests {
     async fn slowloris_connection_times_out() {
         let kp = KemKeypair::generate();
         let cfg = StealthConfig { read_timeout: Duration::from_millis(120), connect_timeout: Duration::from_millis(120), relay_timeout: Duration::from_millis(200), ..StealthConfig::default() };
-        let server = Arc::new(StealthServer::new(KemKeySet::new(kp), cfg));
-        let listener = ok(TcpListener::bind("127.0.0.1:0").await);
-        let addr = ok(listener.local_addr());
-        let h = tokio::spawn(async move {
-            let (s, _) = ok(listener.accept().await);
-            server.handle(s).await.map(|_| ())
-        });
-        let mut client = ok(TcpStream::connect(addr).await);
+        let (mut client, h) = serve(StealthServer::new(KemKeySet::new(kp), cfg)).await;
         ok(client.write_all(b"\x16\x03\x01x").await);
-        let res = tokio::time::timeout(Duration::from_secs(2), h).await;
-        match res {
-            Ok(Ok(Err(StealthError::Timeout))) => {}
-            _ => panic!("slowloris did not time out"),
-        }
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(2), h).await, Ok(Ok(Err(StealthError::Timeout)))), "slowloris did not time out");
     }
 
     #[test]
@@ -1221,28 +1183,13 @@ mod tests {
     #[tokio::test]
     async fn fallback_relays_garbage_bad_tag_and_replay() {
         for case in 0..3 {
-            let listener = ok(TcpListener::bind("127.0.0.1:0").await);
-            let fallback = ok(listener.local_addr());
-            let mock = tokio::spawn(async move {
-                let (mut s, _) = ok(listener.accept().await);
-                let mut b = [0u8; 8192];
-                let n = ok(s.read(&mut b).await);
-                ok(s.write_all(b"MOCK-TLS-RESPONSE").await);
-                n
-            });
-
-            let kp = KemKeypair::generate();
-            let c = cfg(fallback);
-            let now = now_secs();
-            let (valid, _) = ok(build_client_hello(&kp.ek, &c, now));
+            let (fallback, mock) = decoy(b"MOCK-TLS-RESPONSE").await;
+            let (kp, c, now, valid, _) = hello(fallback);
             let first = match case {
                 0 => b"\x16\x03\x01garbage".to_vec(),
                 1 => {
                     let mut v = valid.clone();
-                    let idx = 60usize; // inside the 32-byte session_id tag
-                    if let Some(x) = v.get_mut(idx) {
-                        *x ^= 0xFF;
-                    }
+                    v[60] ^= 0xFF; // inside the 32-byte session_id tag
                     v
                 }
                 _ => valid.clone(),
@@ -1251,13 +1198,7 @@ mod tests {
             if case == 2 {
                 let _ = inspect_first_bytes(&valid, &server.secret, &server.cache, now);
             }
-            let sid = ok(TcpListener::bind("127.0.0.1:0").await);
-            let addr = ok(sid.local_addr());
-            let h = tokio::spawn(async move {
-                let (s, _) = ok(sid.accept().await);
-                server.handle(s).await.map(|(v, _)| v.is_some())
-            });
-            let mut client = ok(tokio::net::TcpStream::connect(addr).await);
+            let (mut client, h) = serve(server).await;
             ok(client.write_all(&first).await);
             let mut rb = [0u8; 64];
             let n = ok(client.read(&mut rb).await);
@@ -1275,47 +1216,17 @@ mod tests {
 
     #[tokio::test]
     async fn active_probe_http_replies_without_eof() {
-        let decoy = ok(TcpListener::bind("127.0.0.1:0").await);
-        let decoy_addr = ok(decoy.local_addr());
-        let mock = tokio::spawn(async move {
-            let accepted = match tokio::time::timeout(Duration::from_secs(2), decoy.accept()).await {
-                Ok(Ok(v)) => v,
-                _ => return 0usize,
-            };
-            let (mut s, _) = accepted;
-            let mut b = [0u8; 512];
-            let mut n = 0usize;
-            if let Ok(v) = s.read(&mut b).await {
-                n = v;
-            }
-            let _ = s.write_all(b"DECOY-CA-OK").await;
-            // Keep the upstream half open until the prober closes; otherwise
-            // copy_bidirectional waits for its EOF.
-            let mut sink = [0u8; 16];
-            while s.read(&mut sink).await.unwrap_or(0) > 0 {}
-            n
-        });
-
+        let (decoy_addr, mock) = decoy(b"DECOY-CA-OK").await;
         let kp = KemKeypair::generate();
         let cfg = StealthConfig { fallback_addr: decoy_addr, ..StealthConfig::default() };
-        let server = Arc::new(StealthServer::new(KemKeySet::new(kp), cfg));
-        let listener = ok(TcpListener::bind("127.0.0.1:0").await);
-        let addr = ok(listener.local_addr());
-        let h = tokio::spawn(async move {
-            let (s, _) = ok(listener.accept().await);
-            server.handle(s).await.map(|(v, _)| v.is_some())
-        });
+        let (mut client, h) = serve(StealthServer::new(KemKeySet::new(kp), cfg)).await;
 
         let probe = b"GET / HTTP/1.1\r\nHost: cloudflare.com\r\n\r\n";
-        let mut client = ok(TcpStream::connect(addr).await);
         let started = Instant::now();
         ok(client.write_all(probe).await);
         // Write half stays open: a slowloris-style prober waiting for a reply.
         let mut rb = [0u8; 64];
-        let n = match tokio::time::timeout(Duration::from_millis(200), client.read(&mut rb)).await {
-            Ok(Ok(v)) => v,
-            _ => panic!("probe response took more than 200ms"),
-        };
+        let n = ok(ok(tokio::time::timeout(Duration::from_millis(200), client.read(&mut rb)).await));
         assert!(started.elapsed() < Duration::from_millis(200));
         assert_eq!(&rb[..n], b"DECOY-CA-OK");
         drop(client);

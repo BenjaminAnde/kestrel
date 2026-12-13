@@ -4,8 +4,9 @@
 //! AllowedIPs binary radix trie with longest-prefix matching.
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, RwLock};
 
@@ -17,6 +18,25 @@ use tun::AbstractDevice;
 
 /// MTU with headroom for Kestrel/AEAD/vision padding without IP fragmentation.
 pub const TUN_MTU: u16 = 1340;
+
+/// GNU coreutils timeout kills the command's process group after eight seconds,
+/// including when a caller cancels the blocking task. No shell interprets args.
+pub fn system_command(args: &[&str], input: Option<&str>) -> std::io::Result<String> {
+    let mut child = Command::new("timeout").args(["--signal=KILL", "8s"]).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let written = child.stdin.take().map(|mut pipe| pipe.write_all(input.unwrap_or_default().as_bytes())).transpose();
+    let out = child.wait_with_output()?;
+    written?;
+    if !out.status.success() {
+        return Err(std::io::Error::other(format!("{}: {} {}", args.join(" "), out.status, String::from_utf8_lossy(&out.stderr).trim())));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+pub async fn system_command_async(args: &[&str], input: Option<&str>) -> std::io::Result<String> {
+    let args: Vec<String> = args.iter().map(|s| (*s).into()).collect();
+    let input = input.map(str::to_owned);
+    tokio::task::spawn_blocking(move || system_command(&args.iter().map(String::as_str).collect::<Vec<_>>(), input.as_deref())).await.map_err(std::io::Error::other)?
+}
 
 #[derive(Debug)]
 pub enum TunError {
@@ -63,7 +83,7 @@ pub struct OsTun {
 }
 
 impl OsTun {
-    pub fn create_with_addr(name: &str, addr: &str) -> Result<Self, TunError> {
+    pub async fn create_with_addr(name: &str, addr: &str) -> Result<Self, TunError> {
         let ip = addr.parse::<IpAddr>().map_err(|e| TunError::Format(e.to_string()))?;
         let mut cfg = tun::Configuration::default();
         cfg.tun_name(name).address(addr).netmask("255.255.255.0").mtu(TUN_MTU).up();
@@ -71,13 +91,10 @@ impl OsTun {
 
         dev.enabled(true)?;
         dev.set_mtu(TUN_MTU)?;
-        match ip {
-            IpAddr::V4(v4) => {
-                dev.set_netmask(IpAddr::V4(Ipv4Addr::new(255, 255, 255, 0)))?;
-                Self::apply_v4(name, v4)?;
-            }
-            IpAddr::V6(v6) => Self::configure_v6(name, v6)?,
+        if ip.is_ipv4() {
+            dev.set_netmask(IpAddr::V4(Ipv4Addr::new(255, 255, 255, 0)))?;
         }
+        Self::configure_addr(name, ip).await?;
         let real_name = dev.tun_name()?;
         let async_dev = tun::AsyncDevice::new(dev)?;
         let (writer, reader) = async_dev.split()?;
@@ -96,44 +113,42 @@ impl OsTun {
         Ok(())
     }
 
-    pub fn reconfigure_v4(&self, ip: Ipv4Addr) -> Result<(), TunError> {
-        Self::apply_v4(&self.name, ip)
+    pub async fn reconfigure_v4(&self, ip: Ipv4Addr) -> Result<(), TunError> {
+        Self::configure_addr(&self.name, IpAddr::V4(ip)).await
     }
 
-    pub fn reconfigure_v6(&self, ip: Ipv6Addr) -> Result<(), TunError> {
-        Self::configure_v6(&self.name, ip)
+    pub async fn reconfigure_v6(&self, ip: Ipv6Addr) -> Result<(), TunError> {
+        Self::configure_addr(&self.name, IpAddr::V6(ip)).await
     }
 
-    fn configure_v6(name: &str, ip: Ipv6Addr) -> Result<(), TunError> {
-        let prefix = format!("{ip}/64");
-        Self::run_ip(&["-6", "addr", "replace", &prefix, "dev", name])?;
-        Self::run_ip(&["link", "set", "dev", name, "mtu", "1340", "up"])?;
-        Self::run_ip(&["-6", "route", "replace", &prefix, "dev", name])
+    async fn configure_addr(name: &str, ip: IpAddr) -> Result<(), TunError> {
+        let (family, prefix, route) = match ip {
+            IpAddr::V4(v4) => {
+                let [a, b, c, _] = v4.octets();
+                ("-4", format!("{v4}/24"), format!("{a}.{b}.{c}.0/24"))
+            }
+            IpAddr::V6(v6) => ("-6", format!("{v6}/64"), format!("{v6}/64")),
+        };
+        Self::run_ip(&[family, "addr", "replace", &prefix, "dev", name]).await?;
+        Self::run_ip(&["link", "set", "dev", name, "mtu", "1340", "up"]).await?;
+        Self::run_ip(&[family, "route", "replace", &route, "dev", name]).await
     }
 
-    fn apply_v4(name: &str, v4: Ipv4Addr) -> Result<(), TunError> {
-        let o = v4.octets();
-        let net = Ipv4Addr::new(o[0], o[1], o[2], 0);
-        Self::run_ip(&["addr", "replace", &format!("{v4}/24"), "dev", name])?;
-        Self::run_ip(&["link", "set", "dev", name, "mtu", "1340", "up"])?;
-        Self::run_ip(&["-4", "route", "replace", &format!("{net}/24"), "dev", name])
-    }
-
-    pub fn add_routes(&self, prefixes: &[String]) -> Result<(), TunError> {
+    pub async fn add_routes(&self, prefixes: &[String]) -> Result<(), TunError> {
         for p in prefixes {
-            Self::add_route(&self.name, p)?;
+            Self::add_route(&self.name, p).await?;
         }
         Ok(())
     }
 
-    fn add_route(dev: &str, prefix: &str) -> Result<(), TunError> {
+    async fn add_route(dev: &str, prefix: &str) -> Result<(), TunError> {
         let family = if prefix.contains(':') { "-6" } else { "-4" };
-        Self::run_ip(&[family, "route", "replace", prefix, "dev", dev])
+        Self::run_ip(&[family, "route", "replace", prefix, "dev", dev]).await
     }
 
-    fn run_ip(args: &[&str]) -> Result<(), TunError> {
-        let out = Command::new("ip").args(args).output()?;
-        if !out.status.success() { Err(TunError::Format(format!("ip {} failed", args.join(" ")))) } else { Ok(()) }
+    async fn run_ip(args: &[&str]) -> Result<(), TunError> {
+        system_command_async(&[&["ip"], args].concat(), None).await?;
+        Ok(())
     }
 }
 
@@ -183,34 +198,19 @@ enum Trie {
 impl Trie {
     fn insert(&mut self, bits: &[bool], value: u64) {
         match self {
-            Self::Empty if bits.is_empty() => *self = Self::Leaf(value),
-            Self::Empty => {
+            Self::Empty | Self::Leaf(_) => {
+                let Some((b, rest)) = bits.split_first() else {
+                    *self = Self::Leaf(value);
+                    return;
+                };
+                let old = match self {
+                    Self::Leaf(v) => Some(*v),
+                    _ => None,
+                };
                 let mut zero = Trie::Empty;
                 let mut one = Trie::Empty;
-                if let Some((b, rest)) = bits.split_first() {
-                    if *b {
-                        one.insert(rest, value);
-                    } else {
-                        zero.insert(rest, value);
-                    }
-                }
-                *self = Self::Branch(Box::new(zero), Box::new(one), None);
-            }
-            Self::Leaf(_) if bits.is_empty() => *self = Self::Leaf(value),
-            Self::Leaf(v) => {
-                let old = *v;
-                let mut zero = Trie::Empty;
-                let mut one = Trie::Empty;
-                if let Some((b, rest)) = bits.split_first() {
-                    if *b {
-                        one.insert(rest, value);
-                    } else {
-                        zero.insert(rest, value);
-                    }
-                } else {
-                    zero = Self::Leaf(old);
-                }
-                *self = Self::Branch(Box::new(zero), Box::new(one), Some(old));
+                (if *b { &mut one } else { &mut zero }).insert(rest, value);
+                *self = Self::Branch(Box::new(zero), Box::new(one), old);
             }
             Self::Branch(zero, one, here) => {
                 if bits.is_empty() {
@@ -328,21 +328,13 @@ impl AllowedIps {
         let (net, prefix) = cidr.split_once('/').ok_or_else(|| TunError::Format("missing /prefix".into()))?;
         let plen: usize = prefix.parse().map_err(|_| TunError::Format("bad prefix".into()))?;
         let ip: IpAddr = net.parse().map_err(|_| TunError::Format("bad address".into()))?;
-        match ip {
-            IpAddr::V4(a) if plen <= 32 => {
-                let mut b = bits(IpAddr::V4(a));
-                b.truncate(plen);
-                self.v4.insert(&b, conn_id);
-                Ok(())
-            }
-            IpAddr::V6(a) if plen <= 128 => {
-                let mut b = bits(IpAddr::V6(a));
-                b.truncate(plen);
-                self.v6.insert(&b, conn_id);
-                Ok(())
-            }
-            _ => Err(TunError::Format("unsupported address family".into())),
+        let mut b = bits(ip);
+        if plen > b.len() {
+            return Err(TunError::Format("unsupported address family".into()));
         }
+        b.truncate(plen);
+        (if ip.is_ipv4() { &mut self.v4 } else { &mut self.v6 }).insert(&b, conn_id);
+        Ok(())
     }
     pub fn longest_match(&self, ip: IpAddr) -> Option<u64> {
         if let Ok(d) = self.dynamic.read()
@@ -355,23 +347,16 @@ impl AllowedIps {
     }
 
     fn static_match(&self, ip: IpAddr) -> Option<u64> {
-        match ip {
-            IpAddr::V4(a) => self.v4.lookup(&bits(IpAddr::V4(a))),
-            IpAddr::V6(a) => self.v6.lookup(&bits(IpAddr::V6(a))),
-        }
+        (if ip.is_ipv4() { &self.v4 } else { &self.v6 }).lookup(&bits(ip))
     }
     /// Outbound: route by destination address.
     pub fn route_out(&self, packet: &[u8]) -> Option<u64> {
-        let (src, dst) = extract_addrs(packet)?;
-        let _ = src;
+        let (_, dst) = extract_addrs(packet)?;
         self.longest_match(dst)
     }
     /// Inbound: verify that the claimed source belongs to that peer.
     pub fn allows_in(&self, packet: &[u8], conn_id: u64) -> bool {
-        let src = match extract_addrs(packet) {
-            Some((s, _)) => s,
-            None => return false,
-        };
+        let Some((src, _)) = extract_addrs(packet) else { return false };
         if let Ok(d) = self.dynamic.read()
             && let Some(owners) = d.get(&src)
         {
@@ -396,7 +381,7 @@ fn read_v6(s: &[u8], at: usize) -> Option<Ipv6Addr> {
 pub fn extract_addrs(packet: &[u8]) -> Option<(IpAddr, IpAddr)> {
     let first = *packet.first()?;
     match first >> 4 {
-        // IPv4 options would shift source/destination past the ACL's fixed offsets.
+        // IPv4 options are deliberately unsupported by the TUN/ACL contract.
         4 if first & 0x0F == 5 && packet.len() >= 20 => Some((IpAddr::V4(read_v4(packet, 12)?), IpAddr::V4(read_v4(packet, 16)?))),
         6 if packet.len() >= 40 => Some((IpAddr::V6(read_v6(packet, 8)?), IpAddr::V6(read_v6(packet, 24)?))),
         _ => None,
@@ -408,10 +393,7 @@ mod tests {
     use super::*;
 
     fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
-        match r {
-            Ok(v) => v,
-            Err(e) => panic!("{e:?}"),
-        }
+        r.unwrap_or_else(|e| panic!("{e:?}"))
     }
 
     fn ip4(src: [u8; 4], dst: [u8; 4]) -> Vec<u8> {
@@ -497,5 +479,15 @@ mod tests {
         assert_eq!(n, 20);
         assert_eq!(buf.len(), HEADROOM + 20);
         assert_eq!(ok(extract_addrs(buf.get(HEADROOM..).unwrap_or_default()).ok_or_else(|| TunError::Format("bad packet".into()))).0.to_string(), "10.1.0.2");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn system_commands_are_bounded_without_stalling_runtime() {
+        let start = std::time::Instant::now();
+        let command = tokio::spawn(async { system_command_async(&["sh", "-c", "trap '' TERM; while :; do sleep 1; done"], None).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(start.elapsed() < std::time::Duration::from_secs(1), "Tokio worker blocked");
+        assert!(ok(command.await).is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "child survived hard timeout");
     }
 }

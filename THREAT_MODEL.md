@@ -1,8 +1,9 @@
-# Kestrel v3.1.0 — Threat Model
+# Kestrel v3.1.1 — Threat Model
 
 Reviewed **2026-12-13** for **Wire v3**. This model covers Kestrel's own
 handshake, traffic protection and Linux integration. Read it alongside
-[SPEC.md](SPEC.md), the [current audit](AUDIT.md) and the
+[SPEC.md](SPEC.md), the [v3.1.0 audit](AUDIT.md),
+[v3.1.1 verification](docs/VERIFICATION_V311.md) and the
 [technical debt register](docs/TECH_DEBT.md).
 
 ## 1. Assets
@@ -84,13 +85,14 @@ frames. Clients currently share a server-level stealth PSK.
 Can inspect world-readable files, process arguments and metadata; access to
 signals and `/proc` depends on host permissions.
 
-- **Defenses:** generated configs use `umask 077`; startup rejects group/world
-  config permissions; config `Debug` redacts secrets. Default client routing
+- **Defenses:** generated configs use `umask 077`; Unix startup requires regular
+  non-symlink `0600` files owned by the effective UID or root; config `Debug`
+  redacts secrets. Default client routing
   includes an `nftables` kill-switch and IPv4/IPv6 split routes. `resolvectl`, when
   available, pins DNS to the tunnel. Services restrict capabilities and filesystem
   access, and normal signal/error paths roll back managed state.
-- **Residual risks:** operators must use mode `0600` and protect file ownership.
-  The mode check does not reject symlinks or enforce exact owner bits. A URI
+- **Residual risks:** operators must protect config paths and directory ownership;
+  the metadata check and subsequent file read are separate operations. A URI
   passed on the command line can be visible through process metadata and shell
   history; use a protected config file where that exposure matters. Root or a
   compromised host remains outside the model. Abrupt termination requires an
@@ -133,9 +135,10 @@ Can attempt to substitute installer content, release binaries or dependencies.
 2. **Untrusted UDP → session:** the clear key hint selects candidate header keys.
    Header unmasking does not authenticate a packet; AEAD and replay checks must
    succeed before accepting protected traffic or address updates.
-3. **Authenticated plaintext → TUN:** address ownership and destination ACLs
-   are checked before writing to the device. The destination predicate alone
-   is not a complete malformed-packet validator.
+3. **Authenticated plaintext → TUN:** address ownership and the shared
+   `validate_tun_packet` destination/header policy are checked before writing
+   to the device. IPv4 options (`IHL != 5`), short IPv4/IPv6 headers and unknown
+   versions fail closed; the same policy applies to packets read from TUN.
 4. **Config/URI → process:** parsers check key lengths, reject an all-zero PSK
    and validate supported parameters; they cannot establish PSK entropy or
    protect a credential already exposed by the operator.
@@ -158,7 +161,7 @@ Can attempt to substitute installer content, release binaries or dependencies.
 
 Kestrel has undergone **four AI-assisted audits** and has **not received an
 independent human security audit**. The final v3.1.0 audit records **94 passing
-tests**, **5161 / 5200 production LoC**, **2247 / 2250 test LoC** and netns
-combat **`FAIL_COUNT=0`**. Those results cover the recorded scenarios; they do
-not prove every threat in this model mitigated. See [AUDIT.md](AUDIT.md) for
-evidence and [ROADMAP.md](ROADMAP.md) for planned assurance work.
+tests** at **5161 production / 2247 test LoC**. Stage 0 retains those tests and
+adds five regressions, reducing the implementation to **4925 / 1999 LoC**.
+The [v3.1.1 verification](docs/VERIFICATION_V311.md) records current checks and
+their scope; [ROADMAP.md](ROADMAP.md) tracks planned assurance work.

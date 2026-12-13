@@ -1,6 +1,6 @@
 # Contributing to Kestrel
 
-Kestrel **v3.1.0** is a small, security-sensitive Rust workspace. Keep changes
+Kestrel **v3.1.1** is a small, security-sensitive Rust workspace. Keep changes
 focused, preserve protocol invariants and account for their size before adding
 new subsystems. Start with the [specification](SPEC.md),
 [threat model](THREAT_MODEL.md) and [roadmap](ROADMAP.md).
@@ -9,8 +9,8 @@ new subsystems. Start with the [specification](SPEC.md),
 
 Use Linux and Rust **1.100.0**, as pinned in [rust-toolchain.toml](rust-toolchain.toml).
 The size check also needs `tokei` and Python 3. End-to-end network tests need
-root and Linux netns/veth, TUN, `iproute2` and `nftables`; follow the harness's
-dependency checks in a disposable VM.
+root and Linux netns/veth, TUN, `iproute2`, `nftables` and GNU coreutils `timeout`;
+follow the harness's dependency checks in a disposable VM.
 
 ```bash
 cargo build --workspace --locked
@@ -20,11 +20,10 @@ cargo fmt --all -- --check
 bash scripts/check_loc.sh
 ```
 
-The fuzz crate is outside the main workspace and has its own ignored lockfile.
-In a fresh checkout, `cargo check --manifest-path fuzz/Cargo.toml --bins` creates
-that local lockfile; subsequent reproducible checks can use
-`cargo check --manifest-path fuzz/Cargo.toml --bins --locked`.
-Do not add the generated fuzz lockfile to a PR.
+The fuzz crate is outside the main workspace and has its own committed lockfile.
+Use `cargo check --manifest-path fuzz/Cargo.toml --bins --locked` in a fresh
+checkout as well as CI. Update both lockfiles when changing shared dependencies
+or workspace versions.
 
 For changes to transport, FEC, routing, firewall or process cleanup, build the
 release binaries and run combat QA:
@@ -36,17 +35,17 @@ sudo bash scripts/combat_test.sh
 
 The required result is **`FAIL_COUNT=0` and exit 0**. A nonzero count is a
 failure; diagnose and record it rather than treating it as an accepted flake.
-The [current audit](AUDIT.md) records 94 passing tests and a zero-failure
-combat run for v3.1.0. See [RELEASE.md](RELEASE.md) for the full release checks.
+The [v3.1.1 verification](docs/VERIFICATION_V311.md) records the 99-test result
+and current combat evidence. See [RELEASE.md](RELEASE.md) for the full release checks.
 
 ## The split LoC budget
 
 [scripts/check_loc.sh](scripts/check_loc.sh) enforces two separate ceilings:
 
-| Rust code | v3.1.0 current | Enforced ceiling | Headroom |
+| Rust code | v3.1.1 current | Enforced ceiling | Headroom |
 | :--- | ---: | ---: | ---: |
-| Production | **5161** | **5200** | 39 |
-| Tests and fuzz targets | **2247** | **2250** | 3 |
+| Production | **4925** | **5200** | 275 |
+| Tests and fuzz targets | **1999** | **2250** | 251 |
 
 Production counts `crates/*/src/**/*.rs` after subtracting in-file
 `#[cfg(test)]` modules. The test budget includes those modules,
@@ -54,9 +53,9 @@ Production counts `crates/*/src/**/*.rs` after subtracting in-file
 in the measured crate test directories. Markdown, shell, YAML and other non-Rust
 files do not count. Comments and blank lines do not recover code budget.
 
-The cleanup goals of **5,000 production / 2,000 test LoC** are roadmap targets,
-not the current enforced ceilings. Use the default limits when reporting a
-check; environment overrides are not evidence that a change fits. Simplify
+Stage 0 also meets **4,980 production / 2,000 test LoC** with **55 / 1** lines of
+headroom; these are stricter than the script's current ceilings. Use the default
+limits when reporting a check; environment overrides are not evidence that a change fits. Simplify
 duplicated code and fixtures without deleting assertions or weakening checks.
 Apply the repository's rustfmt profile and run the size check before a PR.
 

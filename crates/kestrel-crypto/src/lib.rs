@@ -595,10 +595,7 @@ mod tests {
     use super::*;
 
     fn ok<T>(r: Result<T, CryptoError>) -> T {
-        match r {
-            Ok(v) => v,
-            Err(e) => panic!("unexpected crypto error: {e:?}"),
-        }
+        r.unwrap_or_else(|e| panic!("unexpected crypto error: {e:?}"))
     }
 
     fn pair() -> (Session, Session) {
@@ -608,31 +605,31 @@ mod tests {
         (ok(client_finish(offer, &acc.x_pk, &[], &[])), acc.session)
     }
 
+    fn payload(plain: &[u8]) -> BytesMut {
+        let mut b = alloc(plain.len());
+        b[HEADROOM..].copy_from_slice(plain);
+        b
+    }
+
     #[test]
     fn hybrid_exchange_both_directions() {
         let (mut client, mut server) = pair();
-        let mut b = alloc(24);
-        b[HEADROOM..].copy_from_slice(b"client-to-server payload");
-        let seq = ok(client.seal(b"aad", &mut b));
-        ok(server.open(seq, b"aad", &mut b));
-        assert_eq!(&b[HEADROOM..], b"client-to-server payload");
-        let mut b2 = alloc(14);
-        b2[HEADROOM..].copy_from_slice(b"server reply!!");
-        let seq2 = ok(server.seal(b"aad", &mut b2));
-        ok(client.open(seq2, b"aad", &mut b2));
-        assert_eq!(&b2[HEADROOM..], b"server reply!!");
+        for plain in [b"client-to-server payload".as_slice(), b"server reply!!"] {
+            let mut b = payload(plain);
+            let seq = ok(client.seal(b"aad", &mut b));
+            ok(server.open(seq, b"aad", &mut b));
+            assert_eq!(&b[HEADROOM..], plain);
+            std::mem::swap(&mut client, &mut server);
+        }
     }
 
     #[test]
     fn tamper_and_truncation_rejected() {
         let (mut client, _) = pair();
-        let mut b = alloc(8);
-        b[HEADROOM..].copy_from_slice(b"12345678");
+        let mut b = payload(b"12345678");
         ok(client.seal(b"hdr", &mut b));
         let last = b.len() - 1;
-        if let Some(v) = b.get_mut(last) {
-            *v ^= 1;
-        }
+        b[last] ^= 1;
         assert!(client.open(0, b"hdr", &mut b).is_err());
         let mut short = BytesMut::from(&b"short"[..]);
         assert!(client.open(1, b"hdr", &mut short).is_err());
@@ -654,16 +651,11 @@ mod tests {
     #[test]
     fn replay_window_rejects_forged_seq() {
         let (mut client, mut server) = pair();
-        let mut b = alloc(8);
-        if let Some(p) = b.get_mut(HEADROOM..) {
-            p.copy_from_slice(b"legit123");
-        }
+        let mut b = payload(b"legit123");
         let seq = ok(client.seal(b"aad", &mut b));
         let mut forged = b.clone();
         let last_index = forged.len() - 1;
-        if let Some(last) = forged.get_mut(last_index) {
-            *last ^= 0xFF;
-        }
+        forged[last_index] ^= 0xFF;
         assert!(server.open(u64::MAX, b"aad", &mut forged).is_err());
         assert!(server.open(seq, b"aad", &mut b).is_ok());
         assert_eq!(&b[HEADROOM..], b"legit123");
@@ -694,25 +686,16 @@ mod tests {
     fn nonce_exhaustion_is_an_error() {
         let (mut s, _) = pair();
         s.tx_seq = u64::MAX - 1;
-        let mut b = alloc(4);
-        if let Some(p) = b.get_mut(HEADROOM..) {
-            p.copy_from_slice(b"last");
-        }
+        let mut b = payload(b"last");
         assert_eq!(ok(s.seal(b"aad", &mut b)), u64::MAX - 1);
-        let mut b2 = alloc(4);
-        if let Some(p) = b2.get_mut(HEADROOM..) {
-            p.copy_from_slice(b"over");
-        }
+        let mut b2 = payload(b"over");
         assert_eq!(s.seal(b"aad", &mut b2), Err(CryptoError::Nonce));
     }
 
     fn open0_roundtrip(plain: &[u8], aad: &[u8], seq: u64) {
         let salt = [7u8; 16];
         let cipher = ok(Cipher::new(&[9u8; 32]));
-        let mut b = alloc(plain.len());
-        if let Some(p) = b.get_mut(HEADROOM..) {
-            p.copy_from_slice(plain);
-        }
+        let mut b = payload(plain);
         let _ = seal(&cipher, &salt, seq, aad, &mut b);
         let raw = b.get(HEADROOM..).unwrap_or_default().to_vec();
         let mut buf = BytesMut::from(raw.as_slice());
@@ -742,37 +725,22 @@ mod tests {
         let acc = ok(server_accept(server_offer(), &keys, HandshakeInput { ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct, client_hello: ch, server_hello: sh, now: 0 }));
         let mut client = ok(client_finish(offer, &acc.x_pk, ch, sh));
         let mut server = acc.session;
-        let mut b = alloc(8);
-        if let Some(p) = b.get_mut(HEADROOM..) {
-            p.copy_from_slice(b"bound123");
-        }
+        let mut b = payload(b"bound123");
         let seq = ok(client.seal(b"aad", &mut b));
         ok(server.open(seq, b"aad", &mut b));
 
         // Any mutation of either wire record changes the transcript, hence the KDF.
-        let mut bad_ch = ch.to_vec();
-        if let Some(v) = bad_ch.first_mut() {
-            *v ^= 1;
+        for client in [false, true] {
+            let (mut a, mut b) = (ch.to_vec(), sh.to_vec());
+            (if client { &mut a } else { &mut b })[0] ^= 1;
+            assert_ne!(transcript_hash(ch, sh, b"ct"), transcript_hash(&a, &b, b"ct"));
         }
-        let mut bad_sh = sh.to_vec();
-        if let Some(v) = bad_sh.first_mut() {
-            *v ^= 1;
-        }
-        assert_ne!(transcript_hash(ch, sh, b"ct"), transcript_hash(&bad_ch, sh, b"ct"));
-        assert_ne!(transcript_hash(ch, sh, b"ct"), transcript_hash(ch, &bad_sh, b"ct"));
     }
 
     #[test]
     fn wire_v2_rekey_resets_epoch_and_wipes_old_keys() {
-        let keys = KemKeySet::new(KemKeypair::generate());
-        let offer = ok(client_offer(&keys.active_eks(0).first().cloned().unwrap_or_default()));
-        let acc = ok(server_accept(server_offer(), &keys, HandshakeInput { ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct, client_hello: &[], server_hello: &[], now: 0 }));
-        let mut client = ok(client_finish(offer, &acc.x_pk, &[], &[]));
-        let mut server = acc.session;
-        let mut old = alloc(8);
-        if let Some(p) = old.get_mut(HEADROOM..) {
-            p.copy_from_slice(b"prerekey");
-        }
+        let (mut client, mut server) = pair();
+        let mut old = payload(b"prerekey");
         let old_seq = ok(server.seal(b"aad", &mut old));
         let old_master = *server.master_secret();
         let seed = ok(rekey_seed());

@@ -77,7 +77,7 @@ async fn establish(
     let tunnel_ip6 = if cfg.assign_ip_from_server { ip6 } else { cfg.tun_ip6.parse::<std::net::Ipv6Addr>().map_err(|e| e.to_string())? };
     drop(stream);
     let hop_secret = blake3::derive_key("Kestrel-v1.1/hop", session.master_secret());
-    let mut transport = ClientTransport::new("0.0.0.0:0".parse().unwrap_or_else(|_| unreachable!()), server, server, cid, session, cfg.brutal_mbps).map_err(|e| format!("{e:?}"))?;
+    let mut transport = ClientTransport::new(([0, 0, 0, 0], 0).into(), server, server, cid, session, cfg.brutal_mbps).map_err(|e| format!("{e:?}"))?;
     if let Some(range) = cfg.udp_port_range {
         transport.set_hop_schedule(range, hop_secret);
     }
@@ -100,8 +100,8 @@ async fn reconnect(
         match establish(server, ek, scfg, cfg, verbose).await {
             Ok((t, ip4, ip6)) => {
                 *transport.lock().await = t;
-                let _ = device.reconfigure_v4(ip4);
-                let _ = device.reconfigure_v6(ip6);
+                let _ = device.reconfigure_v4(ip4).await;
+                let _ = device.reconfigure_v6(ip6).await;
                 eprintln!("kestrel reconnected");
                 return;
             }
@@ -127,18 +127,12 @@ async fn main() {
     kestrel_cli::install_panic_hook("kestrel");
     let args = Args::parse();
     if let Some(tun) = args.cleanup_tun.as_deref() {
-        kestrel_cli::cleanup_kill_switch(tun);
+        kestrel_cli::cleanup_kill_switch(tun).await;
         return;
     }
     if args.rotate {
-        let path = match args.config.as_ref() {
-            Some(p) => p,
-            None => die("--rotate needs --config server.toml"),
-        };
-        let cfg = match load_server(path) {
-            Ok(v) => v,
-            Err(e) => die(e),
-        };
+        let path = args.config.as_ref().unwrap_or_else(|| die("--rotate needs --config server.toml"));
+        let cfg = load_server(path).unwrap_or_else(|e| die(e));
         match rotate_key(&cfg, &args.host, args.rotate_days) {
             Ok(k) => {
                 println!("# Append to {path}:");
@@ -168,15 +162,9 @@ async fn main() {
     }
 
     let mut cfg = if let Some(p) = args.config.as_ref() {
-        match load_client(p) {
-            Ok(v) => v,
-            Err(e) => die(e),
-        }
+        load_client(p).unwrap_or_else(|e| die(e))
     } else if let Some(u) = args.uri.as_ref() {
-        let uri = match ConnectionUri::parse(u) {
-            Ok(v) => v,
-            Err(e) => die(e),
-        };
+        let uri = ConnectionUri::parse(u).unwrap_or_else(|e| die(e));
         uri.into_client_config("1.1.1.1:443")
     } else {
         eprintln!("specify --config, --uri or --genkey");
@@ -194,35 +182,20 @@ async fn main() {
     if let Err(e) = validate_client(&check) {
         die(e);
     }
-    let server: std::net::SocketAddr = match cfg.server.parse() {
-        Ok(v) => v,
-        Err(e) => die(e),
-    };
-    let ek = match decode_ek(&cfg.server_ek_b64) {
-        Some(v) => v,
-        None => die("bad server_ek"),
-    };
+    let server: std::net::SocketAddr = cfg.server.parse().unwrap_or_else(|e| die(e));
+    let ek = decode_ek(&cfg.server_ek_b64).unwrap_or_else(|| die("bad server_ek"));
     let mut scfg = stealth_config(&cfg.sni, &cfg.fallback_addr);
-    scfg.stealth_psk = match decode_psk(&cfg.stealth_psk) {
-        Some(v) => v,
-        None => die("bad stealth_psk"),
-    };
+    scfg.stealth_psk = decode_psk(&cfg.stealth_psk).unwrap_or_else(|| die("bad stealth_psk"));
 
-    let (transport, tunnel_ip, tunnel_ip6) = match establish(server, &ek, &scfg, &cfg, args.verbose).await {
-        Ok(v) => v,
-        Err(e) => die(e),
-    };
+    let (transport, tunnel_ip, tunnel_ip6) = establish(server, &ek, &scfg, &cfg, args.verbose).await.unwrap_or_else(|e| die(e));
     let transport = Arc::new(tokio::sync::Mutex::new(transport));
-    let device = match OsTun::create_with_addr(&cfg.tun_name, &tunnel_ip.to_string()) {
-        Ok(v) => v,
-        Err(e) => die(e),
-    };
+    let device = OsTun::create_with_addr(&cfg.tun_name, &tunnel_ip.to_string()).await.unwrap_or_else(|e| die(e));
     // Reassert the address/route granted in the assign frame before the main
     // loop, even if the interface was created with a different IP.
-    if let Err(e) = device.reconfigure_v4(tunnel_ip) {
+    if let Err(e) = device.reconfigure_v4(tunnel_ip).await {
         die(e);
     }
-    if let Err(e) = device.reconfigure_v6(tunnel_ip6) {
+    if let Err(e) = device.reconfigure_v6(tunnel_ip6).await {
         die(e);
     }
     if args.verbose {
@@ -257,7 +230,7 @@ async fn main() {
 
     let _route_guard = if cfg.auto_route {
         let mut g = RouteGuard::empty();
-        if let Err(e) = g.apply_client(&server.ip().to_string(), &cfg.tun_name) {
+        if let Err(e) = g.apply_client(&server.ip().to_string(), &cfg.tun_name).await {
             die(e);
         }
         Some(g)
@@ -266,15 +239,15 @@ async fn main() {
     };
     // Install allowed_ips routes only after the guard captured the real default
     // gateway: `0.0.0.0/0 dev tun` would otherwise hide it from apply_client.
-    if let Err(e) = tun.add_routes(&cfg.allowed_ips) {
+    if let Err(e) = tun.add_routes(&cfg.allowed_ips).await {
         die(e);
     }
     // Final reassert after adding the default route: keep /24 and UP intact
     // when the routing table changes.
-    if let Err(e) = tun.reconfigure_v4(tunnel_ip) {
+    if let Err(e) = tun.reconfigure_v4(tunnel_ip).await {
         die(e);
     }
-    if let Err(e) = tun.reconfigure_v6(tunnel_ip6) {
+    if let Err(e) = tun.reconfigure_v6(tunnel_ip6).await {
         die(e);
     }
     {
@@ -334,10 +307,7 @@ async fn main() {
         }
     });
     let mut cid = transport.lock().await.conn_id;
-    let mut allowed = match build_allowed(&["10.0.0.0/24".into(), "fd00:6b65:7374::/64".into()], cid) {
-        Ok(v) => v,
-        Err(e) => die(e),
-    };
+    let mut allowed = build_allowed(&["10.0.0.0/24".into(), "fd00:6b65:7374::/64".into()], cid).unwrap_or_else(|e| die(e));
     eprintln!("kestrel connected to {server} (peer {})", cid_tag(cid));
     let mut term = signal(SignalKind::terminate()).ok();
     let mut usr1 = signal(SignalKind::user_defined1()).ok();
@@ -355,6 +325,7 @@ async fn main() {
             _ = terminated(&mut term) => break,
             _ = terminated(&mut usr1) => reconnect(&transport, server, &ek, &scfg, &cfg, &tun, verbose).await,
             Some(p) = rx.recv() => {
+                if blocked_packet(&p) { continue; }
                 let mut t = transport.lock().await;
                 // EPERM backoff may sleep up to ~6 s; a 2 s timeout cut it off
                 // and produced endless `send: timed out` without recovery.

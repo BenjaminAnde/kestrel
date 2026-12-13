@@ -31,7 +31,7 @@ jobs:
       - name: cargo clippy --workspace --all-targets
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: fuzz targets compile
-        run: cargo check --manifest-path fuzz/Cargo.toml --bins
+        run: cargo check --manifest-path fuzz/Cargo.toml --bins --locked
       - uses: taiki-e/install-action@71d339ebf191fcbc3d49cd04b9484a4261f29975 # v2.62.9
         with:
           tool: shellcheck
@@ -63,7 +63,7 @@ jobs:
       - uses: taiki-e/install-action@71d339ebf191fcbc3d49cd04b9484a4261f29975 # v2.62.9
         with:
           tool: tokei
-      - name: Split LoC budget (production <= 5000, tests <= 2000)
+      - name: Split LoC budget (production <= 5200, tests <= 2250)
         shell: bash
         run: bash scripts/check_loc.sh
 
@@ -95,14 +95,14 @@ jobs:
         run: |
           set -euo pipefail
           want="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          grep -q "sed -n .*Cargo.toml" scripts/install.sh
-          fallback="$(sed -n 's/.*VERSION_DEFAULT:-v\([0-9][0-9.]*\).*/\1/p' scripts/install.sh | head -1)"
+          fallback="$(sed -n 's/^VERSION_DEFAULT=v\([0-9][0-9.]*\)$/\1/p' scripts/install.sh)"
           [[ "$fallback" == "$want" ]] || { echo "installer fallback v$fallback != v$want" >&2; exit 1; }
           grep -q "v${want}/scripts/install.sh" README.md || { echo "README one-liner is not v$want" >&2; exit 1; }
+          bash scripts/test_install.sh
 
   build:
     name: build ${{ matrix.target }}
-    needs: [check, audit]
+    needs: [check, audit, installer-version]
     runs-on: ubuntu-latest
     permissions:
       contents: read

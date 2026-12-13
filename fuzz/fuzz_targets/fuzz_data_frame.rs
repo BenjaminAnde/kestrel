@@ -1,4 +1,5 @@
 #![no_main]
+#![forbid(unsafe_code)]
 
 use bytes::BytesMut;
 use kestrel_crypto::{open, Cipher};

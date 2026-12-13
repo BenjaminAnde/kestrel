@@ -3,19 +3,20 @@
 **A stealth, post-quantum VPN in Rust — within 5,200 lines of production code.**
 
 [![Build](https://github.com/BenjaminAnde/kestrel/actions/workflows/release.yml/badge.svg)](https://github.com/BenjaminAnde/kestrel/actions/workflows/release.yml)
-[![Release v3.1.0](https://img.shields.io/badge/release-v3.1.0-blue)](https://github.com/BenjaminAnde/kestrel/releases/tag/v3.1.0)
+[![Release v3.1.1](https://img.shields.io/badge/release-v3.1.1-blue)](https://github.com/BenjaminAnde/kestrel/releases/tag/v3.1.1)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![Production LoC: 5161 / 5200](https://img.shields.io/badge/production%20LoC-5161%20%2F%205200-success)](#safety-and-size)
-[![Test LoC: 2247 / 2250](https://img.shields.io/badge/test%20LoC-2247%20%2F%202250-success)](#safety-and-size)
+[![Production LoC: 4925 / 5200](https://img.shields.io/badge/production%20LoC-4925%20%2F%205200-success)](#safety-and-size)
+[![Test LoC: 1999 / 2250](https://img.shields.io/badge/test%20LoC-1999%20%2F%202250-success)](#safety-and-size)
 [![Unsafe code forbidden](https://img.shields.io/badge/Rust-%23!%5Bforbid(unsafe__code)%5D-success)](#safety-and-size)
 
 Kestrel connects Linux hosts through an encrypted Layer 3 tunnel. It combines
 hybrid X25519 + ML-KEM-768 key exchange, a Chrome-shaped handshake, masked UDP
 datagrams and automatic TCP fallback in a small Rust workspace.
 
-**v3.1.0 · Wire v3 · 94 tests · netns combat `FAIL_COUNT=0`.**
-The release closes seven confirmed P0/P1 findings; see the
-[changelog](CHANGELOG.md#310---2026-12-13) and [current audit](AUDIT.md).
+**v3.1.1 · Wire v3 · compatible with v3.1.0.**
+The release reduces code size, bounds FEC/TCP memory and system commands, and
+hardens packet parsing, config permissions and installation; see the
+[changelog](CHANGELOG.md#311---2026-12-13) and [technical debt register](docs/TECH_DEBT.md).
 The project has undergone **four AI-assisted audits** and has **not received
 an independent human security audit**.
 
@@ -36,7 +37,7 @@ an independent human security audit**.
 Kestrel focuses on protecting traffic on networks that inspect or block tunnel
 protocols, while keeping its implementation small enough to review.
 
-| Capability | Kestrel v3.1.0 | WireGuard | Xray / REALITY |
+| Capability | Kestrel v3.1.1 | WireGuard | Xray / REALITY |
 | :--- | :--- | :--- | :--- |
 | Key exchange | Hybrid X25519 + ML-KEM-768 | Noise IK with Curve25519; optional PSK | Depends on transport and configuration |
 | Handshake shape | Chrome-shaped TLS 1.3 ClientHello | WireGuard handshake | TLS-shaped REALITY handshake |
@@ -46,7 +47,7 @@ protocols, while keeping its implementation small enough to review.
 | Loss handling | Bidirectional XOR-FEC (8+1), TCP fallback | Relies on encapsulated protocols for data retransmission | Depends on selected transport |
 | IP transport | IPv4 + IPv6 through TUN | IPv4 + IPv6 through TUN | Proxy routing; TUN requires an integration |
 | Implementation | Rust; `#![forbid(unsafe_code)]` in project crates | Primarily C in the Linux kernel implementation | Go |
-| Size budget | **5161 / 5200 production LoC**, **2247 / 2250 test LoC** | Different scope and accounting | Different scope and accounting |
+| Size budget | **4925 / 5200 production LoC**, **1999 / 2250 test LoC** | Different scope and accounting | Different scope and accounting |
 
 This comparison describes protocol capabilities, rather than measured speed or
 equivalent security assurance. Xray behavior varies by version and configuration.
@@ -79,21 +80,20 @@ and [configuration and binaries](crates/kestrel-cli). See the
 ## Quick Start
 
 Use Linux on `x86_64` or `aarch64`, with TUN support, `iproute2`, `nftables` and
-root privileges for network setup. The server command also requires `curl`,
+root privileges for network setup. Runtime system commands require GNU coreutils
+`timeout` (eight-second hard deadline). The server installer also requires `curl`,
 `sed`, `sha256sum`, `cosign` and systemd. Allow TCP `58321` and UDP
 `58300–58399` in the server's upstream firewall.
 
 ### Server Deployment
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/BenjaminAnde/kestrel/v3.1.0/scripts/install.sh \
-  | sed -e 's/^VERSION_DEFAULT=.*/VERSION_DEFAULT=v3.1.0/' \
-        -e 's/udp_port_range = \[30000, 40000\]/udp_port_range = [58300, 58399]/' \
-  | sudo bash
+curl -fsSL https://raw.githubusercontent.com/BenjaminAnde/kestrel/v3.1.1/scripts/install.sh | sudo bash
 ```
 
-This command runs the installer as root, pins the version without needing a
-local `Cargo.toml`, and aligns the hopping window with the URI client's default.
+The standalone installer pins v3.1.1 without needing a local `Cargo.toml` and uses
+the URI client's `[58300, 58399]` hopping window. `KESTREL_VERSION` can override
+the pinned version.
 It verifies the release tarball with a SHA-256
 checksum and a keyless cosign signature pinned to the release workflow and OIDC
 issuer, installs both binaries, writes `/etc/kestrel/server.toml`, starts
@@ -103,7 +103,7 @@ release tarball stops installation; build manually with the instructions below.
 ### Client Connection
 
 Install the `kestrel` binary from the
-[v3.1.0 release](https://github.com/BenjaminAnde/kestrel/releases/tag/v3.1.0)
+[v3.1.1 release](https://github.com/BenjaminAnde/kestrel/releases/tag/v3.1.1)
 or [build it from source](#building-from-source), then use the URI printed by
 the server in place of the example:
 
@@ -120,11 +120,12 @@ running with the supplied systemd services, cleanup hooks cover abrupt terminati
 
 For file-based configuration, start with [client.toml.example](client.toml.example)
 and [server.toml.example](server.toml.example). Set config permissions to `0600`
-before starting either binary; group or world access causes startup to fail.
+before starting either binary. Unix startup requires a regular file, rejects
+symlinks and any mode other than `0600`, and requires ownership by the effective
+UID or root.
 Use a public **IPv4 server endpoint**; IPv6 is supported inside the tunnel.
-Both example configs use `[30000, 40000]`; change the server range to
-`[58300, 58399]` when connecting with a URI, or keep matching ranges in both
-files when using `--config`.
+The installer, both example configs and URI clients use `[58300, 58399]`.
+Keep server and client ranges aligned when customizing `--config` files.
 
 ## Security & Threat Model
 
@@ -141,14 +142,15 @@ vulnerabilities through the [security policy](.github/SECURITY.md).
 
 ## Testing & Audits
 
-The [final release verification](AUDIT.md#итоговая-проверка-v310--2026-12-13),
-dated **2026-12-13**, records:
+The [v3.1.1 verification](docs/VERIFICATION_V311.md), dated **2026-12-13**, records
+the current checks. The [v3.1.0 audit](AUDIT.md) retains the earlier 94-test
+baseline and security review.
 
-| Check | Recorded v3.1.0 result |
+| Check | Recorded v3.1.1 result |
 | :--- | :--- |
-| Workspace unit and integration tests | **94 passed**, 0 failed, 0 ignored |
+| Workspace unit and integration tests | **99 passed**, 0 failed, 0 ignored |
 | Clippy, formatting and release build | PASS |
-| Production / test size budgets | **5161 / 5200** and **2247 / 2250** |
+| Production / test size budgets | **4925 / 5200** and **1999 / 2250**; Stage 0 **≤ 4980 / 2000** |
 | Fuzz target compilation | All **seven** targets compile |
 | Combat tests in Linux netns/veth | **`FAIL_COUNT=0`**, exit 0 |
 
@@ -170,13 +172,13 @@ Install [Rust 1.100.0](rust-toolchain.toml) with rustup and the Linux system
 dependencies listed in Quick Start, then build both binaries:
 
 ```bash
-git clone --branch v3.1.0 --depth 1 https://github.com/BenjaminAnde/kestrel.git
+git clone --branch v3.1.1 --depth 1 https://github.com/BenjaminAnde/kestrel.git
 cd kestrel
 cargo build --release --workspace --bins --locked
 sudo install -m 0755 target/release/kestrel target/release/kestreld /usr/local/bin/
 ```
 
-For an existing v3.1.0 checkout, run the final two commands. The outputs are
+For an existing v3.1.1 checkout, run the final two commands. The outputs are
 `target/release/kestrel` (client and key utilities) and
 `target/release/kestreld` (server). For a manual server setup, generate identity
 material with `kestrel --genkey --host <server-ipv4> --port 58321`, fill in the
@@ -196,11 +198,12 @@ Production code contains no `.unwrap()`, `.expect()`, `todo!()` or
 have their own implementations and review requirements.
 
 The [size check](scripts/check_loc.sh) counts production and test Rust
-separately. **5161 / 5200 production lines** leave 39 lines of headroom;
-**2247 / 2250 test lines** leave three. In-file tests, integration tests and
+separately. **4925 / 5200 production lines** leave 275 lines of headroom;
+**1999 / 2250 test lines** leave 251. In-file tests, integration tests and
 fuzz targets consume the test budget. Markdown, scripts and CI files are
-excluded. Reducing the implementation to 5,000 production and 2,000 test lines
-is a [roadmap goal](ROADMAP.md#planned-optimizations-loc-reduction).
+excluded. Stage 0 also meets its stricter **4980 / 2000** targets, with
+**55 / 1** lines of headroom; the [verification](docs/VERIFICATION_V311.md)
+records the separate 94-test Phase A checkpoint before behavior fixes.
 
 ## Documentation
 
@@ -208,7 +211,8 @@ is a [roadmap goal](ROADMAP.md#planned-optimizations-loc-reduction).
 | :--- | :--- |
 | [SPEC.md](SPEC.md) | Wire v3 handshake, framing, transport and routing |
 | [THREAT_MODEL.md](THREAT_MODEL.md) | Assets, adversaries, trust boundaries and residual risks |
-| [AUDIT.md](AUDIT.md) | Current audit findings and final v3.1.0 verification |
+| [AUDIT.md](AUDIT.md) | v3.1.0 security review and verification history |
+| [VERIFICATION_V311.md](docs/VERIFICATION_V311.md) | Stage 0 checkpoints, regressions and v3.1.1 checks |
 | [CHANGELOG.md](CHANGELOG.md) | Release history and compatibility changes |
 | [ROADMAP.md](ROADMAP.md) | Planned LoC reductions and future features |
 | [TECH_DEBT.md](docs/TECH_DEBT.md) | Current implementation limits and deferred engineering work |

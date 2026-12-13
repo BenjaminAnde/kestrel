@@ -676,7 +676,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-cli"
-version = "3.1.0"
+version = "3.1.1"
 dependencies = [
  "base64",
  "blake3",
@@ -688,6 +688,7 @@ dependencies = [
  "kestrel-stealth",
  "kestrel-transport",
  "kestrel-tun",
+ "rustix",
  "serde",
  "tokio",
  "toml",
@@ -695,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-crypto"
-version = "3.1.0"
+version = "3.1.1"
 dependencies = [
  "aes-gcm",
  "blake3",
@@ -711,7 +712,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-stealth"
-version = "3.1.0"
+version = "3.1.1"
 dependencies = [
  "blake3",
  "getrandom",
@@ -721,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-transport"
-version = "3.1.0"
+version = "3.1.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -735,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-tun"
-version = "3.1.0"
+version = "3.1.1"
 dependencies = [
  "bytes",
  "kestrel-crypto",
@@ -758,6 +759,12 @@ dependencies = [
  "cfg-if",
  "windows-link 0.2.1",
 ]
+
+[[package]]
+name = "linux-raw-sys"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "lock_api"
@@ -970,6 +977,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
 dependencies = [
  "semver",
+]
+
+[[package]]
+name = "rustix"
+version = "1.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+dependencies = [
+ "bitflags",
+ "errno",
+ "libc",
+ "linux-raw-sys",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

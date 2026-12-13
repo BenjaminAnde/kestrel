@@ -11,14 +11,13 @@ use kestrel_transport::{ClientTransport, FLAG_PROBE, HEADER_LEN, RecvEvent, Serv
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
-    match r {
-        Ok(v) => v,
-        Err(e) => panic!("unexpected error: {e:?}"),
-    }
+    r.unwrap_or_else(|e| panic!("unexpected error: {e:?}"))
 }
 
-fn take_raw(buf: &BytesMut, n: usize) -> Vec<u8> {
-    buf.get(..n).map(|v| v.to_vec()).unwrap_or_default()
+async fn datagram(srv: &ServerTransport) -> (BytesMut, SocketAddr) {
+    let mut buf = BytesMut::new();
+    let (_, from) = ok(ok(tokio::time::timeout(Duration::from_secs(2), srv.recv_from(&mut buf)).await));
+    (buf, from)
 }
 
 fn pair() -> (Session, Session) {
@@ -29,10 +28,16 @@ fn pair() -> (Session, Session) {
 }
 
 fn addr(s: &str) -> SocketAddr {
-    match s.parse() {
-        Ok(v) => v,
-        Err(e) => panic!("bad addr: {e}"),
-    }
+    ok(s.parse())
+}
+
+fn transports(cid: u64) -> (ClientTransport, ServerTransport, [u8; 32]) {
+    let (client, server) = pair();
+    let key = header_key(client.master_secret());
+    let srv = ok(ServerTransport::new(addr("127.0.0.1:0")));
+    let dest = ok(srv.socket().local_addr());
+    ok(srv.register(cid, dest, server));
+    (ok(ClientTransport::new(addr("127.0.0.1:0"), dest, dest, cid, client, None)), srv, key)
 }
 
 fn forged(flags: u8, cid: u64, seq: u64, payload: &[u8], key: &[u8; 32]) -> Vec<u8> {
@@ -48,18 +53,11 @@ fn forged(flags: u8, cid: u64, seq: u64, payload: &[u8], key: &[u8; 32]) -> Vec<
 
 #[tokio::test]
 async fn forged_replay_seq_does_not_poison_the_session() {
-    let (client_s, server_s) = pair();
-    let srv = ok(ServerTransport::new(addr("127.0.0.1:0")));
-    let srv_addr = ok(srv.socket().local_addr());
     let cid = 0xC0FFEEu64;
-    let hkey = header_key(client_s.master_secret());
-    let _ = srv.register(cid, srv_addr, server_s);
-    let mut client = ok(ClientTransport::new(addr("127.0.0.1:0"), srv_addr, srv_addr, cid, client_s, None));
+    let (mut client, srv, hkey) = transports(cid);
 
     ok(client.send(b"legit").await);
-    let mut buf = BytesMut::with_capacity(2048);
-    let (n, from) = ok(srv.recv_from(&mut buf).await);
-    let raw = take_raw(&buf, n);
+    let (raw, from) = datagram(&srv).await;
     assert_eq!(ok(srv.handle_datagram(&raw, from)).len(), 1);
 
     // Unauthenticated seq=u64::MAX with a garbage tag must fail AEAD and leave
@@ -68,20 +66,15 @@ async fn forged_replay_seq_does_not_poison_the_session() {
     assert!(srv.handle_datagram(&attack, from).is_err());
 
     ok(client.send(b"after").await);
-    let (n, from) = ok(srv.recv_from(&mut buf).await);
-    let raw = take_raw(&buf, n);
+    let (raw, from) = datagram(&srv).await;
     let out = ok(srv.handle_datagram(&raw, from));
     assert_eq!(out.into_iter().map(|v| v.2).collect::<Vec<_>>(), [b"after".to_vec()]);
 }
 
 #[tokio::test]
 async fn pong_in_tcp_fallback_restores_udp_without_blocking() {
-    let (client_s, server_s) = pair();
-    let srv = ok(ServerTransport::new(addr("127.0.0.1:0")));
-    let srv_addr = ok(srv.socket().local_addr());
     let cid = 0x5152u64;
-    let _ = srv.register(cid, srv_addr, server_s);
-    let mut c = ok(ClientTransport::new(addr("127.0.0.1:0"), srv_addr, srv_addr, cid, client_s, None));
+    let (mut c, srv, _) = transports(cid);
     c.set_verbose(true);
     let listener = ok(TcpListener::bind(addr("127.0.0.1:0")).await);
     let stream = ok(TcpStream::connect(ok(listener.local_addr())).await);
@@ -97,14 +90,9 @@ async fn pong_in_tcp_fallback_restores_udp_without_blocking() {
     let stable_port = c.probe_source_port();
     ok(c.send_probes().await);
     assert_eq!(c.probe_source_port(), stable_port, "probe source port changed");
-    let mut buf = BytesMut::with_capacity(2048);
-    let (n, from) = ok(srv.recv_from(&mut buf).await);
+    let (raw, from) = datagram(&srv).await;
     assert_eq!(from.port(), c.probe_source_port(), "probe source port differs from client log");
-    let raw = take_raw(&buf, n);
-    let hdr = match srv.check_probe(&raw) {
-        Some(v) => v,
-        None => panic!("probe rejected"),
-    };
+    let hdr = srv.check_probe(&raw).expect("probe rejected");
     ok(srv.reply_probe(hdr, from).await);
 
     let mut sentinel = false;
@@ -124,12 +112,8 @@ async fn pong_in_tcp_fallback_restores_udp_without_blocking() {
 #[tokio::test]
 async fn forged_probe_is_never_answered() {
     for masked in [true, false] {
-        let (_client_s, server_s) = pair();
-        let srv = ok(ServerTransport::new(addr("127.0.0.1:0")));
-        let srv_addr = ok(srv.socket().local_addr());
         let cid = 0x5150u64;
-        let hkey = header_key(server_s.master_secret());
-        let _ = srv.register(cid, srv_addr, server_s);
+        let (_, srv, hkey) = transports(cid);
 
         let attacker = ok(UdpSocket::bind(addr("127.0.0.1:0")).await);
         let from = ok(attacker.local_addr());
@@ -140,11 +124,8 @@ async fn forged_probe_is_never_answered() {
             let mask = header_mask(&hkey, wire.get(HEADER_LEN..).unwrap_or_default());
             apply_mask(wire.get_mut(..HEADER_LEN).unwrap_or_default(), &mask);
         }
-        ok(attacker.send_to(&wire, srv_addr).await);
-
-        let mut buf = BytesMut::with_capacity(2048);
-        let (n, _) = ok(srv.recv_from(&mut buf).await);
-        let raw = take_raw(&buf, n);
+        ok(attacker.send_to(&wire, ok(srv.socket().local_addr())).await);
+        let (raw, _) = datagram(&srv).await;
         // Same responder path as kestreld: check first, then reply.
         let mut replied = false;
         if let Some(h) = srv.check_probe(&raw) {

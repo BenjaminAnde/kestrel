@@ -1,23 +1,25 @@
-# Kestrel v3.1.0 — Roadmap
+# Kestrel v3.1.1 — Optimization and Feature Register
 
 Updated **2026-12-13**. This document consolidates the optimization register
 formerly in `OPT.md` and the feature proposals formerly in `IDEA.md`.
-Items below are proposals unless explicitly marked as implemented. They have
-no committed release date. [TECH_DEBT.md](docs/TECH_DEBT.md) describes current
-limitations; [AUDIT.md](AUDIT.md) records the completed release verification.
+Items below are proposals unless explicitly marked as implemented. The approved
+[v3.1.1–v3.2.5 plan](docs/ROADMAP_V325.md) assigns release scope and acceptance
+criteria. [TECH_DEBT.md](docs/TECH_DEBT.md) describes current limitations;
+[v3.1.1 verification](docs/VERIFICATION_V311.md) records Stage 0 checks.
 
-| v3.1.0 baseline | Current / ceiling | Headroom |
+| v3.1.1 implementation | Current / ceiling | Headroom |
 | :--- | ---: | ---: |
-| Production Rust LoC | **5161 / 5200** | 39 |
-| Test Rust LoC | **2247 / 2250** | 3 |
-| Tests / combat | **94 tests**, **`FAIL_COUNT=0`** | Recorded in the current audit |
+| Production Rust LoC | **4925 / 5200** | 275 |
+| Test Rust LoC | **1999 / 2250** | 251 |
+| Stage 0 target | **≤ 4980 / 2000** | 55 / 1 |
+| Tests | **99 passing** | 94 original plus five regressions |
 
 ## Planned Optimizations (LoC reduction)
 
-The cleanup target is **5,000 production / 2,000 test LoC**. Reaching it from
-v3.1.0 requires removing at least **161 production** and **247 test** code lines
-without losing behavior, assertions or regression coverage. The enforced
-ceilings remain **5,200 / 2,250** until changed through a separate policy decision.
+Stage 0 met its preliminary checkpoint at **4897 production / 1949 test LoC**
+with all **94 original tests** passing, before behavior fixes. The final
+implementation saves **236 production / 248 test** lines from v3.1.0 while
+adding regressions. The enforced ceilings remain **5,200 / 2,250**.
 
 The old register estimated savings against a different source snapshot. Many
 of those changes have already landed, and subsequent correctness fixes consumed
@@ -28,9 +30,9 @@ code budget.
 
 ### Next cleanup pass
 
-- [ ] Re-measure duplication in cryptography, handshake, transport, TUN and CLI
+- [x] Re-measure duplication in cryptography, handshake, transport, TUN and CLI
   code; replace repeated setup with small helpers where the error paths stay clear.
-- [ ] Compact test fixtures and use tables for equivalent cases while preserving
+- [x] Compact test fixtures and use tables for equivalent cases while preserving
   every assertion, negative case, direction and transport transition.
 - [ ] Measure remaining packet allocations and copies with the
   [benchmark method](BENCHMARKS.md) before changing buffer ownership.
@@ -46,11 +48,12 @@ directional FEC keys and update header hints on every rekey path.
 ### Original optimization register
 
 The identifiers are retained so audit references remain traceable. **Present**
-means the intended pattern or fix is visible in the v3.1.0 baseline; it offers
-no new savings. **Re-evaluate** means a fresh measurement and review are needed.
+means the intended pattern or fix is visible in the current implementation;
+**Completed in v3.1.1** identifies Stage 0 cleanup. **Re-evaluate** means a fresh
+measurement and review are needed.
 **Behavioral** items need their own design and regression evidence.
 
-| ID | Candidate / disposition | v3.1.0 status |
+| ID | Candidate / disposition | Current status |
 | :--- | :--- | :--- |
 | `OPT-C1` | Chain allocation overflow checks | Present |
 | `OPT-C2` | Simplify sequence increment after the explicit overflow guard | Present |
@@ -60,26 +63,26 @@ no new savings. **Re-evaluate** means a fresh measurement and review are needed.
 | `OPT-C6` | Enable dependency zeroization and document its scope | Enabled; preserve the guarantee |
 | `OPT-C7` | Remove a comment that only repeats adjacent assertions | Optional editorial cleanup; zero budget gain |
 | `OPT-C8` | Share handshake setup in crypto tests | Present (`pair`) |
-| `OPT-C9` | Table-drive equivalent replay-window tests with fresh state per case | Re-evaluate |
+| `OPT-C9` | Table-drive equivalent replay-window tests with fresh state per case | Present; verified for Stage 0 |
 | `OPT-C10` | Share `open0` round-trip setup | Present (`open0_roundtrip`) |
-| `OPT-S1` | Use early-return `let Some(...)` parsing | Present; inspect remaining duplication |
+| `OPT-S1` | Use early-return `let Some(...)` parsing | Completed in v3.1.1; handshake/admission paths |
 | `OPT-S2` | Copy BLAKE3 hash bytes directly into the fixed-size result | Present (`session_id_hash`) |
 | `OPT-S3` | Reuse the session-id hash within one handshake | Present |
 | `OPT-S4` | Reuse one timestamp within one handshake | Present |
 | `OPT-S5` | Simplify GREASE-value initialization without changing RNG order | Present |
 | `OPT-S6` | Build each padded application record in one vector | Present (`wrap_app_data`) |
-| `OPT-S7` | Consolidate overlapping public-address test cases | Re-evaluate |
-| `OPT-S8` | Share replay/relay test setup while retaining distinct cases | Re-evaluate |
+| `OPT-S7` | Consolidate overlapping public-address test cases | Completed in v3.1.1 |
+| `OPT-S8` | Share replay/relay test setup while retaining distinct cases | Completed in v3.1.1 |
 | `OPT-S9` | Remove an unused `bytes` dependency if still unused | Re-evaluate; no Rust LoC gain |
 | `OPT-T1` | Propagate lock errors with `map_err`; preserve intentional fallback branches | Present in error-returning paths |
-| `OPT-T2` | Simplify checked UDP header writes | Re-evaluate |
+| `OPT-T2` | Simplify checked UDP header writes | Completed in v3.1.1 (`data_aad`, `finish_udp`) |
 | `OPT-T3` | Share FEC length parsing and datagram sealing | Present (`parse_lens`, `seal_fec_dg`) |
 | `OPT-T4` | Share directional header/FEC key derivation | Present (`KeyMaterial`); retain cross-direction forgery regression |
-| `OPT-T5` | Reuse the mask helper for unmasking | Re-evaluate |
+| `OPT-T5` | Reuse the mask helper for unmasking | Completed in v3.1.1; common mask/header helpers |
 | `OPT-T6` | Copy the header-mask hash prefix as a slice | Present |
 | `OPT-T7` | Reset `QualityMonitor` through its default state | Present |
-| `OPT-T8` | Share IPv4/IPv6 trie-bit extraction | Re-evaluate |
-| `OPT-T9` | Share IPv6 interface configuration | Re-evaluate |
+| `OPT-T8` | Share IPv4/IPv6 trie-bit extraction | Completed in v3.1.1 |
+| `OPT-T9` | Share IPv6 interface configuration | Completed in v3.1.1 (`configure_addr`) |
 | `OPT-T10` | Document the key hint as eight bytes | Corrected in the current specification |
 | `OPT-T11` | Remove stale audit comments while preserving invariants and lock rationale | Editorial review; zero budget gain |
 | `OPT-T12` | Keep data AAD in a stack array | Present |
@@ -90,16 +93,16 @@ no new savings. **Re-evaluate** means a fresh measurement and review are needed.
 | `OPT-T17` | Merge peer lock scopes around AEAD or omit socket reloads | **Rejected:** violates lock/rebind invariants |
 | `OPT-T18` | Reuse transport test result helpers | Present; inspect remaining fixtures |
 | `OPT-T19` | Share raw datagram extraction in security tests | Re-evaluate |
-| `OPT-T20` | Share FEC/socket fixtures and table-drive QualityMonitor cases | Partially present; preserve every assertion |
+| `OPT-T20` | Share FEC/socket fixtures and table-drive QualityMonitor cases | Completed in v3.1.1 |
 | `OPT-X1` | Share common config validation | Present (`validate_common`) |
 | `OPT-X2` | Share validated TOML loading | Present (`load`) |
 | `OPT-X3` | Share `nft` subprocess setup | Present (`nft_apply`) |
 | `OPT-X4` | Reuse server receive buffers across datagrams | Applied in prior optimization; profile remaining allocations |
-| `OPT-X5` | Reuse the hashed connection-id log tag | Re-evaluate |
+| `OPT-X5` | Reuse the hashed connection-id log tag | Completed in v3.1.1; cached per connection |
 | `OPT-X6` | Table-drive ACL tests | Present |
 | `OPT-X7` | Simplify test-only parser setup | Re-evaluate; `.expect()` is allowed only in tests |
 | `OPT-X8` | Share CLI handshake fixtures | Partially present; preserve protocol checks |
-| `OPT-X9` | Table-drive route-undo arguments | Re-evaluate |
+| `OPT-X9` | Table-drive route-undo arguments | Completed in v3.1.1 |
 | `OPT-X10` | Reuse the combat diagnostic file list | Present |
 | `OPT-X11` | Remove duplicate harness comments/log wording | Re-evaluate; zero Rust LoC gain |
 | `OPT-X12` | Remove unreachable installer fallback code | Re-evaluate; preserve artifact verification |
@@ -183,15 +186,14 @@ size check.
 - [ ] Add a Prometheus endpoint for active peers, traffic, FEC recovery and
   replay rejection counters, with access control and bounded label cardinality.
 - [ ] Add structured `tracing` JSON output with explicit secret and metadata
-  handling. Neither a metrics endpoint nor a management panel ships in v3.1.0.
+  handling. Neither a metrics endpoint nor a management panel ships in v3.1.1.
 
 ### Suggested order
 
-1. Recover test and production headroom, establish tunnel benchmarks and
-   broaden stateful regression coverage.
-2. Address the remaining protocol/lifecycle limitations and obtain a human audit.
-3. Evaluate Docker packaging and a TUI as smaller ecosystem projects, then use
-   measured network behavior to prioritize additional transports and clients.
+1. Stage 0 has recovered test and production headroom. Preserve its checkpoints
+   and regression coverage.
+2. Follow the approved plan for Wire v4 protocol fixes, data-plane measurements,
+   control-plane work, ecosystem support and an independent human audit.
 
 Release planning and acceptance criteria belong in [RELEASE.md](RELEASE.md);
 none of these proposals is a claim of a feature already shipped.
