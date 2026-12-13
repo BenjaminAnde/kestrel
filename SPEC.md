@@ -75,8 +75,13 @@ an operational policy, not an enforced three-key limit. The ClientHello carries
 extension `0x4B45` with `BLAKE3(EK)[0..4]` so the server selects the correct
 decapsulation key (ML-KEM implicit rejection makes trial decapsulation impossible).
 `kestrel --rotate --config server.toml --host <ip>` prints a `[[rotation_keys]]`
-block and the new `kestrel://` URI. The operator applies the configuration,
-restarts the server to load it and distributes the URI.
+block and the new `kestrel://` URI. Apply the block, request a reload with
+`SIGHUP` or the local `rotate` command and distribute the URI. For new
+handshakes the server publishes the complete primary/rotation key set, derived
+PSK secrets and `client_quotas` together. A failed reload preserves the previous
+snapshot. The previous PSK is accepted for 60 seconds after a change, with
+confirmation under the matching secret. KEM overlap is explicit through
+`rotation_keys`. Active sessions, replay history and spent quotas survive a reload.
 
 ## 4. Handshake: Hybrid PQ Inside a Chrome-Shaped TLS 1.3 ClientHello
 
@@ -178,7 +183,9 @@ of the already-read bytes to `fallback_addr`. A read timeout after an incomplete
 
 Relays are bounded by a global semaphore (64 concurrent sessions), a per-IP rate
 limit (8 relay attempts / 10 s), and a single 300 s deadline covering the whole
-`handle()` call (10 s to obtain a permit). Authentic admission uses the identity
+`handle()` call (10 s to obtain a permit). Eleven one-second buckets reclaim
+expired IP records, with the exact window checked on access and a cap of 8192
+tracked addresses. Authentic admission uses the identity
 quotas above. When a relay succeeds,
 the decoy provides its own TLS response and certificate. Limits, timeouts and
 connection errors may close the connection; no Kestrel protocol error is emitted.
@@ -408,9 +415,15 @@ before any fallback state is installed.
 `AllowedIps` is a binary radix trie over IPv4/IPv6 prefixes with longest-prefix
 matching. Outbound packets are routed by destination; inbound decrypted packets
 are accepted only if their source matches the peer's assigned entry. Peers
-receive `10.0.0.X/32` and `fd00:6b65:7374::X/64` (the IPv6 suffix mirrors the
-IPv4 host part). Dynamic host routes are added on connect and removed after
-180 s of inactivity.
+receive a host address from `tunnel_cidr` (IPv4 `/16` through `/24`, default
+`/24` around server `tun_ip`). The allocator skips network, broadcast and server,
+advancing a cyclic cursor. The low 16 bits of `fd00:6b65:7374::/64` encode the
+full host offset. If the server IPv6 suffix differs from the server IPv4 host
+offset, those two offsets are exchanged to reserve the server address. The
+Wire v4 assignment carries no mask. Clients explicitly configure a custom CIDR
+for assignment checks, interface routes, ACLs and TCP failover. Unconfigured
+clients retain the original `10.0.0.2` through `10.0.0.254` validation.
+Dynamic owners are removed on local `kick` or by the 180-second idle reaper.
 
 Malformed and unsupported headers fail closed: IPv4 `IHL != 5` and truncated
 IPv4/IPv6 headers are rejected by the shared address parser. The CLI's
@@ -456,7 +469,8 @@ neighbor resolution working when the neighbor cache expires.
 - Cryptographic primitives come from RustCrypto and supporting Rust libraries;
   Kestrel's composition and wire protocol are custom. Runtime CPU detection
   selects the AEAD; dependency assurance does not establish a protocol audit.
-  Console logs carry only `BLAKE3(conn_id)[0..4]`; assigned tunnel IPs are printed
-  only with `--verbose`.
+  Connection identifiers in logs use `BLAKE3(conn_id)[0..4]`. The optional
+  `0600` Unix socket checks the caller's UID and exposes peer addresses and
+  counters to the daemon owner. See [local administration](README.md#local-administration).
 - **Audit notice:** Four AI-assisted audits informed the implementation. It has
   not received an independent human security audit. See [AUDIT.md](AUDIT.md).

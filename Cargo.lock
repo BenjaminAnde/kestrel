@@ -676,7 +676,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-cli"
-version = "3.2.2"
+version = "3.2.4"
 dependencies = [
  "base64",
  "blake3",
@@ -684,6 +684,7 @@ dependencies = [
  "clap",
  "getrandom",
  "hex",
+ "ipnet",
  "kestrel-crypto",
  "kestrel-stealth",
  "kestrel-transport",
@@ -691,13 +692,15 @@ dependencies = [
  "nix",
  "rustix",
  "serde",
+ "serde_json",
  "tokio",
  "toml",
+ "zeroize",
 ]
 
 [[package]]
 name = "kestrel-crypto"
-version = "3.2.2"
+version = "3.2.4"
 dependencies = [
  "aes-gcm",
  "blake3",
@@ -713,21 +716,23 @@ dependencies = [
 
 [[package]]
 name = "kestrel-stealth"
-version = "3.2.2"
+version = "3.2.4"
 dependencies = [
  "blake3",
  "getrandom",
  "kestrel-crypto",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
 name = "kestrel-transport"
-version = "3.2.2"
+version = "3.2.4"
 dependencies = [
  "blake3",
  "bytes",
  "getrandom",
+ "ipnet",
  "kestrel-crypto",
  "kestrel-stealth",
  "kestrel-tun",
@@ -738,9 +743,10 @@ dependencies = [
 
 [[package]]
 name = "kestrel-tun"
-version = "3.2.2"
+version = "3.2.4"
 dependencies = [
  "bytes",
+ "ipnet",
  "kestrel-crypto",
  "tokio",
  "tun",

@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Kestrel v3.2.2 — one-liner VPS installer for Linux (x86_64 / aarch64).
+# Kestrel v3.2.4 — one-liner VPS installer for Linux (x86_64 / aarch64).
 #
-#   curl -fsSL https://raw.githubusercontent.com/BenjaminAnde/kestrel/v3.2.2/scripts/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/BenjaminAnde/kestrel/v3.2.4/scripts/install.sh | sudo bash
 #
-# Overrides: KESTREL_REPO=owner/repo KESTREL_VERSION=v3.2.2 KESTREL_HOST=1.2.3.4
+# Overrides: KESTREL_REPO=owner/repo KESTREL_VERSION=v3.2.4 KESTREL_HOST=1.2.3.4
 #            KESTREL_PORT=58321 KESTREL_SNI=cloudflare.com KESTREL_MBPS=200
 set -euo pipefail
 
 REPO="${KESTREL_REPO:-BenjaminAnde/kestrel}"
 # Standalone `curl | bash` has no Cargo.toml; keep the fallback in sync with
 # the workspace version (CI job `installer-version` checks both).
-VERSION_DEFAULT=v3.2.2
+VERSION_DEFAULT=v3.2.4
 VERSION="${KESTREL_VERSION:-$VERSION_DEFAULT}"
 SNI="${KESTREL_SNI:-cloudflare.com}"
 PORT="${KESTREL_PORT:-58321}"
@@ -125,6 +125,7 @@ server_seed_hex = "${SEED}"
 tun_name = "kestrel0"
 tun_ip = "10.0.0.1"
 tun_ip6 = "fd00:6b65:7374::1"
+# control_socket = "/run/kestrel/kestreld.sock"
 allowed_ips = ["10.0.0.0/24", "fd00:6b65:7374::/64"]
 brutal_mbps = ${MBPS}
 udp_port_range = [58300, 58399] # BLAKE3 port hopping window
@@ -145,12 +146,15 @@ Type=simple
 User=root
 Group=root
 ExecStart=${PREFIX}/bin/kestreld --config ${CONF_DIR}/server.toml
+ExecReload=/bin/kill -HUP \$MAINPID
 ExecStopPost=${PREFIX}/bin/kestreld --cleanup
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
+RuntimeDirectory=kestrel
+RuntimeDirectoryPreserve=yes
 ReadWritePaths=${CONF_DIR}
 Restart=always
 RestartSec=2

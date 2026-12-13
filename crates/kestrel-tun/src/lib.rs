@@ -11,6 +11,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, RwLock};
 
 use bytes::BytesMut;
+use ipnet::Ipv4Net;
 use kestrel_crypto::HEADROOM;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
@@ -84,17 +85,15 @@ pub struct OsTun {
 
 impl OsTun {
     pub async fn create_with_addr(name: &str, addr: &str) -> Result<Self, TunError> {
-        let ip = addr.parse::<IpAddr>().map_err(|e| TunError::Format(e.to_string()))?;
-        let mut cfg = tun::Configuration::default();
-        cfg.tun_name(name).address(addr).netmask("255.255.255.0").mtu(TUN_MTU).up();
-        let mut dev = tun::create(&cfg)?;
+        let ip = addr.parse::<Ipv4Addr>().map_err(|e| TunError::Format(e.to_string()))?;
+        Self::create_with_net(name, Ipv4Net::new(ip, 24).map_err(|_| TunError::Length)?).await
+    }
 
-        dev.enabled(true)?;
-        dev.set_mtu(TUN_MTU)?;
-        if ip.is_ipv4() {
-            dev.set_netmask(IpAddr::V4(Ipv4Addr::new(255, 255, 255, 0)))?;
-        }
-        Self::configure_addr(name, ip).await?;
+    pub async fn create_with_net(name: &str, addr: Ipv4Net) -> Result<Self, TunError> {
+        let mut cfg = tun::Configuration::default();
+        cfg.tun_name(name).address(addr.addr()).netmask(addr.netmask()).mtu(TUN_MTU).up();
+        let dev = tun::create(&cfg)?;
+        Self::configure_addr(name, "-4", addr.to_string(), addr.trunc().to_string()).await?;
         let real_name = dev.tun_name()?;
         let async_dev = tun::AsyncDevice::new(dev)?;
         let (writer, reader) = async_dev.split()?;
@@ -114,21 +113,18 @@ impl OsTun {
     }
 
     pub async fn reconfigure_v4(&self, ip: Ipv4Addr) -> Result<(), TunError> {
-        Self::configure_addr(&self.name, IpAddr::V4(ip)).await
+        self.reconfigure_net(Ipv4Net::new(ip, 24).map_err(|_| TunError::Length)?).await
+    }
+
+    pub async fn reconfigure_net(&self, ip: Ipv4Net) -> Result<(), TunError> {
+        Self::configure_addr(&self.name, "-4", ip.to_string(), ip.trunc().to_string()).await
     }
 
     pub async fn reconfigure_v6(&self, ip: Ipv6Addr) -> Result<(), TunError> {
-        Self::configure_addr(&self.name, IpAddr::V6(ip)).await
+        Self::configure_addr(&self.name, "-6", format!("{ip}/64"), format!("{ip}/64")).await
     }
 
-    async fn configure_addr(name: &str, ip: IpAddr) -> Result<(), TunError> {
-        let (family, prefix, route) = match ip {
-            IpAddr::V4(v4) => {
-                let [a, b, c, _] = v4.octets();
-                ("-4", format!("{v4}/24"), format!("{a}.{b}.{c}.0/24"))
-            }
-            IpAddr::V6(v6) => ("-6", format!("{v6}/64"), format!("{v6}/64")),
-        };
+    async fn configure_addr(name: &str, family: &str, prefix: String, route: String) -> Result<(), TunError> {
         Self::run_ip(&[family, "addr", "replace", &prefix, "dev", name]).await?;
         Self::run_ip(&["link", "set", "dev", name, "mtu", "1340", "up"]).await?;
         Self::run_ip(&[family, "route", "replace", &route, "dev", name]).await

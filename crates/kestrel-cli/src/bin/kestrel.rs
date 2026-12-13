@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 
-use std::net::Ipv4Addr;
+use ipnet::Ipv4Net;
 use std::time::Duration;
 
 use bytes::BytesMut;
 use clap::Parser;
 use kestrel_cli::{
-    ClientConfig, ConnectionUri, RouteGuard, blocked_packet, build_allowed, cid_tag, decode_ek, decode_psk, genkey, load_client, load_server, read_assign_frame, resync_allowed, rotate_key,
-    run_panic_undo, stealth_config, terminated, validate_auto_route, validate_client,
+    ClientConfig, ConnectionUri, RouteGuard, cid_tag, decode_ek, decode_psk, genkey, load_client, load_server, resync_in, rotate_key, run_panic_undo, stealth_config, terminated, tunnel_net,
+    valid_packet_in, validate_auto_route, validate_client,
 };
 use kestrel_transport::{ClientTransport, RecvEvent, TransportError, UDP_BUFFER_LEN, client_handshake};
 use kestrel_tun::{AllowedIps, OsTun};
@@ -56,12 +56,12 @@ async fn establish(
     scfg: &kestrel_stealth::StealthConfig,
     cfg: &ClientConfig,
     verbose: bool,
-) -> Result<(ClientTransport, Ipv4Addr, std::net::Ipv6Addr), String> {
+) -> Result<(ClientTransport, Ipv4Net, std::net::Ipv6Addr), String> {
     let mut stream = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(server)).await.map_err(|_| "TCP connect timeout".to_string())?.map_err(|e| e.to_string())?;
     let mut session = client_handshake(&mut stream, ek, scfg, Duration::from_secs(5)).await.map_err(|e| format!("{e:?}"))?;
-    let (cid, ip4, ip6) = read_assign_frame(&mut stream, &mut session).await?;
-    let tunnel_ip = if cfg.assign_ip_from_server { ip4 } else { cfg.tun_ip.parse::<Ipv4Addr>().map_err(|e| e.to_string())? };
-    let tunnel_ip6 = if cfg.assign_ip_from_server { ip6 } else { cfg.tun_ip6.parse::<std::net::Ipv6Addr>().map_err(|e| e.to_string())? };
+    let net = cfg.tunnel_cidr.as_deref().map(|s| tunnel_net(Some(s), None)).transpose().map_err(|e| format!("{e:?}"))?;
+    let (cid, ip4, ip6) = kestrel_transport::read_assignment_in(&mut stream, &mut session, Duration::from_secs(5), net).await.map_err(|e| format!("{e:?}"))?;
+    let tunnel_ip = Ipv4Net::new(ip4, net.map_or(24, |v| v.prefix_len())).map_err(|e| e.to_string())?;
     drop(stream);
     let hop_secret = blake3::derive_key("Kestrel-v4/hop", session.master_secret());
     let mut transport = ClientTransport::new(([0, 0, 0, 0], 0).into(), server, server, cid, session, cfg.brutal_mbps).map_err(|e| format!("{e:?}"))?;
@@ -69,7 +69,8 @@ async fn establish(
         transport.set_hop_schedule(range, hop_secret);
     }
     transport.set_verbose(verbose);
-    Ok((transport, tunnel_ip, tunnel_ip6))
+    transport.tunnel_cidr = net;
+    Ok((transport, tunnel_ip, ip6))
 }
 
 async fn reconnect(transport: &mut ClientTransport, server: std::net::SocketAddr, ek: &[u8], scfg: &kestrel_stealth::StealthConfig, cfg: &ClientConfig, device: &OsTun, verbose: bool) {
@@ -79,7 +80,7 @@ async fn reconnect(transport: &mut ClientTransport, server: std::net::SocketAddr
         match establish(server, ek, scfg, cfg, verbose).await {
             Ok((t, ip4, ip6)) => {
                 *transport = t;
-                let _ = device.reconfigure_v4(ip4).await;
+                let _ = device.reconfigure_net(ip4).await;
                 let _ = device.reconfigure_v6(ip6).await;
                 eprintln!("kestrel reconnected");
                 return;
@@ -96,7 +97,7 @@ async fn reconnect(transport: &mut ClientTransport, server: std::net::SocketAddr
 /// Must run at the top of every loop iteration: `reconnect()` and TCP failover
 /// both replace the session with a server-assigned, different conn_id.
 fn resync(t: &ClientTransport, cid: &mut u64, allowed: &mut AllowedIps) {
-    if let Err(e) = resync_allowed(cid, allowed, t.conn_id) {
+    if let Err(e) = resync_in(cid, allowed, t.conn_id, t.tunnel_cidr) {
         die(e);
     }
 }
@@ -156,9 +157,7 @@ async fn main() {
     if let Err(e) = validate_auto_route(&cfg, args.no_auto_route) {
         die(e);
     }
-    let mut check = cfg.clone();
-    check.auto_route = true;
-    if let Err(e) = validate_client(&check) {
+    if let Err(e) = validate_client(&cfg) {
         die(e);
     }
     let server: std::net::SocketAddr = cfg.server.parse().unwrap_or_else(|e| die(e));
@@ -168,17 +167,12 @@ async fn main() {
     scfg.client_id = cfg.client_id;
 
     let (mut transport, tunnel_ip, tunnel_ip6) = establish(server, &ek, &scfg, &cfg, args.verbose).await.unwrap_or_else(|e| die(e));
-    let tun = OsTun::create_with_addr(&cfg.tun_name, &tunnel_ip.to_string()).await.unwrap_or_else(|e| die(e));
-    // Reassert the address/route granted in the assign frame before the main
-    // loop, even if the interface was created with a different IP.
-    if let Err(e) = tun.reconfigure_v4(tunnel_ip).await {
-        die(e);
-    }
+    let tun = OsTun::create_with_net(&cfg.tun_name, tunnel_ip).await.unwrap_or_else(|e| die(e));
     if let Err(e) = tun.reconfigure_v6(tunnel_ip6).await {
         die(e);
     }
     if args.verbose {
-        eprintln!("tun {} up -> {}/24", cfg.tun_name, tunnel_ip);
+        eprintln!("tun {} up -> {}", cfg.tun_name, tunnel_ip);
     }
     let _route_guard = if cfg.auto_route {
         let mut g = RouteGuard::empty();
@@ -194,9 +188,9 @@ async fn main() {
     if let Err(e) = tun.add_routes(&cfg.allowed_ips).await {
         die(e);
     }
-    // Final reassert after adding the default route: keep /24 and UP intact
+    // Final reassert after adding the default route: keep the prefix and UP intact
     // when the routing table changes.
-    if let Err(e) = tun.reconfigure_v4(tunnel_ip).await {
+    if let Err(e) = tun.reconfigure_net(tunnel_ip).await {
         die(e);
     }
     if let Err(e) = tun.reconfigure_v6(tunnel_ip6).await {
@@ -216,7 +210,7 @@ async fn main() {
     let mut udp_buf = [0; UDP_BUFFER_LEN];
     let verbose = args.verbose;
     let mut cid = transport.conn_id;
-    let mut allowed = build_allowed(&["10.0.0.0/24".into(), "fd00:6b65:7374::/64".into()], cid).unwrap_or_else(|e| die(e));
+    let mut allowed = kestrel_cli::build_allowed(&[tunnel_ip.trunc().to_string(), "fd00:6b65:7374::/64".into()], cid).unwrap_or_else(|e| die(e));
     eprintln!("kestrel connected to {server} (peer {})", cid_tag(cid));
     let mut term = signal(SignalKind::terminate()).ok();
     let mut usr1 = signal(SignalKind::user_defined1()).ok();
@@ -230,7 +224,7 @@ async fn main() {
             read = tun.recv_packet(&mut tun_buf) => {
                 let Ok(n) = read else { die("TUN read failed") };
                 let p = &tun_buf[..n];
-                if blocked_packet(p) { continue; }
+                if !valid_packet_in(p, transport.tunnel_cidr) { continue; }
                 let result = tokio::time::timeout(Duration::from_secs(15), transport.send(p)).await.unwrap_or(Err(TransportError::Timeout));
                 if let Err(e) = result {
                     eprintln!("send: {e:?}");
@@ -246,7 +240,7 @@ async fn main() {
                     Ok(None | Some(RecvEvent::Pong | RecvEvent::TcpDisconnected)) => {}
                     Ok(Some(RecvEvent::Data(p))) => {
                         if p.is_empty() { continue; }
-                        if !allowed.allows_in(&p, cid) || blocked_packet(&p) { eprintln!("drop spoofed downlink packet"); }
+                        if !allowed.allows_in(&p, cid) || !valid_packet_in(&p, transport.tunnel_cidr) { eprintln!("drop spoofed downlink packet"); }
                         else if let Err(e) = tun.send_packet(&p).await { eprintln!("tun write: {e:?}"); }
                     }
                     Err(e) => {

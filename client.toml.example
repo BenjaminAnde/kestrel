@@ -5,6 +5,7 @@ client_id = [0, 0, 0, 0]             # optional; assign a distinct id per client
 sni = "cloudflare.com"
 tun_name = "kestrel0"
 tun_ip = "10.0.0.2"
+# tunnel_cidr = "10.0.0.0/22"          # match a custom server pool
 tun_ip6 = "fd00:6b65:7374::2"
 assign_ip_from_server = true
 allowed_ips = ["0.0.0.0/0", "::/0"]

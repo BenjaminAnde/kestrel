@@ -1,17 +1,29 @@
-# Kestrel v3.2.2 — Optimization and Feature Register
+# Kestrel v3.2.4 — Optimization and Feature Register
 
 Updated **2026-12-13**. This document consolidates the optimization register
 formerly in `OPT.md` and the feature proposals formerly in `IDEA.md`.
 Items below are proposals unless explicitly marked as implemented. The approved
 [v3.1.1–v3.2.5 plan](docs/ROADMAP_V325.md) assigns release scope and acceptance
 criteria. [TECH_DEBT.md](docs/TECH_DEBT.md) describes current limitations.
-The [Stage 2 verification](docs/VERIFICATION_V322.md) records the v3.2.2 checks.
+The [Stage 3 verification](docs/VERIFICATION_V324.md) records the v3.2.4 checks.
 
-| v3.2.2 implementation | Current / ceiling | Headroom |
+| v3.2.4 implementation | Current / ceiling | Headroom |
 | :--- | ---: | ---: |
-| Production Rust LoC | **4815 / 5200** | 385 |
-| Test Rust LoC | **2199 / 2250** | 51 |
-| Stage 2 target | **≤ 5100 / 2200** | 285 / 1 |
+| Production Rust LoC | **5011 / 5200** | 189 |
+| Test Rust LoC | **2220 / 2250** | 30 |
+| Stage 3 target | **≤ 5160 / 2220** | 149 / 0 |
+
+## Stage 3 · v3.2.4 — Closed
+
+All **109** [v3.2.2 tests](docs/VERIFICATION_V322.md) plus five regressions
+pass on Wire v4. The [operator guide](README.md#local-administration) covers
+the `0600` Unix control socket, live KEM, PSK and quota reload via `SIGHUP`
+or `rotate`, `kick`, `--log-json` and Prometheus metrics. The `tunnel_cidr`
+pool supports `/24` through `/16` and tracks both address families through
+migration. `MED-10` is closed with amortized O(1) relay expiry and per-peer
+probe counters. The local `/22` tunnel delivered 320/320 ping replies across
+live key changes. Both earlier Wire v4 versions passed IPv4 and IPv6 checks in
+both roles. Large-scale load and WAN measurements remain open.
 
 ## Stage 2 · v3.2.2 — Closed
 
@@ -169,8 +181,9 @@ size check.
   the core's memory-safety and platform assumptions.
 - [ ] Add SOCKS5 / HTTP CONNECT inbound for a client mode without TUN, including
   RFC 1928 TCP and UDP ASSOCIATE behavior.
-- [ ] Design an authenticated Unix socket API for peer inspection, key rotation
-  and statistics, with a CLI and optional web administration UI.
+- [x] Add owner-only Unix socket commands for peer inspection, session removal,
+  key rotation and statistics in v3.2.4.
+- [ ] Evaluate an administration CLI and a web UI for the local socket.
 
 ### Protocol and traffic shaping
 
@@ -187,14 +200,14 @@ size check.
 
 ### Observability
 
-- [ ] Add a Prometheus endpoint for active peers, traffic, FEC recovery and
-  replay rejection counters, with access control and bounded label cardinality.
-- [ ] Add structured `tracing` JSON output with explicit secret and metadata
-  handling. A metrics endpoint and a management panel remain future work.
+- [x] Export peers, handshakes, decoy relays, traffic, FEC and failover through
+  the local `metrics` command with bounded label cardinality.
+- [x] Add `kestreld --log-json` with a fixed event schema and hashed `cid_tag`.
+- [ ] Evaluate separate replay-rejection metrics and cross-component tracing.
 
 ### Suggested order
 
 1. Preserve Wire v4 compatibility and budget for new tests before adding features.
-2. Follow the [approved plan](docs/ROADMAP_V325.md) for control-plane work,
-   ecosystem support and an independent human audit. Use the
+2. Follow the [approved plan](docs/ROADMAP_V325.md) for ecosystem support,
+   WAN testing and an independent human audit. Use the
    [release checklist](RELEASE.md) for each release.

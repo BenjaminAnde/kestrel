@@ -32,8 +32,7 @@ fn assign_invalid_ip_rejected() {
         assert!(!valid_tunnel_ip(bad), "accepted {bad}");
         let (mut client, mut server) = ok(session_pair());
         let frame = ok(make_assign_frame(&mut server, cid, bad, good6));
-        let app = unwrap_app_data(&frame).expect("appdata");
-        let ct = app.get(11..).expect("assign ciphertext");
+        let ct = unwrap_app_data(&frame).and_then(|app| app.get(11..)).expect("assign ciphertext");
         assert!(parse_assign_frame(ct, cid, &mut client).is_err(), "accepted {bad}");
     }
     assert!(valid_tunnel_ip(Ipv4Addr::new(10, 0, 0, 2)));
@@ -42,8 +41,7 @@ fn assign_invalid_ip_rejected() {
 
 #[test]
 fn rekey_frame_loss_survives() {
-    let cid = 7u64;
-    let (mut client, mut server) = ok(session_pair());
+    let (cid, (mut client, mut server)) = (7, ok(session_pair()));
     let (frame, input) = ok(make_rekey_frame(&mut server, cid));
     // Attempt 1 is dropped on the wire; attempt 2 retransmits the same bytes.
     let seq = u64::from_be_bytes(frame.get(11..19).and_then(|v| v.try_into().ok()).expect("seq"));
@@ -127,10 +125,7 @@ fn config_rejects_world_readable() {
 #[test]
 fn reconnect_downlink_accepted() {
     let (old_cid, new_cid) = (0x1111_2222_3333_4444u64, 0xABCD_EF01_2345_6789u64);
-    let mut cid = old_cid;
-    let mut allowed = ok(kestrel_cli::build_allowed(&["10.0.0.0/24".into()], cid));
-    let mut pkt = vec![0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0];
-    pkt.extend_from_slice(&[10, 0, 0, 2, 10, 0, 0, 1]);
+    let (mut cid, mut allowed, pkt) = downlink(old_cid);
     assert!(allowed.allows_in(&pkt, old_cid));
     assert!(!allowed.allows_in(&pkt, new_cid));
     ok(resync_allowed(&mut cid, &mut allowed, new_cid));
@@ -154,17 +149,16 @@ fn migration_with_distinct_cids_works() {
     assert_eq!(&b[HEADROOM..], body);
 }
 
+fn downlink(cid: u64) -> (u64, kestrel_tun::AllowedIps, [u8; 20]) {
+    (cid, ok(build_allowed(&["10.0.0.0/24".into()], cid)), [0x45, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0, 10, 0, 0, 2, 10, 0, 0, 1])
+}
 #[test]
 fn failback_preserves_assigned_ip_and_acl() {
     let (old, other, new) = (0x1111_2222_3333_4444u64, 0xAAAA_BBBB_CCCC_DDDDu64, 0x9999_8888_7777_6666u64);
-    let mut allowed = ok(build_allowed(&["10.0.0.0/24".into()], old));
-    let ip2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-    allowed.add_host(ip2, old);
+    let (mut cid, mut allowed, mut p) = downlink(old);
+    allowed.add_host(Ipv4Addr::new(10, 0, 0, 2).into(), old);
     allowed.add_host(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)), other);
-    let mut cid = old;
     ok(resync_allowed(&mut cid, &mut allowed, new));
-    let mut p = vec![0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0];
-    p.extend_from_slice(&[10, 0, 0, 2, 10, 0, 0, 1]);
     assert!(allowed.allows_in(&p, new)); // same assigned IP, new cid
     p[12..16].copy_from_slice(&[10, 0, 0, 3]);
     assert!(allowed.allows_in(&p, other)); // second peer keeps its owner

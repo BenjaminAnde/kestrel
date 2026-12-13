@@ -8,11 +8,13 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use ipnet::Ipv4Net;
 use kestrel_crypto::KemKeySet;
 use kestrel_stealth::{StealthConfig, valid_dns_name, wrap_app_data};
 pub use kestrel_transport::{valid_tunnel_ip, valid_tunnel_ip6};
 use kestrel_tun::{AllowedIps, TunError, system_command, system_command_async};
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
 
 pub fn cid_tag(cid: u64) -> String {
     let h = blake3::hash(&cid.to_be_bytes());
@@ -21,10 +23,13 @@ pub fn cid_tag(cid: u64) -> String {
 
 /// Block loopback/link-local/LAN, except the Kestrel TUN `10.0.0.0/24`.
 pub fn is_forbidden_dst(ip: IpAddr) -> bool {
+    forbidden(ip, None)
+}
+fn forbidden(ip: IpAddr, net: Option<Ipv4Net>) -> bool {
     match ip {
         IpAddr::V4(v) => {
             let [a, b, c, _] = v.octets();
-            let tunnel = a == 10 && b == 0 && c == 0;
+            let tunnel = v.is_private() && net.map_or([a, b, c] == [10, 0, 0], |n| n.contains(&v));
             !tunnel
                 && (a == 0
                     || a == 10
@@ -37,7 +42,7 @@ pub fn is_forbidden_dst(ip: IpAddr) -> bool {
                     || a >= 224)
         }
         IpAddr::V6(v) => match v.to_ipv4_mapped() {
-            Some(v4) => is_forbidden_dst(IpAddr::V4(v4)),
+            Some(v4) => forbidden(IpAddr::V4(v4), net),
             None => {
                 let tun = v.segments()[..4] == [0xfd00, 0x6b65, 0x7374, 0];
                 !tun && (v.is_loopback() || v.is_unspecified() || v.is_multicast() || v.is_unicast_link_local() || v.is_unique_local())
@@ -52,26 +57,59 @@ pub fn blocked_packet(p: &[u8]) -> bool {
 
 /// Shared fail-closed destination policy; ACL parsing uses the same header parser.
 pub fn validate_tun_packet(p: &[u8]) -> bool {
-    kestrel_tun::extract_addrs(p).is_some_and(|(_, dst)| !is_forbidden_dst(dst))
+    valid_packet_in(p, None)
+}
+pub fn valid_packet_in(p: &[u8], net: Option<Ipv4Net>) -> bool {
+    kestrel_tun::extract_addrs(p).is_some_and(|(_, dst)| !forbidden(dst, net))
 }
 
-type UsedIps = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<Ipv4Addr, u64>>>;
-pub struct IpReservation {
+pub struct IpPool {
+    net: Ipv4Net,
+    next: u32,
+    pub used: std::collections::HashMap<Ipv4Addr, u64>,
+}
+impl IpPool {
+    pub fn new(net: Ipv4Net) -> Self {
+        Self { net, next: 1, used: Default::default() }
+    }
+    pub fn capacity(&self) -> usize {
+        if !(16..=24).contains(&self.net.prefix_len()) {
+            return 0;
+        }
+        (1 << (32 - self.net.prefix_len())) - 3
+    }
+    pub fn reserve(pool: &Mutex<Self>, cid: u64) -> Option<IpReservation<'_>> {
+        let ip = pool.lock().ok()?.allocate(cid)?;
+        Some(IpReservation { ip, cid, committed: false, pool })
+    }
+    fn allocate(&mut self, cid: u64) -> Option<Ipv4Addr> {
+        if self.used.len() >= self.capacity() {
+            return None;
+        }
+        let hosts = self.capacity() as u32 + 1;
+        loop {
+            let ip = Ipv4Addr::from(self.net.network().to_bits() + self.next);
+            self.next = self.next % hosts + 1;
+            if ip != self.net.addr() && !self.used.contains_key(&ip) {
+                self.used.insert(ip, cid);
+                return Some(ip);
+            }
+        }
+    }
+}
+pub struct IpReservation<'a> {
     pub committed: bool,
     pub ip: Ipv4Addr,
-    pub ip6: Ipv6Addr,
-    pub cid: u64,
-    pub used: UsedIps,
-    pub allowed: std::sync::Arc<AllowedIps>,
+    cid: u64,
+    pool: &'a Mutex<IpPool>,
 }
-impl Drop for IpReservation {
+impl Drop for IpReservation<'_> {
     fn drop(&mut self) {
-        if !self.committed {
-            if let Ok(mut m) = self.used.lock() {
-                m.remove(&self.ip);
-            }
-            self.allowed.remove_host(&IpAddr::V4(self.ip), self.cid);
-            self.allowed.remove_host(&IpAddr::V6(self.ip6), self.cid);
+        if !self.committed
+            && let Ok(mut pool) = self.pool.lock()
+            && pool.used.get(&self.ip) == Some(&self.cid)
+        {
+            pool.used.remove(&self.ip);
         }
     }
 }
@@ -105,6 +143,8 @@ impl From<TunError> for ConfigError {
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct ServerConfig {
+    pub control_socket: Option<String>,
+    pub tunnel_cidr: Option<String>,
     pub listen: String,
     pub fallback_addr: String,
     pub sni: String,
@@ -148,19 +188,16 @@ impl std::fmt::Debug for RotationKeyConfig {
 
 impl std::fmt::Debug for ServerConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ServerConfig")
-            .field("listen", &self.listen)
-            .field("fallback_addr", &self.fallback_addr)
-            .field("sni", &self.sni)
-            .field("stealth_psk", &"<redacted>")
-            .field("server_seed_hex", &"<redacted>")
-            .field("tun_name", &self.tun_name)
-            .field("tun_ip", &self.tun_ip)
-            .field("tun_ip6", &self.tun_ip6)
-            .field("allowed_ips", &self.allowed_ips)
-            .field("rotation_keys", &self.rotation_keys.len())
-            .field("auto_route", &self.auto_route)
-            .finish_non_exhaustive()
+        f.debug_struct("ServerConfig").field("stealth_psk", &"<redacted>").field("server_seed_hex", &"<redacted>").finish_non_exhaustive()
+    }
+}
+impl Drop for ServerConfig {
+    fn drop(&mut self) {
+        self.stealth_psk.zeroize();
+        self.server_seed_hex.zeroize();
+        for key in &mut self.rotation_keys {
+            key.seed_hex.zeroize();
+        }
     }
 }
 
@@ -168,17 +205,14 @@ impl std::fmt::Debug for ServerConfig {
 pub fn build_key_set(cfg: &ServerConfig) -> Result<KemKeySet, ConfigError> {
     let mut keys = KemKeySet::new(kestrel_crypto::KemKeypair::from_seed(seed_from_hex(&cfg.server_seed_hex)?)?);
     for r in &cfg.rotation_keys {
-        let seed = seed_from_hex(&r.seed_hex)?;
-        if r.valid_from >= r.valid_until {
-            return Err(ConfigError::Format("rotation validity window is empty".into()));
-        }
-        keys.add(seed, r.valid_from, r.valid_until)?;
+        keys.add(seed_from_hex(&r.seed_hex)?, r.valid_from, r.valid_until)?;
     }
     Ok(keys)
 }
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct ClientConfig {
+    pub tunnel_cidr: Option<String>,
     pub server: String,
     pub server_ek_b64: String,
     pub stealth_psk: String,
@@ -202,17 +236,7 @@ pub struct ClientConfig {
 
 impl std::fmt::Debug for ClientConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ClientConfig")
-            .field("server", &self.server)
-            .field("server_ek_b64_len", &self.server_ek_b64.len())
-            .field("stealth_psk", &"<redacted>")
-            .field("sni", &self.sni)
-            .field("tun_name", &self.tun_name)
-            .field("tun_ip", &self.tun_ip)
-            .field("tun_ip6", &self.tun_ip6)
-            .field("allowed_ips", &self.allowed_ips)
-            .field("auto_route", &self.auto_route)
-            .finish_non_exhaustive()
+        f.debug_struct("ClientConfig").field("stealth_psk", &"<redacted>").finish_non_exhaustive()
     }
 }
 
@@ -247,12 +271,34 @@ fn validate_common(tun_ip: &str, psk: &str, allowed: &[String]) -> Result<(), Co
     Ok(())
 }
 
+pub fn tunnel_net(cidr: Option<&str>, server: Option<&str>) -> Result<Ipv4Net, ConfigError> {
+    let invalid = || ConfigError::Format("invalid tunnel network, expected IPv4 /16 through /24 containing tun_ip".into());
+    let ip = server.map(str::parse::<Ipv4Addr>).transpose().map_err(|_| invalid())?;
+    let net = match cidr {
+        Some(s) => s.parse::<Ipv4Net>().map_err(|_| invalid())?,
+        None => Ipv4Net::new(ip.unwrap_or(Ipv4Addr::new(10, 0, 0, 1)), 24).map_err(|_| invalid())?,
+    };
+    if !(16..=24).contains(&net.prefix_len()) || forbidden(net.network().into(), Some(net)) || ip.is_some_and(|v| !net.contains(&v) || v == net.network() || v == net.broadcast()) {
+        return Err(invalid());
+    }
+    Ipv4Net::new(ip.unwrap_or(net.network()), net.prefix_len()).map_err(|_| invalid())
+}
 pub fn validate_server(c: &ServerConfig) -> Result<(), ConfigError> {
+    tunnel_net(c.tunnel_cidr.as_deref(), Some(&c.tun_ip))?;
+    if !c.tun_ip6.parse().is_ok_and(valid_tunnel_ip6) || c.control_socket.as_deref() == Some("") {
+        return Err(ConfigError::Format("invalid tun_ip6 or control_socket".into()));
+    }
+    build_allowed(&c.allowed_ips, 0)?;
     c.listen.parse::<SocketAddr>().map_err(|e| ConfigError::Format(e.to_string()))?;
     if c.fallback_addr != "auto" && c.fallback_addr.parse::<SocketAddr>().is_err() && !c.fallback_addr.contains(':') {
         return Err(ConfigError::Format("fallback_addr must be auto, host:port or ip:port".into()));
     }
     let _ = seed_from_hex(&c.server_seed_hex)?;
+    for key in &c.rotation_keys {
+        if key.valid_from >= key.valid_until || seed_from_hex(&key.seed_hex).is_err() {
+            return Err(ConfigError::Format("invalid rotation key or validity interval".into()));
+        }
+    }
     let ids: std::collections::HashSet<_> = c.client_quotas.iter().map(|q| q.client_id).collect();
     if ids.len() != c.client_quotas.len() || ids.len() > 512 || c.client_quotas.iter().any(|q| !(1..=1024).contains(&q.handshakes)) {
         return Err(ConfigError::Format("client quotas require distinct ids and 1..1024 handshakes".into()));
@@ -271,6 +317,7 @@ pub fn validate_auto_route(c: &ClientConfig, explicit_opt_out: bool) -> Result<(
 }
 
 pub fn validate_client(c: &ClientConfig) -> Result<(), ConfigError> {
+    tunnel_net(c.tunnel_cidr.as_deref(), None)?;
     if !c.assign_ip_from_server {
         return Err(ConfigError::Format("assign_ip_from_server=false is unsupported".into()));
     }
@@ -299,8 +346,8 @@ fn check_config_mode(path: &str) -> Result<(), ConfigError> {
 
 fn load<T: serde::de::DeserializeOwned>(path: &str, validate: fn(&T) -> Result<(), ConfigError>) -> Result<T, ConfigError> {
     check_config_mode(path)?;
-    let s = std::fs::read_to_string(path).map_err(|e| ConfigError::Format(e.to_string()))?;
-    let c: T = toml::from_str(&s).map_err(|e| ConfigError::Format(e.to_string()))?;
+    let s = Zeroizing::new(std::fs::read_to_string(path).map_err(|e| ConfigError::Format(e.to_string()))?);
+    let c: T = toml::from_str(&s).map_err(|_| ConfigError::Format("invalid configuration TOML".into()))?;
     validate(&c)?;
     Ok(c)
 }
@@ -422,6 +469,7 @@ impl ConnectionUri {
     pub fn into_client_config(self, listen: &str) -> ClientConfig {
         let server = endpoint(&self.host, self.port);
         ClientConfig {
+            tunnel_cidr: None,
             server,
             server_ek_b64: self.ek_b64,
             stealth_psk: self.psk_hex,
@@ -464,6 +512,9 @@ pub fn build_allowed(prefixes: &[String], conn_id: u64) -> Result<AllowedIps, Co
 /// replacement (reconnect / failover). Stale ownership silently drops every
 /// valid downlink packet while the kill-switch stays active (CRIT-02).
 pub fn resync_allowed(cid: &mut u64, allowed: &mut AllowedIps, new_cid: u64) -> Result<(), ConfigError> {
+    resync_in(cid, allowed, new_cid, None)
+}
+pub fn resync_in(cid: &mut u64, allowed: &mut AllowedIps, new_cid: u64, net: Option<Ipv4Net>) -> Result<(), ConfigError> {
     if *cid == new_cid {
         return Ok(());
     }
@@ -472,7 +523,7 @@ pub fn resync_allowed(cid: &mut u64, allowed: &mut AllowedIps, new_cid: u64) -> 
     let hosts = allowed.dynamic_hosts();
     let old_cid = *cid;
     *cid = new_cid;
-    *allowed = build_allowed(&["10.0.0.0/24".into(), "fd00:6b65:7374::/64".into()], new_cid)?;
+    *allowed = build_allowed(&[net.map_or_else(|| "10.0.0.0/24".into(), |n| n.trunc().to_string()), "fd00:6b65:7374::/64".into()], new_cid)?;
     for (ip, owner) in hosts {
         if owner != old_cid {
             allowed.add_host(ip, owner);
@@ -781,23 +832,19 @@ mod tests {
     fn uri_validates_sni_and_mbps() {
         let k = err(genkey("1.2.3.4", 58_321, "cloudflare.com"));
         assert!(ConnectionUri::parse(&k.uri).is_ok());
-        let bad_sni = k.uri.replace("sni=cloudflare.com", "sni=bad_host");
-        assert!(ConnectionUri::parse(&bad_sni).is_err());
-        let ok_mbps = k.uri.replace("#kestrel", "&mbps=50000#kestrel");
-        assert_eq!(err(ConnectionUri::parse(&ok_mbps)).mbps, Some(50_000.0));
+        assert!(ConnectionUri::parse(&k.uri.replace("sni=cloudflare.com", "sni=bad_host")).is_err());
+        let parse = |v| ConnectionUri::parse(&k.uri.replace("#kestrel", &format!("&mbps={v}#kestrel")));
+        assert_eq!(err(parse("50000")).mbps, Some(50_000.0));
         for v in ["0", "100001", "abc", "NaN"] {
-            let bad = k.uri.replace("#kestrel", &format!("&mbps={v}#kestrel"));
-            assert!(ConnectionUri::parse(&bad).is_err(), "mbps={v} accepted");
+            assert!(parse(v).is_err(), "mbps={v} accepted");
         }
     }
 
     #[test]
     fn ip_reservation_releases_uncommitted_ip() {
-        let used = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::from([(Ipv4Addr::LOCALHOST, 7u64)])));
-        let a = std::sync::Arc::new(AllowedIps::new());
-        let r = IpReservation { committed: false, ip: Ipv4Addr::LOCALHOST, ip6: Ipv6Addr::LOCALHOST, cid: 7, used: used.clone(), allowed: a };
-        drop(r);
-        assert_eq!(used.lock().map(|m| m.len()).unwrap_or(99), 0);
+        let pool = Mutex::new(IpPool::new(err("10.0.0.1/24".parse())));
+        drop(IpPool::reserve(&pool, 7).expect("reservation"));
+        assert_eq!(err(pool.lock()).used.len(), 0);
     }
     #[test]
     fn route_guard_undo_uses_route_del() {
@@ -808,8 +855,7 @@ mod tests {
 
     #[test]
     fn ipv6_uri_and_route_guard_rules() {
-        let key = err(genkey("2001:db8::1", 58321, "cloudflare.com"));
-        let uri = key.uri.replace("#kestrel", "&client_id=01020304#kestrel");
+        let uri = err(genkey("2001:db8::1", 58321, "cloudflare.com")).uri.replace("#kestrel", "&client_id=01020304#kestrel");
         let c = err(ConnectionUri::parse(&uri)).into_client_config("1.1.1.1:443");
         assert_eq!((c.server.as_str(), c.client_id), ("[2001:db8::1]:58321", [1, 2, 3, 4]));
         err(validate_client(&c));
@@ -822,13 +868,10 @@ mod tests {
     }
 
     fn setup_handshake() -> (Vec<u8>, kestrel_crypto::Offer, ClientHelloInfo, Vec<u8>, Session) {
-        let kp = kestrel_crypto::KemKeypair::generate();
-        let ek = kp.ek.clone();
-        let cfg = StealthConfig { stealth_psk: TEST_PSK, ..stealth_config("cloudflare.com", "1.1.1.1:443") };
+        let (kp, cfg) = (kestrel_crypto::KemKeypair::generate(), StealthConfig { stealth_psk: TEST_PSK, ..Default::default() });
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-        let (ch, offer) = err(build_client_hello(&ek, &cfg, now));
-        let info = parse_client_hello(&ch).expect("CH parse");
-        let srv = server_offer();
+        let (ch, offer) = err(build_client_hello(&kp.ek, &cfg, now));
+        let (info, srv) = (parse_client_hello(&ch).expect("CH parse"), server_offer());
         let conf = server_confirm(&stealth_key(&TEST_PSK), &info.session_id, &srv.x_pk);
         let sh = build_server_hello(&srv.x_pk, &conf, &info.session_id, &info.kem_ct);
         let acc = err(server_accept(srv, &KemKeySet::new(kp), HandshakeInput { ek_id: info.ek_id, client_x_pk: &info.x_pk, kem_ct: &info.kem_ct, client_hello: &ch, server_hello: &sh, now }));
@@ -844,8 +887,7 @@ mod tests {
     #[tokio::test]
     async fn assign_frame_survives_coalesced_tcp_write() {
         let (ch, offer, info, sh, mut srv_session) = setup_handshake();
-        let cid = 0x5A5A123456789ABCu64;
-        let assigned = Ipv4Addr::new(10, 0, 0, 2);
+        let (cid, assigned) = (0x5A5A123456789ABCu64, Ipv4Addr::new(10, 0, 0, 2));
         let frame = err(make_assign_frame(&mut srv_session, cid, assigned, Ipv6Addr::new(0xfd00, 0x6b65, 0x7374, 0, 0, 0, 0, 9)));
 
         let (mut tx, mut rx) = duplex(8192);
@@ -860,21 +902,17 @@ mod tests {
 
     #[tokio::test]
     async fn tcp_failover_data_roundtrip() {
-        let kp = kestrel_crypto::KemKeypair::generate();
-        let ek = kp.ek.clone();
-        let keys = KemKeySet::new(kp);
-        let cfg = StealthConfig { stealth_psk: TEST_PSK, ..stealth_config("cloudflare.com", "1.1.1.1:443") };
+        let (kp, cfg) = (kestrel_crypto::KemKeypair::generate(), StealthConfig { stealth_psk: TEST_PSK, ..Default::default() });
+        let (ek, keys) = (kp.ek.clone(), KemKeySet::new(kp));
         let (ch, offer, info, sh, _) = setup_handshake();
         let client_session = finish_handshake(offer, &info, &ch, &sh);
 
         let listener = err(tokio::net::TcpListener::bind("127.0.0.1:0").await);
         let tcp_addr = err(listener.local_addr());
-        let new_cid = 0xF00DBAAD12345678u64;
-        let new_ip = Ipv4Addr::new(10, 0, 0, 9);
+        let (new_cid, new_ip) = (0xF00DBAAD12345678u64, Ipv4Addr::new(10, 0, 0, 9));
         let stealth = kestrel_stealth::StealthServer::new(keys, cfg.clone());
         let mock = tokio::spawn(async move {
-            let (s, _) = err(listener.accept().await);
-            let (hs, mut s) = err(stealth.handle(s).await);
+            let (hs, mut s) = err(stealth.handle(err(listener.accept().await).0).await);
             let mut server_session = hs.expect("handshake").accepted.session;
             let assign = err(make_assign_frame(&mut server_session, new_cid, new_ip, Ipv6Addr::new(0xfd00, 0x6b65, 0x7374, 0, 0, 0, 0, 9)));
             err(s.write_all(&assign).await);
@@ -889,8 +927,7 @@ mod tests {
             err(write_tcp_frame(&mut w, new_cid, seq, &ct).await);
         });
 
-        let blackhole: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap_or_else(|_| unreachable!());
-        let mut transport = err(ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), blackhole, tcp_addr, 0xABCDEF0123456789u64, client_session, None));
+        let mut transport = err(ClientTransport::new(err("127.0.0.1:0".parse()), err("127.0.0.1:9".parse()), tcp_addr, 0xABCDEF0123456789u64, client_session, None));
         (0..10).for_each(|_| transport.note_sent());
         tokio::time::sleep(Duration::from_millis(2010)).await;
         assert!(err(transport.maybe_failover(&ek, &cfg).await));

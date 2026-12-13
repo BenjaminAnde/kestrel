@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-crypto"
-version = "3.2.2"
+version = "3.2.4"
 dependencies = [
  "aes-gcm",
  "blake3",
@@ -558,7 +558,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-fuzz"
-version = "3.2.2"
+version = "3.2.4"
 dependencies = [
  "bytes",
  "kestrel-crypto",
@@ -571,21 +571,23 @@ dependencies = [
 
 [[package]]
 name = "kestrel-stealth"
-version = "3.2.2"
+version = "3.2.4"
 dependencies = [
  "blake3",
  "getrandom",
  "kestrel-crypto",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
 name = "kestrel-transport"
-version = "3.2.2"
+version = "3.2.4"
 dependencies = [
  "blake3",
  "bytes",
  "getrandom",
+ "ipnet",
  "kestrel-crypto",
  "kestrel-stealth",
  "socket2",
@@ -595,9 +597,10 @@ dependencies = [
 
 [[package]]
 name = "kestrel-tun"
-version = "3.2.2"
+version = "3.2.4"
 dependencies = [
  "bytes",
+ "ipnet",
  "kestrel-crypto",
  "tokio",
  "tun",

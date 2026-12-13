@@ -1,4 +1,4 @@
-# Kestrel v3.2.2 — Technical Debt
+# Kestrel v3.2.4 — Technical Debt
 
 Reviewed **2026-12-13**. This register describes current implementation limits
 and deferred engineering work. The [release plan](ROADMAP_V325.md) owns the
@@ -6,11 +6,10 @@ v3.1.1–v3.2.5 sequence; the [optimization register](../ROADMAP.md),
 [protocol specification](../SPEC.md) and
 [threat model](../THREAT_MODEL.md) describe the shipped behavior.
 
-Stage 1 introduced **Wire v4**, incompatible with Wire v3 (`v3.1.x`). Stage 2
-preserves Wire v4 compatibility with v3.2.0 and closes at **4815 production /
-2199 test LoC**, within **≤ 5100 / ≤ 2200** under unchanged **5200 / 2250** gates.
-Current counts and checks are in the [v3.2.2 verification](VERIFICATION_V322.md);
-the [v3.2.0 verification](VERIFICATION_V320.md) records Stage 1.
+Stage 1 introduced **Wire v4**, incompatible with Wire v3 (`v3.1.x`). Stage 3
+preserves Wire v4 compatibility with v3.2.0 and v3.2.2. The
+[v3.2.4 verification](VERIFICATION_V324.md) records current checks and budgets.
+The [v3.2.2 verification](VERIFICATION_V322.md) records Stage 2.
 All seven confirmed V304 P0/P1 findings remain closed; the
 [v3.1.0 audit](../AUDIT.md) preserves their original verification history.
 
@@ -21,6 +20,7 @@ All seven confirmed V304 P0/P1 findings remain closed; the
 | Shared stealth PSK (`CRIT-03` trust residual) | PSK-authenticated `client_id`, personal attempt quotas/optional allowlist, two Bloom generations, 45-second rotation and global admission/insertion safeguards | Personal PSKs remain optional future work; a shared-PSK holder can impersonate another ID or exhaust global capacity across allowed IDs |
 | Bounded rekey availability | In-band UDP/TCP requests, authenticated `0x09` ACK, identical retries and RTT-adaptive overlap; simultaneous requests favor the client | Beyond 3–30 s overlap, missing every valid ACK still requires reconnect; validate high-RTT WAN behavior |
 | Replay membership false positives | Bounded Bloom filter instead of an unbounded per-handshake map | Measure admission behavior under realistic concurrent load; valid fresh handshakes can be sent to the decoy |
+| Credential retirement | The old PSK is accepted for 60 seconds under the newly loaded KEM set and allowlist. An established tunnel keeps its session keys. | Distribute changes before expiry and kick sessions that require immediate revocation. A valid credential can reconnect. |
 
 The identifiers above come from historical reviews. “Closed V304 P0/P1” refers
 to the seven findings in the [current audit](../AUDIT.md), rather than every
@@ -48,6 +48,9 @@ architectural concern in the [archived reports](audits/README.md).
   and DNS-rebinding checks apply to automatic SNI selection.
 - **Traffic correlation.** Packet sizes, timing and endpoints remain observable.
   No global traffic-analysis resistance or anonymity guarantee is claimed.
+- **Local operator access.** The optional `0600` socket checks UID. A process
+  with the daemon UID can inspect addresses and client IDs and invoke management
+  commands. A 32-bit `cid_tag` can collide. `kick` refuses ambiguous matches.
 
 ## Transport, resources and lifecycle
 
@@ -63,17 +66,23 @@ architectural concern in the [archived reports](audits/README.md).
 - **Owner/timing stress.** The production reader regression covers UDP ownership,
   changed ports, IPv4/IPv6, a second client and stale cleanup. Longer stress
   runs combining delayed FEC, repeated failover and concurrent ownership changes
-  remain useful; the final zero-failure combat run is a single release result.
+  remain useful. The two zero-failure v3.2.4 combat runs cover the local harness.
 - **Aggregate peer resources.** FEC now enforces independent limits of 16 groups
   and 256 KiB of retained payload per peer; TCP record bodies are capped at
   16,384 bytes before allocation. These do not bound all per-peer metadata,
   queued packets or total memory across connections. Measure aggregate memory
   with many peers.
-- **Admission bookkeeping (`MED-10`).** Per-IP limiter maps use retain scans;
-  bucketed expiry and explicit global admission accounting remain candidates.
-- **Peer capacity.** The default address pool is `10.0.0.2..254`, excluding the
-  server's own address, with a 180-second idle reaper. Operators need explicit
-  capacity accounting before scaling beyond a small server.
+- **Pool occupancy.** `/16` permits 65,533 leases. A near-full cyclic search
+  may visit every host and migration needs a temporary free lease. The
+  `status` command reports occupancy. The 180-second idle reaper runs every
+  30 seconds. Load tests with thousands of simultaneous peers remain open.
+- **Prefix configuration.** Wire v4 carries addresses without a prefix length.
+  A custom CIDR must also be configured in the client TOML. The standard `/24`
+  supports the original URI workflow and older clients.
+- **First UDP reply.** The server confirms a new UDP address with two
+  authenticated data packets within five seconds or an authenticated probe.
+  The [Stage 3 mixed-version checks](VERIFICATION_V324.md) lost the first
+  ping reply after startup on every pair, including the v3.2.2 control pair.
 - **Socket scheduling (`B-021`).** Data and probes use the primary UDP socket;
   the pool's active index is not a promise of multipath scheduling. Empty pools
   and fixed-bind ranges that overflow port 65535 are rejected (`LOW-14` closed).
@@ -110,21 +119,23 @@ that were run; it does not establish reliability across every environment.
 ## Size budget and ecosystem scope
 
 The unchanged script ceilings remain **5,200 production / 2,250 test LoC**.
-The measured totals of **4,815 / 2,199** meet the Stage 2 limits of **5,100 / 2,200**.
-The [verification](VERIFICATION_V322.md) records totals and headroom. Future
+The measured totals of **5,011 / 2,220** meet the Stage 3 limits of **5,160 / 2,220**.
+The [verification](VERIFICATION_V324.md) records totals and headroom. Future
 changes must budget implementation and meaningful regressions without raising
 the script limits.
 
-SOCKS5/HTTP CONNECT, HTTPS/WebSocket transport, a Unix socket API, Prometheus
-metrics, a GUI and mobile/FFI integrations remain future work. They are not
-included in v3.2.2. The [release plan](ROADMAP_V325.md) schedules the core
-protocol, control-plane and ecosystem work; see
+SOCKS5/HTTP CONNECT, HTTPS/WebSocket transport, a GUI and mobile/FFI integrations
+remain future work. The [release plan](ROADMAP_V325.md) schedules ecosystem
+work, field validation and an independent audit. See
 [Future Features](../ROADMAP.md#future-features) for the wider proposal register.
 
 ## Resolved findings and superseded claims
 
-| Area | v3.2.2 state |
+| Area | v3.2.4 state |
 | :--- | :--- |
+| `MED-10` | One-second ring buckets reclaim relay records in amortized O(1), with exact 8/10 s per-IP checks, 8192 tracked IPs and 64 global permits. Probe quotas expire on access inside each peer. |
+| Fixed `10.0.0.2..254` pool | `tunnel_cidr` selects `/16` through `/24`. Paired IPv4/IPv6 leases exclude the server, network and broadcast. All 1021 `/22` leases and wraparound are tested. |
+| Control plane and observability | Optional Unix socket, `status`, `peers`, `kick`, live `rotate` or `SIGHUP`, Prometheus `metrics` and `--log-json` with redacted identifiers |
 | `OPT-T13`, `OPT-T16`, `OPT-X4` | Borrowed receive slices and FEC parity, reusable server buffers and safe `recvmmsg`/`sendmmsg` batching |
 | Asymmetric traffic | Adaptive `QualityMonitor` and pacing based on bytes sent over an active interval |
 | Performance and verification | [Five measured profiles](../BENCHMARKS.md#results), stateful fuzz coverage expanded from 7 to 11 targets, mixed Wire v4 combat passed in both directions |
@@ -148,7 +159,7 @@ protocol, control-plane and ecosystem work; see
 | `CON-11` failover cancellation | Migration owns the unsplit stream until the complete frame is written; error, timeout or cancellation closes both directions |
 | `LOW-14` socket overflow | Empty pools and overflowing fixed-port ranges fail before socket allocation; ephemeral binds remain distinct |
 | FEC/TCP allocation bounds | 256 KiB retained FEC payload plus 16-group cap per peer; record bodies over 16,384 bytes rejected before allocation |
-| Standalone installation | Built-in v3.2.2 default, URI-compatible `[58300, 58399]`, shell regression in CI |
+| Standalone installation | Built-in v3.2.4 default, URI-compatible `[58300, 58399]`, shell regression in CI |
 | Config permissions and subprocesses | Exact `0600`, effective UID/root ownership, symlink rejection, bounded blocking executor and synchronous rollback |
 
 The [changelog](../CHANGELOG.md) records release-by-release changes. The

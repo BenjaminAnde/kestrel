@@ -4,12 +4,38 @@ All notable changes to Kestrel are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v3.0.0.html).
 
-Current release verification is in [VERIFICATION_V322.md](docs/VERIFICATION_V322.md).
+Current release verification is in [VERIFICATION_V324.md](docs/VERIFICATION_V324.md).
 The v3.1.0 review is in [AUDIT.md](AUDIT.md), and earlier audit reports
 are in the [archive](docs/audits/README.md). Older entries describe their release
 snapshots and may include plans or findings revised by later reviews.
 
 ## [Unreleased]
+
+## [3.2.4] - 2026-12-13
+
+Wire v4 preserves the v3.2.0 and v3.2.2 handshake, assignment and transport
+formats. The default client network remains `10.0.0.0/24`.
+
+### Added
+
+- Optional `control_socket` for local `status`, `peers`, `kick`, `rotate` and
+  `metrics`. The socket uses mode `0600` and checks the caller's UID. Kicking a
+  peer also releases its fallback aliases, dynamic routes and header hints.
+- Live reload of the primary KEM seed, `rotation_keys`, `stealth_psk` and
+  `client_quotas` via `SIGHUP` or `rotate`. The previous PSK has a 60-second
+  overlap. Sessions, replay state and admission accounting survive reloads.
+- Prometheus text metrics for peers, handshakes, relays, bytes, FEC and failover.
+  `kestreld --log-json` uses fixed event names and hashed `cid_tag` values.
+- The server systemd unit creates `/run/kestrel` under `ProtectSystem=strict`
+  and maps `systemctl reload kestreld.service` to `SIGHUP`.
+
+### Changed
+
+- `tunnel_cidr` supports IPv4 `/24` through `/16` with a rotating address cursor,
+  paired IPv6 suffixes, prefix-aware TUN setup and explicit client validation.
+- `MED-10` uses bounded time buckets for per-IP relay expiry. Probe counters
+  live with their peers. Server dispatch releases handshake permits on assignment.
+- Updated the workspace, fuzz package and standalone installer to `3.2.4`.
 
 ## [3.2.2] - 2026-12-13
 

@@ -8,7 +8,8 @@ libfuzzer_sys::fuzz_target!(|input: (u64, u64, &[u8])| tokio::runtime::Builder::
     let addr = ([127, 0, 0, 1], 0).into();
     let srv = ServerTransport::new(addr).expect("bind");
     let [(owner, prior), (mut client, peer)] = [(); 2].map(|_| session_pair().expect("sessions"));
-    for (id, session) in [(old, prior), (new, peer)] { srv.register(id, addr, session).expect("register"); }
+    srv.register(old, addr, prior).expect("register");
+    assert_eq!(srv.register(new, addr, peer).is_ok(), old != new);
     for &op in ops.iter().take(32) {
         let (seq, mut body, mut wire) = (client.tx_seq(), alloc(24), Vec::new());
         body[HEADROOM..].copy_from_slice(&[old.to_be_bytes().as_slice(), &migration_proof(owner.master_secret(), old, new, seq)].concat());

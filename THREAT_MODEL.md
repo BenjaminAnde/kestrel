@@ -70,7 +70,10 @@ PSK and does not authorize a handshake.
   redistribute affected credentials. Ephemeral X25519 contributes protection
   for past sessions against later KEM-seed disclosure under the classical model;
   a retained ML-KEM key is not post-quantum forward secrecy after its compromise.
-  Key rotation is an operator workflow, not automatic live reload.
+  Operators trigger reload with `SIGHUP` or `rotate`. The previous PSK is valid
+  for 60 seconds after a change, subject to current KEM validity and quotas.
+  Removing a key affects future handshakes. Existing sessions require `kick`
+  for immediate revocation, and credentials that still work permit reconnects.
 
 ### A4 — Authenticated malicious client
 
@@ -168,6 +171,12 @@ Can attempt to substitute installer content, release binaries or dependencies.
 7. **Release pipeline → installer:** the installer verifies the archive checksum
    and cosign identity/issuer; SBOM and provenance are additional release records,
    rather than automatic proofs checked by that installer.
+8. **Local operator → daemon.** The optional Unix listener uses `0600` and
+   checks the effective UID. Its owner can inspect addresses and client IDs,
+   disconnect sessions and reload credentials from the startup path. Protect
+   both parent directories from replacement by other users. Short `cid_tag`
+   values can collide. Ambiguous kicks fail, and a tag alone conveys no authority.
+   The JSON event schema excludes configuration data and raw connection IDs.
 
 ## 5. Out of scope and assurance
 
@@ -181,5 +190,5 @@ Kestrel has undergone **four AI-assisted audits** and has **not received an
 independent human security audit**. Stage 1 preserves the coverage of the
 99-test v3.1.1 baseline and adds migration, TCP/UDP rekey, quota isolation,
 padding, timeout relay and IPv6 regressions. The
-[v3.2.0 verification](docs/VERIFICATION_V320.md) records current counts, checks and
+[v3.2.4 verification](docs/VERIFICATION_V324.md) records current counts, checks and
 their scope; [ROADMAP.md](ROADMAP.md) tracks planned assurance work.
