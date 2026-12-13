@@ -1,25 +1,29 @@
-# Kestrel v3.1.1 — Optimization and Feature Register
+# Kestrel v3.2.2 — Optimization and Feature Register
 
 Updated **2026-12-13**. This document consolidates the optimization register
 formerly in `OPT.md` and the feature proposals formerly in `IDEA.md`.
 Items below are proposals unless explicitly marked as implemented. The approved
 [v3.1.1–v3.2.5 plan](docs/ROADMAP_V325.md) assigns release scope and acceptance
-criteria. [TECH_DEBT.md](docs/TECH_DEBT.md) describes current limitations;
-[v3.1.1 verification](docs/VERIFICATION_V311.md) records Stage 0 checks.
+criteria. [TECH_DEBT.md](docs/TECH_DEBT.md) describes current limitations.
+The [Stage 2 verification](docs/VERIFICATION_V322.md) records the v3.2.2 checks.
 
-| v3.1.1 implementation | Current / ceiling | Headroom |
+| v3.2.2 implementation | Current / ceiling | Headroom |
 | :--- | ---: | ---: |
-| Production Rust LoC | **4925 / 5200** | 275 |
-| Test Rust LoC | **1999 / 2250** | 251 |
-| Stage 0 target | **≤ 4980 / 2000** | 55 / 1 |
-| Tests | **99 passing** | 94 original plus five regressions |
+| Production Rust LoC | **4815 / 5200** | 385 |
+| Test Rust LoC | **2199 / 2250** | 51 |
+| Stage 2 target | **≤ 5100 / 2200** | 285 / 1 |
+
+## Stage 2 · v3.2.2 — Closed
+
+The release preserves Wire v4 and passes **109 tests**, including all 107 from
+[v3.2.0](docs/VERIFICATION_V320.md). Production code fell by 297 lines and
+test code grew by 50. The four new stateful targets bring the total to **11**.
 
 ## Planned Optimizations (LoC reduction)
 
-Stage 0 met its preliminary checkpoint at **4897 production / 1949 test LoC**
-with all **94 original tests** passing, before behavior fixes. The final
-implementation saves **236 production / 248 test** lines from v3.1.0 while
-adding regressions. The enforced ceilings remain **5,200 / 2,250**.
+[Stage 0](docs/VERIFICATION_V311.md) met its preliminary checkpoint at
+**4897 production / 1949 test LoC** with all **94 original tests** passing.
+It finished at **4925 / 1999** with **99 tests** after behavior fixes.
 
 The old register estimated savings against a different source snapshot. Many
 of those changes have already landed, and subsequent correctness fixes consumed
@@ -34,11 +38,10 @@ code budget.
   code; replace repeated setup with small helpers where the error paths stay clear.
 - [x] Compact test fixtures and use tables for equivalent cases while preserving
   every assertion, negative case, direction and transport transition.
-- [ ] Measure remaining packet allocations and copies with the
-  [benchmark method](BENCHMARKS.md) before changing buffer ownership.
-- [ ] Record production/test LoC and performance before and after each change.
-  Follow the checks in [CONTRIBUTING.md](CONTRIBUTING.md) and repeat combat QA
-  for changes to transport, routing or lifecycle behavior.
+- [ ] Profile the remaining packet allocations and copies before changing buffer
+  ownership again. The tunnel measurements cover end-to-end performance.
+- [x] Record Stage 2 size changes from v3.2.0 (**5112 / 2149 → 4815 / 2199**) and
+  repeat combat QA with both release versions in each role.
 
 Preserve public API documentation, cryptographic invariants, explanations of
 lock lifetimes, platform workarounds and lint suppressions. Never remove checks
@@ -49,8 +52,8 @@ directional FEC keys and update header hints on every rekey path.
 
 The identifiers are retained so audit references remain traceable. **Present**
 means the intended pattern or fix is visible in the current implementation;
-**Completed in v3.1.1** identifies Stage 0 cleanup. **Re-evaluate** means a fresh
-measurement and review are needed.
+**Completed in v3.1.1** identifies Stage 0 cleanup; newer completion entries name
+their release. **Re-evaluate** means a fresh measurement and review are needed.
 **Behavioral** items need their own design and regression evidence.
 
 | ID | Candidate / disposition | Current status |
@@ -86,10 +89,10 @@ measurement and review are needed.
 | `OPT-T10` | Document the key hint as eight bytes | Corrected in the current specification |
 | `OPT-T11` | Remove stale audit comments while preserving invariants and lock rationale | Editorial review; zero budget gain |
 | `OPT-T12` | Keep data AAD in a stack array | Present |
-| `OPT-T13` | Borrow receive ciphertext and avoid redundant packet copies | Applied in prior optimization; profile remaining copies |
+| `OPT-T13` | Borrow receive ciphertext and avoid redundant packet copies | Completed in v3.2.2 with borrowed payload slices and in-place AEAD |
 | `OPT-T14` | Allocate downlink datagram plus hint once | Applied in prior optimization; re-measure |
 | `OPT-T15` | Cache header hints and refresh on all epoch changes | Present; preserve reindex regressions |
-| `OPT-T16` | Borrow stored FEC parity instead of cloning | Re-evaluate |
+| `OPT-T16` | Borrow stored FEC parity during reconstruction | Completed in v3.2.2 in `FecGroup::recover` |
 | `OPT-T17` | Merge peer lock scopes around AEAD or omit socket reloads | **Rejected:** violates lock/rebind invariants |
 | `OPT-T18` | Reuse transport test result helpers | Present; inspect remaining fixtures |
 | `OPT-T19` | Share raw datagram extraction in security tests | Re-evaluate |
@@ -97,7 +100,7 @@ measurement and review are needed.
 | `OPT-X1` | Share common config validation | Present (`validate_common`) |
 | `OPT-X2` | Share validated TOML loading | Present (`load`) |
 | `OPT-X3` | Share `nft` subprocess setup | Present (`nft_apply`) |
-| `OPT-X4` | Reuse server receive buffers across datagrams | Applied in prior optimization; profile remaining allocations |
+| `OPT-X4` | Reuse server receive buffers across datagrams | Completed in v3.2.2 with eight reusable slots in `kestreld` |
 | `OPT-X5` | Reuse the hashed connection-id log tag | Completed in v3.1.1; cached per connection |
 | `OPT-X6` | Table-drive ACL tests | Present |
 | `OPT-X7` | Simplify test-only parser setup | Re-evaluate; `.expect()` is allowed only in tests |
@@ -128,24 +131,25 @@ size check.
 
 - [ ] Commission an independent human security audit and publish its scope,
   reviewed commit, findings and remediation evidence.
-- [ ] Expand the seven fuzz targets with stateful migration, FEC ordering,
-  epoch transitions and replay-budget sequences. CI already runs short fuzz
-  sessions; add longer scheduled runs or evaluate OSS-Fuzz integration.
-- [ ] Run Miri on compatible components and inspect dependency use of unsafe
-  code with tools such as `cargo geiger`. These checks provide evidence within
-  their coverage, rather than proving every dependency free of unsafe behavior.
-- [ ] Extend rekey reliability with acknowledgment/retry rules and adaptive epoch
-  overlap. v3.1.0 already retains a two-second receive grace epoch; complete
-  in-band TCP rekey remains open.
-- [ ] Design per-client replay isolation and proof of possession of the old
-  session during migration. Track compatibility and threat-model changes in
-  [TECH_DEBT.md](docs/TECH_DEBT.md).
+- [x] Expand fuzz coverage from 7 to 11 targets with stateful migration,
+  FEC ordering, rekey epochs and Bloom/client replay quotas.
+- [ ] Extend the short CI sessions with longer scheduled runs or OSS-Fuzz.
+- [x] Run Miri on compatible components. All **15 selected tests** passed in v3.2.2.
+- [ ] Inspect dependency use of unsafe code with `cargo geiger`. The command was
+  unavailable in the v3.2.2 environment.
+- [x] Ship authenticated rekey ACK/retries, adaptive grace overlap, per-client
+  admission quotas and old-session migration proof in v3.2.0. See the
+  [technical debt register](docs/TECH_DEBT.md) for remaining trust and WAN limits.
 
 ### Performance and networking
 
-- [ ] Establish reproducible tunnel throughput, CPU and latency measurements.
-  AES-NI/PCLMUL and ARMv8 AES/PMULL selection already happens at runtime;
-  validate both accelerated and software paths before adding SIMD tuning.
+- [x] Batch Linux UDP receive and paired data/parity sends using safe
+  `recvmmsg` and `sendmmsg` wrappers.
+- [x] Adapt `QualityMonitor` and the pacer to asymmetric traffic. All six UDP
+  download runs stayed on UDP, including three with 15% configured loss.
+- [x] Publish the v3.2.2 [tunnel measurements](BENCHMARKS.md#results) including
+  throughput, p50/p95 RTT, CPU and FEC recovery counts.
+- [ ] Compare accelerated and software paths before adding SIMD tuning.
 - [ ] Evaluate `io_uring` or AF_XDP only after profiling copies and syscalls,
   with a design that preserves the project's unsafe-code policy.
 - [ ] Explore multipath or MPTCP for multiple uplinks such as Wi-Fi and LTE,
@@ -178,22 +182,19 @@ size check.
   the required routing and hostname behavior; document the resulting trust model.
 - [ ] Explore multi-hop paths and their routing, key distribution and traffic
   correlation limits.
-- [ ] Improve record-length padding and measure authentic/decoy timing. Current
-  padding is deterministic and larger frames remain observable by length.
+- [ ] Measure authentic/decoy timing and the length distribution of the bounded
+  random padding introduced in v3.2.0.
 
 ### Observability
 
 - [ ] Add a Prometheus endpoint for active peers, traffic, FEC recovery and
   replay rejection counters, with access control and bounded label cardinality.
 - [ ] Add structured `tracing` JSON output with explicit secret and metadata
-  handling. Neither a metrics endpoint nor a management panel ships in v3.1.1.
+  handling. A metrics endpoint and a management panel remain future work.
 
 ### Suggested order
 
-1. Stage 0 has recovered test and production headroom. Preserve its checkpoints
-   and regression coverage.
-2. Follow the approved plan for Wire v4 protocol fixes, data-plane measurements,
-   control-plane work, ecosystem support and an independent human audit.
-
-Release planning and acceptance criteria belong in [RELEASE.md](RELEASE.md);
-none of these proposals is a claim of a feature already shipped.
+1. Preserve Wire v4 compatibility and budget for new tests before adding features.
+2. Follow the [approved plan](docs/ROADMAP_V325.md) for control-plane work,
+   ecosystem support and an independent human audit. Use the
+   [release checklist](RELEASE.md) for each release.

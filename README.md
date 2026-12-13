@@ -1,23 +1,25 @@
 # Kestrel
 
-**A stealth, post-quantum VPN in Rust — within 5,200 lines of production code.**
+**A stealth, post-quantum VPN in Rust — within 5,100 lines of production code.**
 
 [![Build](https://github.com/BenjaminAnde/kestrel/actions/workflows/release.yml/badge.svg)](https://github.com/BenjaminAnde/kestrel/actions/workflows/release.yml)
-[![Release v3.2.0](https://img.shields.io/badge/release-v3.2.0-blue)](https://github.com/BenjaminAnde/kestrel/releases/tag/v3.2.0)
+[![Release v3.2.2](https://img.shields.io/badge/release-v3.2.2-blue)](https://github.com/BenjaminAnde/kestrel/releases/tag/v3.2.2)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![Production LoC: 5112 / 5200](https://img.shields.io/badge/production%20LoC-5112%20%2F%205200-success)](#safety-and-size)
-[![Test LoC: 2149 / 2250](https://img.shields.io/badge/test%20LoC-2149%20%2F%202250-success)](#safety-and-size)
+[![Production LoC: 4815 / 5100](https://img.shields.io/badge/production%20LoC-4815%20%2F%205100-success)](#safety-and-size)
+[![Test LoC: 2199 / 2200](https://img.shields.io/badge/test%20LoC-2199%20%2F%202200-success)](#safety-and-size)
 [![Unsafe code forbidden](https://img.shields.io/badge/Rust-%23!%5Bforbid(unsafe__code)%5D-success)](#safety-and-size)
 
 Kestrel connects Linux hosts through an encrypted Layer 3 tunnel. It combines
 hybrid X25519 + ML-KEM-768 key exchange, a Chrome-shaped handshake, masked UDP
 datagrams and automatic TCP fallback in a small Rust workspace.
 
-**v3.2.0 · Wire v4 · incompatible with Wire v3 (`v3.1.x`). Upgrade both endpoints together.**
-This release proves old-session ownership during migration, supports rekey with
-authenticated ACKs on UDP and TCP, isolates admission quotas by client ID, adds
-random TCP padding and supports IPv6 outer endpoints. See the
-[changelog](CHANGELOG.md#320---2026-12-13) and [technical debt register](docs/TECH_DEBT.md).
+**v3.2.2 · Wire v4 · compatible with v3.2.0.** Wire v3 (`v3.1.x`) requires an
+upgrade at both ends. The server now batches UDP traffic and reuses receive
+buffers. The client tracks gaps in authenticated packet sequences so that
+asymmetric downloads can stay on UDP. The [local benchmark](BENCHMARKS.md#results)
+recorded a median 206.763 Mbps over UDP at 0% configured loss.
+See the [changelog](CHANGELOG.md#322---2026-12-13),
+[verification results](docs/VERIFICATION_V322.md) and [technical debt register](docs/TECH_DEBT.md).
 The project has undergone **four AI-assisted audits** and has **not received
 an independent human security audit**.
 
@@ -38,7 +40,7 @@ an independent human security audit**.
 Kestrel focuses on protecting traffic on networks that inspect or block tunnel
 protocols, while keeping its implementation small enough to review.
 
-| Capability | Kestrel v3.2.0 | WireGuard | Xray / REALITY |
+| Capability | Kestrel v3.2.2 | WireGuard | Xray / REALITY |
 | :--- | :--- | :--- | :--- |
 | Key exchange | Hybrid X25519 + ML-KEM-768 | Noise IK with Curve25519; optional PSK | Depends on transport and configuration |
 | Handshake shape | Chrome-shaped TLS 1.3 ClientHello | WireGuard handshake | TLS-shaped REALITY handshake |
@@ -48,7 +50,7 @@ protocols, while keeping its implementation small enough to review.
 | Loss handling | Bidirectional XOR-FEC (8+1), TCP fallback | Relies on encapsulated protocols for data retransmission | Depends on selected transport |
 | IP transport | IPv4 + IPv6 through TUN and as outer endpoints | IPv4 + IPv6 through TUN | Proxy routing; TUN requires an integration |
 | Implementation | Rust; `#![forbid(unsafe_code)]` in project crates | Primarily C in the Linux kernel implementation | Go |
-| Size budget | **5112 / 5200 production LoC**, **2149 / 2250 test LoC** | Different scope and accounting | Different scope and accounting |
+| Size budget | **4815 / 5100 production LoC**, **2199 / 2200 test LoC** | Different scope and accounting | Different scope and accounting |
 
 This comparison describes protocol capabilities, rather than measured speed or
 equivalent security assurance. Xray behavior varies by version and configuration.
@@ -91,10 +93,10 @@ root privileges for network setup. Runtime system commands require GNU coreutils
 ### Server Deployment
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/BenjaminAnde/kestrel/v3.2.0/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/BenjaminAnde/kestrel/v3.2.2/scripts/install.sh | sudo bash
 ```
 
-The standalone installer pins v3.2.0 without needing a local `Cargo.toml` and uses
+The standalone installer pins v3.2.2 without needing a local `Cargo.toml` and uses
 the URI client's `[58300, 58399]` hopping window. `KESTREL_VERSION` can override
 the pinned version.
 It verifies the release tarball with a SHA-256
@@ -106,7 +108,7 @@ release tarball stops installation; build manually with the instructions below.
 ### Client Connection
 
 Install the `kestrel` binary from the
-[v3.2.0 release](https://github.com/BenjaminAnde/kestrel/releases/tag/v3.2.0)
+[v3.2.2 release](https://github.com/BenjaminAnde/kestrel/releases/tag/v3.2.2)
 or [build it from source](#building-from-source), then use the URI printed by
 the server in place of the example:
 
@@ -161,17 +163,19 @@ vulnerabilities through the [security policy](.github/SECURITY.md).
 
 ## Testing & Audits
 
-The [v3.2.0 verification](docs/VERIFICATION_V320.md), dated **2026-12-13**, records
+The [v3.2.2 verification](docs/VERIFICATION_V322.md), dated **2026-12-13**, records
 the current checks. The [v3.1.0 audit](AUDIT.md) retains the earlier 94-test
 baseline and security review.
 
-| Check | Recorded v3.2.0 result |
+| Check | Recorded v3.2.2 result |
 | :--- | :--- |
-| Workspace unit and integration tests | **107 passed, 0 failed, 0 ignored** |
+| Workspace unit and integration tests | **109 passed, 0 failed, 0 ignored** |
 | Clippy, formatting and release build | PASS |
-| Production / test size budgets | **5112 / 2149**; Stage 1 **≤ 5120 / 2150**; unchanged script gates **5200 / 2250** |
-| Fuzz target compilation | All **seven** targets compile |
-| Combat tests in Linux netns/veth | **`FAIL_COUNT=0`, exit 0**; scope and harness WARN/SKIP recorded in verification |
+| Production / test size budgets | **4815 / 2199** within Stage 2 **5100 / 2200** and script limits **5200 / 2250** |
+| Fuzz target compilation | All **11** targets compile |
+| Miri | **15/15** selected tests passed |
+| Combat tests in Linux netns/veth | **`FAIL_COUNT=0`, exit 0** with WARN/SKIP details in verification |
+| Wire v4 mixed v3.2.0/v3.2.2 combat | PASS in both client/server version directions |
 
 Combat scenarios exercise packet loss and reordering, UDP blocking with TCP
 failover/failback, active probing, ACL isolation, keepalive, FEC recovery,
@@ -179,8 +183,8 @@ slowloris, multiple clients and route/firewall rollback. Four AI-assisted audits
 informed the fixes; **an independent human audit remains outstanding**. Earlier
 reports are preserved in the [audit archive](docs/audits/README.md).
 These are recorded release results; netns tests do not establish behavior on
-every VPS or filtering network. Throughput figures remain unmeasured in
-[BENCHMARKS.md](BENCHMARKS.md).
+every VPS or filtering network. See the measured [netns/veth throughput, RTT,
+CPU and FEC results](BENCHMARKS.md#results).
 
 To repeat the local checks, use [CONTRIBUTING.md](CONTRIBUTING.md) and the
 [release checklist](RELEASE.md).
@@ -191,13 +195,13 @@ Install [Rust 1.100.0](rust-toolchain.toml) with rustup and the Linux system
 dependencies listed in Quick Start, then build both binaries:
 
 ```bash
-git clone --branch v3.2.0 --depth 1 https://github.com/BenjaminAnde/kestrel.git
+git clone --branch v3.2.2 --depth 1 https://github.com/BenjaminAnde/kestrel.git
 cd kestrel
 cargo build --release --workspace --bins --locked
 sudo install -m 0755 target/release/kestrel target/release/kestreld /usr/local/bin/
 ```
 
-For an existing v3.2.0 checkout, run the final two commands. The outputs are
+For an existing v3.2.2 checkout, run the final two commands. The outputs are
 `target/release/kestrel` (client and key utilities) and
 `target/release/kestreld` (server). For a manual server setup, generate identity
 material with `kestrel --genkey --host <server-ip> --port 58321`, fill in the
@@ -218,10 +222,11 @@ have their own implementations and review requirements.
 
 The [size check](scripts/check_loc.sh) counts production and test Rust separately.
 In-file tests, integration tests and fuzz targets consume the test budget;
-Markdown, scripts and CI files are excluded. Stage 1's stricter limits are
-**5120 production / 2150 test LoC** under unchanged **5200 / 2250** script gates.
-The [verification](docs/VERIFICATION_V320.md) records measured totals, headroom
-and preservation of the 99-test v3.1.1 baseline's coverage.
+Markdown, scripts and CI files are excluded. Stage 2 closed at
+**4815 production / 2199 test LoC**, within **5100 / 2200** acceptance limits and
+the unchanged **5200 / 2250** script gates. The workspace has **109 tests** and
+**11 compiling fuzz targets**. The [verification](docs/VERIFICATION_V322.md)
+records test, Miri, combat, compatibility and budget results.
 
 ## Documentation
 
@@ -232,10 +237,11 @@ and preservation of the 99-test v3.1.1 baseline's coverage.
 | [AUDIT.md](AUDIT.md) | v3.1.0 security review and verification history |
 | [VERIFICATION_V311.md](docs/VERIFICATION_V311.md) | Stage 0 checkpoints, regressions and v3.1.1 checks |
 | [VERIFICATION_V320.md](docs/VERIFICATION_V320.md) | Stage 1 regressions, budgets and v3.2.0 checks |
+| [VERIFICATION_V322.md](docs/VERIFICATION_V322.md) | Stage 2 data-plane, fuzzing, benchmarks and v3.2.2 checks |
 | [CHANGELOG.md](CHANGELOG.md) | Release history and compatibility changes |
 | [ROADMAP.md](ROADMAP.md) | Planned LoC reductions and future features |
 | [TECH_DEBT.md](docs/TECH_DEBT.md) | Current implementation limits and deferred engineering work |
-| [BENCHMARKS.md](BENCHMARKS.md) | Measurement method and reporting requirements |
+| [BENCHMARKS.md](BENCHMARKS.md) | Measured throughput, RTT, CPU, FEC counts and reproduction steps |
 | [RELEASE.md](RELEASE.md) | Maintainer validation and artifact checklist |
 
 ## Contributing & License

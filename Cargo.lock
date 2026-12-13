@@ -676,7 +676,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-cli"
-version = "3.2.0"
+version = "3.2.2"
 dependencies = [
  "base64",
  "blake3",
@@ -688,6 +688,7 @@ dependencies = [
  "kestrel-stealth",
  "kestrel-transport",
  "kestrel-tun",
+ "nix",
  "rustix",
  "serde",
  "tokio",
@@ -696,7 +697,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-crypto"
-version = "3.2.0"
+version = "3.2.2"
 dependencies = [
  "aes-gcm",
  "blake3",
@@ -712,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-stealth"
-version = "3.2.0"
+version = "3.2.2"
 dependencies = [
  "blake3",
  "getrandom",
@@ -722,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-transport"
-version = "3.2.0"
+version = "3.2.2"
 dependencies = [
  "blake3",
  "bytes",
@@ -737,7 +738,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-tun"
-version = "3.2.0"
+version = "3.2.2"
 dependencies = [
  "bytes",
  "kestrel-crypto",
@@ -789,6 +790,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "memoffset"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "mio"
 version = "1.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -837,6 +847,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]

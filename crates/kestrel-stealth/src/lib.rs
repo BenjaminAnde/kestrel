@@ -8,7 +8,8 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::time::Instant;
 
 use blake3::Hasher;
 use kestrel_crypto::{Accepted, CryptoError, HandshakeInput, KemKeySet, Offer, client_offer, server_accept, server_offer};
@@ -516,7 +517,7 @@ impl ReplayFilter {
             *state = (Instant::now(), HashMap::new());
         }
     }
-    fn allow_client(&self, id: [u8; 4], quotas: &HashMap<[u8; 4], usize>) -> bool {
+    pub fn allow_client(&self, id: [u8; 4], quotas: &HashMap<[u8; 4], usize>) -> bool {
         let Ok(mut state) = self.started.lock() else { return false };
         self.rotate(&mut state);
         let limit = if quotas.is_empty() { 64 } else { quotas.get(&id).copied().unwrap_or(0) };
@@ -729,7 +730,7 @@ pub fn wrap_app_data(frame: &[u8]) -> Result<Vec<u8>, StealthError> {
 }
 
 /// Reverse `wrap_app_data`. Returns the embedded frame, ignoring padding.
-pub fn unwrap_app_data(record: &[u8]) -> Option<Vec<u8>> {
+pub fn unwrap_app_data(record: &[u8]) -> Option<&[u8]> {
     if record.get(..3)? != [APP_DATA_TYPE, 3, 3] {
         return None;
     }
@@ -737,9 +738,8 @@ pub fn unwrap_app_data(record: &[u8]) -> Option<Vec<u8>> {
     if len > 16_384 || record.len() != 5 + len {
         return None;
     }
-    let body = record.get(5..5 + len)?;
-    let inner = be_u16(body.get(..2)?)? as usize;
-    body.get(2..2 + inner).map(|v| v.to_vec())
+    let inner = be_u16(record.get(5..7)?)? as usize;
+    record.get(7..7 + inner)
 }
 
 pub struct ServerHelloInfo {
@@ -1054,7 +1054,7 @@ mod tests {
         let frame = [0x18u8, 1, 2, 3];
         let rec = ok(wrap_app_data(&frame));
         assert_eq!(rec.first().copied(), Some(APP_DATA_TYPE));
-        assert_eq!(unwrap_app_data(&rec), Some(frame.to_vec()));
+        assert_eq!(unwrap_app_data(&rec), Some(frame.as_slice()));
         let records: Vec<_> = (0..16).map(|_| ok(wrap_app_data(&frame))).collect();
         assert!(records.iter().all(|r| (905..=1440).contains(&r.len()) && r[7 + frame.len()..].iter().any(|b| *b != 0)));
         assert!(records.windows(2).any(|r| r[0].len() != r[1].len()));

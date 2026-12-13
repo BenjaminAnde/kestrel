@@ -9,24 +9,14 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use kestrel_crypto::KemKeySet;
-use kestrel_stealth::{StealthConfig, unwrap_app_data, valid_dns_name, wrap_app_data};
+use kestrel_stealth::{StealthConfig, valid_dns_name, wrap_app_data};
+pub use kestrel_transport::{valid_tunnel_ip, valid_tunnel_ip6};
 use kestrel_tun::{AllowedIps, TunError, system_command, system_command_async};
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncReadExt;
 
 pub fn cid_tag(cid: u64) -> String {
     let h = blake3::hash(&cid.to_be_bytes());
     hex::encode(h.as_bytes().get(..4).unwrap_or_default())
-}
-
-pub fn valid_tunnel_ip(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    o[0] == 10 && o[1] == 0 && o[2] == 0 && (2..=254).contains(&o[3])
-}
-
-pub fn valid_tunnel_ip6(ip: Ipv6Addr) -> bool {
-    let s = ip.segments();
-    s[..4] == [0xfd00, 0x6b65, 0x7374, 0] && s[4..7].iter().all(|x| *x == 0) && s[7] != 0
 }
 
 /// Block loopback/link-local/LAN, except the Kestrel TUN `10.0.0.0/24`.
@@ -511,73 +501,18 @@ pub fn make_assign_frame(session: &mut kestrel_crypto::Session, conn_id: u64, ip
 }
 
 pub fn parse_assign_frame(ct: &[u8], conn_id: u64, session: &mut kestrel_crypto::Session) -> Result<(Ipv4Addr, Ipv6Addr), ConfigError> {
-    let mut full = bytes::BytesMut::with_capacity(kestrel_crypto::HEADROOM + ct.len());
-    full.resize(kestrel_crypto::HEADROOM, 0);
-    full.extend_from_slice(ct);
-    session.open(0, &conn_id.to_be_bytes(), &mut full)?;
-    let body = full.get(kestrel_crypto::HEADROOM..).ok_or(ConfigError::Length)?;
-    let v4: [u8; 4] = body.get(..4).and_then(|v| v.try_into().ok()).ok_or(ConfigError::Length)?;
-    let v6: [u8; 16] = body.get(4..20).and_then(|v| v.try_into().ok()).ok_or(ConfigError::Length)?;
-    let (ip4, ip6) = (Ipv4Addr::from(v4), Ipv6Addr::from(v6));
-    if !valid_tunnel_ip(ip4) || !valid_tunnel_ip6(ip6) {
-        return Err(ConfigError::Format("assigned address outside tunnel prefix".into()));
-    }
-    Ok((ip4, ip6))
-}
-
-async fn read_exact_timeout<R: AsyncReadExt + Unpin>(r: &mut R, n: usize) -> Result<Vec<u8>, String> {
-    let fut = async {
-        let mut out = vec![0u8; n];
-        let mut off = 0usize;
-        while off < n {
-            let got = r.read(out.get_mut(off..).ok_or("bad buffer slice")?).await.map_err(|e| e.to_string())?;
-            if got == 0 {
-                return Err("connection closed".to_string());
-            }
-            off += got;
-        }
-        Ok(out)
-    };
-    tokio::time::timeout(Duration::from_secs(5), fut).await.map_err(|_| "handshake timeout".to_string())?
+    kestrel_transport::open_assignment(&mut ct.to_vec(), conn_id, session).map_err(|e| ConfigError::Format(format!("{e:?}")))
 }
 
 /// Read exactly one TLS handshake record. Crucially, this never over-reads
 /// the following assign frame into a discarded 8 KB scratch buffer.
-pub async fn read_tls_record<R: AsyncReadExt + Unpin>(r: &mut R) -> Result<Vec<u8>, String> {
-    let head = read_exact_timeout(r, 5).await?;
-    if head.first().copied() != Some(0x16) {
-        return Err("not a TLS handshake record".into());
-    }
-    let len = head.get(3..5).and_then(|s| Some(u16::from_be_bytes([*s.first()?, *s.get(1)?]) as usize)).ok_or("bad TLS record length")?;
-    if len > 16_384 {
-        return Err("TLS record too large".into());
-    }
-    let body = read_exact_timeout(r, len).await?;
-    let mut out = Vec::with_capacity(5 + len);
-    out.extend_from_slice(&head);
-    out.extend_from_slice(&body);
-    Ok(out)
+pub async fn read_tls_record<R: tokio::io::AsyncReadExt + Unpin>(r: &mut R) -> Result<Vec<u8>, String> {
+    kestrel_transport::read_record(r, 0x16, Duration::from_secs(5)).await.map(Into::into).map_err(|e| format!("{e:?}"))
 }
 
 /// Read the AEAD-protected 0x1A assignment frame that follows ServerHello.
-pub async fn read_assign_frame<R: AsyncReadExt + Unpin>(r: &mut R, session: &mut kestrel_crypto::Session) -> Result<(u64, Ipv4Addr, Ipv6Addr), String> {
-    let head = read_exact_timeout(r, 5).await?;
-    let rec_len = head.get(3..5).and_then(|s| Some(u16::from_be_bytes([*s.first()?, *s.get(1)?]) as usize)).ok_or("bad TLS application record")?;
-    if rec_len > 16_384 {
-        return Err("TLS record too large".into());
-    }
-    let body = read_exact_timeout(r, rec_len).await?;
-    let mut record = head;
-    record.extend_from_slice(&body);
-    let frame = unwrap_app_data(&record).ok_or("bad application_data frame")?;
-    if frame.first().copied() != Some(ASSIGN_MAGIC) {
-        return Err("bad assign frame magic".into());
-    }
-    let cid = frame.get(1..9).and_then(|s| s.try_into().ok()).map(u64::from_be_bytes).ok_or("bad assign conn_id")?;
-    let len = frame.get(9..11).and_then(|s| Some(u16::from_be_bytes([*s.first()?, *s.get(1)?]) as usize)).ok_or("bad assign length")?;
-    let ct = frame.get(11..11 + len).ok_or("bad assign ciphertext")?;
-    let (ip, ip6) = parse_assign_frame(ct, cid, session).map_err(|e| format!("{e:?}"))?;
-    Ok((cid, ip, ip6))
+pub async fn read_assign_frame<R: tokio::io::AsyncReadExt + Unpin>(r: &mut R, session: &mut kestrel_crypto::Session) -> Result<(u64, Ipv4Addr, Ipv6Addr), String> {
+    kestrel_transport::read_assignment(r, session, Duration::from_secs(5)).await.map_err(|e| format!("{e:?}"))
 }
 
 /// Panic-safe undo registry: `panic = "abort"` skips `Drop`, so the hook runs
@@ -947,22 +882,16 @@ mod tests {
             let mut rx = spawn_tcp_reader(r);
             assert!(matches!(rx.recv().await, Some(TcpMsg::Migration(..))));
             let Some(TcpMsg::Frame(fr)) = rx.recv().await else { panic!("data frame") };
-            let mut plain = BytesMut::from(fr.ciphertext.as_slice());
+            let mut plain = fr.ciphertext;
             err(server_session.open_raw(fr.seq, &fr.seq.to_be_bytes(), &mut plain));
             assert_eq!(extract_addrs(&plain).map(|(src, dst)| (src.to_string(), dst.to_string())), Some(("10.0.0.9".into(), "10.0.0.1".into())));
-            let mut out = kestrel_crypto::alloc(4);
-            out[HEADROOM..].copy_from_slice(b"PONG");
-            let out_seq = server_session.tx_seq();
-            err(server_session.seal(&out_seq.to_be_bytes(), &mut out));
-            let ct = out.get(kestrel_crypto::HEADROOM..).unwrap_or_default();
-            err(write_tcp_frame(&mut w, new_cid, out_seq, ct).await);
+            let (seq, ct) = err(kestrel_transport::seal_tcp(&Mutex::new(server_session), b"PONG"));
+            err(write_tcp_frame(&mut w, new_cid, seq, &ct).await);
         });
 
         let blackhole: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap_or_else(|_| unreachable!());
         let mut transport = err(ClientTransport::new("127.0.0.1:0".parse().unwrap_or_else(|_| unreachable!()), blackhole, tcp_addr, 0xABCDEF0123456789u64, client_session, None));
-        for _ in 0..10 {
-            transport.note_sent();
-        }
+        (0..10).for_each(|_| transport.note_sent());
         tokio::time::sleep(Duration::from_millis(2010)).await;
         assert!(err(transport.maybe_failover(&ek, &cfg).await));
         assert!(transport.on_tcp());

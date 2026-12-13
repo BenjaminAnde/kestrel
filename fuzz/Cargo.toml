@@ -1,6 +1,6 @@
 [package]
 name = "kestrel-fuzz"
-version = "3.2.0"
+version = "3.2.2"
 edition = "2021"
 publish = false
 
@@ -37,10 +37,27 @@ path = "fuzz_targets/fuzz_wire_frames.rs"
 name = "fuzz_acl"
 path = "fuzz_targets/fuzz_acl.rs"
 
+[[bin]]
+name = "fuzz_migration_binding"
+path = "fuzz_targets/fuzz_migration_binding.rs"
+
+[[bin]]
+name = "fuzz_rekey_state_machine"
+path = "fuzz_targets/fuzz_rekey_state_machine.rs"
+
+[[bin]]
+name = "fuzz_fec_order"
+path = "fuzz_targets/fuzz_fec_order.rs"
+
+[[bin]]
+name = "fuzz_bloom_replay"
+path = "fuzz_targets/fuzz_bloom_replay.rs"
+
 [dependencies]
 bytes = "1"
 libfuzzer-sys = "0.4"
-kestrel-crypto = { version = "3.2.0", path = "../crates/kestrel-crypto" }
-kestrel-stealth = { version = "3.2.0", path = "../crates/kestrel-stealth" }
-kestrel-transport = { version = "3.2.0", path = "../crates/kestrel-transport" }
-kestrel-tun = { version = "3.2.0", path = "../crates/kestrel-tun" }
+kestrel-crypto = { version = "3.2.2", path = "../crates/kestrel-crypto", features = ["test-support"] }
+kestrel-stealth = { version = "3.2.2", path = "../crates/kestrel-stealth" }
+kestrel-transport = { version = "3.2.2", path = "../crates/kestrel-transport" }
+kestrel-tun = { version = "3.2.2", path = "../crates/kestrel-tun" }
+tokio = { version = "1.54", features = ["test-util"] }

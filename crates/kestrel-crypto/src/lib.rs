@@ -21,7 +21,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const HEADROOM: usize = 64;
 pub const TAG_LEN: usize = 16;
-/// Wire v4 (3.2.0); incompatible with Wire v3 / 3.1.x.
+/// Wire v4 (since 3.2.0).
 pub const WIRE_VERSION: u8 = 4;
 /// Rekey after 2^20 packets on one directional key.
 pub const REKEY_THRESHOLD: u64 = 1 << 20;
@@ -144,51 +144,29 @@ pub fn seal(cipher: &Cipher, salt: &[u8; 16], seq: u64, aad: &[u8], buf: &mut By
     Ok(())
 }
 
-/// In-place open with ciphertext starting at `off`; tag bytes are stripped on success.
-fn open_at(cipher: &Cipher, salt: &[u8; 16], seq: u64, aad: &[u8], buf: &mut BytesMut, off: usize) -> Result<(), CryptoError> {
-    if buf.len() < off + TAG_LEN {
-        return Err(CryptoError::Length);
+fn open_body(cipher: &Cipher, salt: &[u8; 16], seq: u64, aad: &[u8], buf: &mut [u8]) -> Result<usize, CryptoError> {
+    let (ct, tag) = buf.split_last_chunk_mut::<TAG_LEN>().ok_or(CryptoError::Length)?;
+    // Both AEAD implementations authenticate before modifying the ciphertext.
+    match &cipher.alg {
+        CipherAlg::Aes(c) => c.decrypt_inout_detached(&aes_nonce(salt, seq).into(), aad, InOutBuf::from(&mut *ct), &(*tag).into()),
+        CipherAlg::ChaCha(c) => c.decrypt_inout_detached(&chacha_nonce(salt, seq).into(), aad, InOutBuf::from(&mut *ct), &(*tag).into()),
     }
-    let split = buf.len() - TAG_LEN;
-    let mut tag = [0u8; TAG_LEN];
-    match buf.get(split..) {
-        Some(v) => tag.copy_from_slice(v),
-        None => return Err(CryptoError::Length),
-    }
-    {
-        let (_, body) = buf.split_at_mut(off);
-        let ct = match body.get_mut(..split - off) {
-            Some(v) => v,
-            None => return Err(CryptoError::Length),
-        };
-        let ok = match &cipher.alg {
-            CipherAlg::Aes(c) => {
-                let n = aes_nonce(salt, seq);
-                let nonce = aes_gcm::Nonce::try_from(&n[..]).map_err(|_| CryptoError::Aead)?;
-                c.decrypt_inout_detached(&nonce, aad, InOutBuf::from(ct), &aes_gcm::Tag::try_from(&tag[..]).map_err(|_| CryptoError::Aead)?).is_ok()
-            }
-            CipherAlg::ChaCha(c) => {
-                let n = chacha_nonce(salt, seq);
-                let nonce = XNonce::try_from(&n[..]).map_err(|_| CryptoError::Aead)?;
-                c.decrypt_inout_detached(&nonce, aad, InOutBuf::from(ct), &chacha20poly1305::Tag::try_from(&tag[..]).map_err(|_| CryptoError::Aead)?).is_ok()
-            }
-        };
-        if !ok {
-            return Err(CryptoError::Aead);
-        }
-    }
-    buf.truncate(split);
-    Ok(())
+    .map_err(|_| CryptoError::Aead)?;
+    Ok(ct.len())
 }
 
 /// In-place open for buffers whose ciphertext starts at index 0.
 pub fn open0(cipher: &Cipher, salt: &[u8; 16], seq: u64, aad: &[u8], buf: &mut BytesMut) -> Result<(), CryptoError> {
-    open_at(cipher, salt, seq, aad, buf, 0)
+    let len = open_body(cipher, salt, seq, aad, buf)?;
+    buf.truncate(len);
+    Ok(())
 }
 
 /// In-place open: tag stripped, plaintext left at HEADROOM. Zero-panic on short buffers.
 pub fn open(cipher: &Cipher, salt: &[u8; 16], seq: u64, aad: &[u8], buf: &mut BytesMut) -> Result<(), CryptoError> {
-    open_at(cipher, salt, seq, aad, buf, HEADROOM)
+    let len = open_body(cipher, salt, seq, aad, buf.get_mut(HEADROOM..).ok_or(CryptoError::Length)?)?;
+    buf.truncate(HEADROOM + len);
+    Ok(())
 }
 
 /// Sliding anti-replay bitmap, 8192 packets with lazy word shifting.
@@ -308,12 +286,19 @@ impl Session {
 
     /// Decrypt a buffer whose ciphertext starts at index 0.
     pub fn open_raw(&mut self, seq: u64, aad: &[u8], buf: &mut BytesMut) -> Result<(), CryptoError> {
+        let len = self.open_slice(seq, aad, buf)?;
+        buf.truncate(len);
+        Ok(())
+    }
+
+    /// Open in place and return the plaintext length, excluding the tag.
+    pub fn open_slice(&mut self, seq: u64, aad: &[u8], buf: &mut [u8]) -> Result<usize, CryptoError> {
         if !self.rx.check(seq) {
             return Err(CryptoError::Replay);
         }
-        open0(&self.cipher_rx, &self.salt_rx, seq, aad, buf)?;
+        let len = open_body(&self.cipher_rx, &self.salt_rx, seq, aad, buf)?;
         self.rx.commit(seq);
-        Ok(())
+        Ok(len)
     }
 
     pub fn tx_seq(&self) -> u64 {
@@ -591,6 +576,15 @@ fn derive(ss_x: SharedSecret, pqss: &Zeroizing<[u8; 32]>, transcript: &[u8], ini
     })
 }
 
+/// Fresh loopback handshake shared by the integration tests and fuzz drivers.
+#[cfg(any(test, feature = "test-support"))]
+pub fn session_pair() -> Result<(Session, Session), CryptoError> {
+    let kp = KemKeypair::generate();
+    let offer = client_offer(&kp.ek)?;
+    let acc = server_accept(server_offer(), &KemKeySet::new(kp), HandshakeInput { ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct, client_hello: &[], server_hello: &[], now: 0 })?;
+    Ok((client_finish(offer, &acc.x_pk, &[], &[])?, acc.session))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -600,10 +594,7 @@ mod tests {
     }
 
     fn pair() -> (Session, Session) {
-        let kp = KemKeypair::generate();
-        let offer = ok(client_offer(&kp.ek));
-        let acc = ok(server_accept(server_offer(), &KemKeySet::new(kp), HandshakeInput { ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct, client_hello: &[], server_hello: &[], now: 0 }));
-        (ok(client_finish(offer, &acc.x_pk, &[], &[])), acc.session)
+        ok(session_pair())
     }
 
     fn payload(plain: &[u8]) -> BytesMut {

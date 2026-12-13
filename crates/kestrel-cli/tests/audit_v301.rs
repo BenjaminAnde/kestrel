@@ -6,7 +6,7 @@ use std::time::Duration;
 use kestrel_cli::{
     RotationKeyConfig, ServerConfig, build_allowed, is_forbidden_dst, load_client, make_assign_frame, parse_assign_frame, reconnect_backoff, resync_allowed, valid_tunnel_ip, valid_tunnel_ip6,
 };
-use kestrel_crypto::{HEADROOM, HandshakeInput, KemKeySet, KemKeypair, client_finish, client_offer, make_rekey_frame, parse_rekey_frame, server_accept, server_offer};
+use kestrel_crypto::{HEADROOM, make_rekey_frame, parse_rekey_frame, session_pair};
 use kestrel_stealth::unwrap_app_data;
 use kestrel_transport::migrate_aad;
 
@@ -14,7 +14,7 @@ use kestrel_transport::migrate_aad;
 fn app_data_roundtrip_preserves_mtu_frame() {
     for frame in [0, 768, 769, 770, 1340, 1379, 1400].map(|n| vec![0x18; n]) {
         let mut record = ok(kestrel_stealth::wrap_app_data(&frame));
-        assert_eq!(unwrap_app_data(&record).as_deref(), Some(frame.as_slice()));
+        assert_eq!(unwrap_app_data(&record), Some(frame.as_slice()));
         record.pop();
         assert!(unwrap_app_data(&record).is_none(), "truncated TLS record accepted at {}", frame.len());
     }
@@ -24,20 +24,13 @@ fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
     r.unwrap_or_else(|e| panic!("{e:?}"))
 }
 
-fn pair() -> (kestrel_crypto::Session, kestrel_crypto::Session) {
-    let kp = KemKeypair::generate();
-    let offer = ok(client_offer(&kp.ek));
-    let acc = ok(server_accept(server_offer(), &KemKeySet::new(kp), HandshakeInput { ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct, client_hello: &[], server_hello: &[], now: 0 }));
-    (ok(client_finish(offer, &acc.x_pk, &[], &[])), acc.session)
-}
-
 #[test]
 fn assign_invalid_ip_rejected() {
     let cid = 0xA5A5_1234_5678_9ABCu64;
     let good6 = Ipv6Addr::new(0xfd00, 0x6b65, 0x7374, 0, 0, 0, 0, 2);
     for bad in [Ipv4Addr::UNSPECIFIED, Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(100, 100, 100, 200), Ipv4Addr::new(169, 254, 169, 254), Ipv4Addr::new(192, 168, 1, 5), Ipv4Addr::new(8, 8, 8, 8)] {
         assert!(!valid_tunnel_ip(bad), "accepted {bad}");
-        let (mut client, mut server) = pair();
+        let (mut client, mut server) = ok(session_pair());
         let frame = ok(make_assign_frame(&mut server, cid, bad, good6));
         let app = unwrap_app_data(&frame).expect("appdata");
         let ct = app.get(11..).expect("assign ciphertext");
@@ -50,7 +43,7 @@ fn assign_invalid_ip_rejected() {
 #[test]
 fn rekey_frame_loss_survives() {
     let cid = 7u64;
-    let (mut client, mut server) = pair();
+    let (mut client, mut server) = ok(session_pair());
     let (frame, input) = ok(make_rekey_frame(&mut server, cid));
     // Attempt 1 is dropped on the wire; attempt 2 retransmits the same bytes.
     let seq = u64::from_be_bytes(frame.get(11..19).and_then(|v| v.try_into().ok()).expect("seq"));
@@ -151,7 +144,7 @@ fn reconnect_downlink_accepted() {
 #[test]
 fn migration_with_distinct_cids_works() {
     let (old_cid, new_cid) = (0x1111_2222_3333_4444u64, 0xABCD_EF01_2345_6789u64);
-    let (mut client, mut server) = pair();
+    let (mut client, mut server) = ok(session_pair());
     let aad = migrate_aad(old_cid, new_cid, client.tx_seq());
     let body = [old_cid.to_be_bytes().as_slice(), &kestrel_transport::migration_proof(client.master_secret(), old_cid, new_cid, client.tx_seq())].concat();
     let mut b = kestrel_crypto::alloc(body.len());

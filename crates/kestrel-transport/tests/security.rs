@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use bytes::BytesMut;
-use kestrel_crypto::{HandshakeInput, KemKeySet, KemKeypair, Session, client_finish, client_offer, server_accept, server_offer};
+use kestrel_crypto::session_pair;
 use kestrel_transport::{ClientTransport, FLAG_PROBE, HEADER_LEN, RecvEvent, ServerTransport, UdpHeader, apply_mask, header_key, header_mask, key_hint, write_header};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
@@ -20,24 +20,15 @@ async fn datagram(srv: &ServerTransport) -> (BytesMut, SocketAddr) {
     (buf, from)
 }
 
-fn pair() -> (Session, Session) {
-    let kp = KemKeypair::generate();
-    let offer = ok(client_offer(&kp.ek));
-    let acc = ok(server_accept(server_offer(), &KemKeySet::new(kp), HandshakeInput { ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct, client_hello: &[], server_hello: &[], now: 0 }));
-    (ok(client_finish(offer, &acc.x_pk, &[], &[])), acc.session)
-}
-
-fn addr(s: &str) -> SocketAddr {
-    ok(s.parse())
-}
+const BIND: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0));
 
 fn transports(cid: u64) -> (ClientTransport, ServerTransport, [u8; 32]) {
-    let (client, server) = pair();
+    let (client, server) = ok(session_pair());
     let key = header_key(client.master_secret());
-    let srv = ok(ServerTransport::new(addr("127.0.0.1:0")));
+    let srv = ok(ServerTransport::new(BIND));
     let dest = ok(srv.socket().local_addr());
     ok(srv.register(cid, dest, server));
-    (ok(ClientTransport::new(addr("127.0.0.1:0"), dest, dest, cid, client, None)), srv, key)
+    (ok(ClientTransport::new(BIND, dest, dest, cid, client, None)), srv, key)
 }
 
 fn forged(flags: u8, cid: u64, seq: u64, payload: &[u8], key: &[u8; 32]) -> Vec<u8> {
@@ -76,12 +67,11 @@ async fn pong_in_tcp_fallback_restores_udp_without_blocking() {
     let cid = 0x5152u64;
     let (mut c, srv, _) = transports(cid);
     c.set_verbose(true);
-    let listener = ok(TcpListener::bind(addr("127.0.0.1:0")).await);
+    let listener = ok(TcpListener::bind(BIND).await);
     let stream = ok(TcpStream::connect(ok(listener.local_addr())).await);
-    let (peer, _) = ok(listener.accept().await);
+    let (_peer, _) = ok(listener.accept().await);
     let (r, w) = stream.into_split();
     c.install_tcp_fallback(r, w);
-    let _peer = peer;
     assert!(!c.failback_done());
 
     let old_port = c.probe_source_port();
@@ -95,17 +85,7 @@ async fn pong_in_tcp_fallback_restores_udp_without_blocking() {
     let hdr = srv.check_probe(&raw).expect("probe rejected");
     ok(srv.reply_probe(hdr, from).await);
 
-    let mut sentinel = false;
-    for _ in 0..8 {
-        if let Some(Ok(RecvEvent::Pong)) = c.recv_once().await {
-            sentinel = true;
-            break;
-        }
-        if c.failback_done() {
-            break;
-        }
-    }
-    assert!(sentinel, "main loop never saw the Pong");
+    assert!(matches!(ok(tokio::time::timeout(Duration::from_millis(400), c.recv_once()).await), Some(Ok(RecvEvent::Pong))), "main loop never saw the Pong");
     assert!(c.failback_done(), "client stayed in TCP_FALLBACK");
 }
 
@@ -115,7 +95,7 @@ async fn forged_probe_is_never_answered() {
         let cid = 0x5150u64;
         let (_, srv, hkey) = transports(cid);
 
-        let attacker = ok(UdpSocket::bind(addr("127.0.0.1:0")).await);
+        let attacker = ok(UdpSocket::bind(BIND).await);
         let from = ok(attacker.local_addr());
         let mut wire = vec![0u8; HEADER_LEN];
         let _ = write_header(&mut wire, UdpHeader { flags: FLAG_PROBE, conn_id: cid, seq: 1 });

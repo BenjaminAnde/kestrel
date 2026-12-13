@@ -12,24 +12,33 @@ done
 
 OUT="${KESTREL_BENCH_OUT:-bench-results.json}"
 DURATION="${KESTREL_BENCH_DURATION:-5}"
-CN=ks_bench_c
-SN=ks_bench_s
-V1=ks_bench_v1
-V2=ks_bench_v2
+[[ $# == 0 || ( $# == 1 && $1 == --tunnel ) ]] || { echo 'usage: bench.sh [--tunnel]' >&2; exit 2; }
+[[ $DURATION =~ ^[1-9][0-9]*$ ]] || { echo 'duration must be positive integer seconds' >&2; exit 2; }
+if [[ ${1:-} == --tunnel ]]; then
+  for tool in ping nft ethtool ss; do
+    command -v "$tool" >/dev/null || { echo "$tool required" >&2; exit 1; }
+  done
+  exec python3 scripts/bench_tunnel.py "$OUT" "$DURATION" "${KESTREL_BENCH_RUNS:-3}"
+fi
+CN=ks_bench_c_$$
+SN=ks_bench_s_$$
+V1=kbc$$
+V2=kbs$$
+TMPD="$(mktemp -d)"
 
 cleanup() {
-  ip netns del "$CN" 2>/dev/null || true
-  ip netns del "$SN" 2>/dev/null || true
-  [[ -n "${TMPD:-}" ]] && rm -rf "$TMPD"
+  if [[ -n ${server:-} ]]; then kill "$server" 2>/dev/null || true; fi
+  if [[ -n ${client_created:-} ]]; then ip netns del "$CN"; fi
+  if [[ -n ${server_created:-} ]]; then ip netns del "$SN"; fi
+  rm -rf "$TMPD"
 }
 trap cleanup EXIT
-cleanup
 
 ip netns add "$CN"
+client_created=1
 ip netns add "$SN"
-ip link add "$V1" type veth peer name "$V2"
-ip link set "$V1" netns "$CN"
-ip link set "$V2" netns "$SN"
+server_created=1
+ip link add "$V1" netns "$CN" type veth peer name "$V2" netns "$SN"
 ip -n "$CN" link set lo up
 ip -n "$SN" link set lo up
 ip -n "$CN" addr add 10.200.0.2/24 dev "$V1"
@@ -37,7 +46,6 @@ ip -n "$SN" addr add 10.200.0.1/24 dev "$V2"
 ip -n "$CN" link set "$V1" up
 ip -n "$SN" link set "$V2" up
 
-TMPD="$(mktemp -d)"
 for loss in 0 15; do
   for mtu in 1280 1500; do
     ip -n "$CN" link set "$V1" mtu "$mtu"
@@ -49,8 +57,10 @@ for loss in 0 15; do
     if ! ip netns exec "$CN" iperf3 -c 10.200.0.1 -t "$DURATION" -J -p 5201 \
         >"$TMPD/case-${loss}-${mtu}.json" 2>"$TMPD/error-${loss}-${mtu}.log"; then
       echo "iperf3 failed for loss=$loss mtu=$mtu: $(cat "$TMPD/error-${loss}-${mtu}.log")" >&2
+      exit 1
     fi
-    wait "$server" 2>/dev/null || true
+    wait "$server"
+    server=
     ip netns exec "$SN" tc qdisc del dev "$V2" root 2>/dev/null || true
   done
 done

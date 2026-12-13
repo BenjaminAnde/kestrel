@@ -4,12 +4,39 @@ All notable changes to Kestrel are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v3.0.0.html).
 
-Current release verification is in [VERIFICATION_V320.md](docs/VERIFICATION_V320.md);
-the v3.1.0 review is in [AUDIT.md](AUDIT.md), and earlier audit reports
+Current release verification is in [VERIFICATION_V322.md](docs/VERIFICATION_V322.md).
+The v3.1.0 review is in [AUDIT.md](AUDIT.md), and earlier audit reports
 are in the [archive](docs/audits/README.md). Older entries describe their release
 snapshots and may include plans or findings revised by later reviews.
 
 ## [Unreleased]
+
+## [3.2.2] - 2026-12-13
+
+**Wire v4 remains compatible with v3.2.0.** Upgrading from Wire v3 (`v3.1.x`)
+requires updating both endpoints.
+
+### Performance and transport
+
+- Borrow received ciphertext (`OPT-T13`) and stored FEC parity (`OPT-T16`),
+  and reuse server receive buffers (`OPT-X4`).
+- Add safe batched UDP receive/send (`recvmmsg`/`sendmmsg`) without `unsafe`.
+- Use authenticated sequence gaps and probes in `QualityMonitor` for asymmetric
+  traffic. Sample bytes over an active interval so sparse ACKs do not throttle
+  downloads. Count recovered FEC packets after successful AEAD verification.
+- Publish reproducible local netns/veth throughput, p50/p95 RTT, aggregate CPU
+  and FEC recovery results in [BENCHMARKS.md](BENCHMARKS.md).
+
+### Verification
+
+- Expand from 7 to **11 fuzz targets** with `fuzz_migration_binding`,
+  `fuzz_rekey_state_machine`, `fuzz_fec_order` and `fuzz_bloom_replay`.
+- **109 workspace tests passed**. Compatible Miri checks passed **15/15**.
+  `cargo geiger` was not installed in the verification environment.
+- Record Stage 2 at **4815 production / 2199 test LoC**, within **≤ 5100 / ≤ 2200**.
+  Both v3.2.0/v3.2.2 client-server combinations passed Wire v4 combat checks.
+- Set the workspace, fuzz package and installer default to `3.2.2`. The release
+  workflow now schedules all 11 fuzz targets.
 
 ## [3.2.0] - 2026-12-13
 

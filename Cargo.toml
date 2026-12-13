@@ -1,11 +1,11 @@
-# Kestrel v3.2.0 — Wire v4: authenticated migration and acknowledged epochs.
+# Kestrel v3.2.2 — Wire v4 data plane.
 [workspace]
 resolver = "2"
 members = ["crates/kestrel-crypto", "crates/kestrel-stealth", "crates/kestrel-transport", "crates/kestrel-tun", "crates/kestrel-cli"]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "3.2.0"
+version = "3.2.2"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/BenjaminAnde/kestrel"

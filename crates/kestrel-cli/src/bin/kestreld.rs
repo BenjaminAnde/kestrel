@@ -10,13 +10,77 @@ use clap::Parser;
 use kestrel_cli::{
     IpReservation, RouteGuard, blocked_packet, build_allowed, build_key_set, cid_tag, decode_psk, load_server, make_assign_frame, register_panic_undo, run_panic_undo, stealth_config, terminated,
 };
-use kestrel_crypto::alloc;
-use kestrel_transport::{ServerTransport, TcpMsg, spawn_tcp_reader, write_control, write_tcp_frame};
+use kestrel_transport::{ServerTransport, TcpMsg, UDP_BUFFER_LEN, seal_tcp, spawn_tcp_reader, write_control, write_tcp_frame};
 use kestrel_tun::{AllowedIps, OsTun, system_command, system_command_async};
+use std::net::SocketAddr;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
+use tokio::net::UdpSocket;
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::signal::unix::{SignalKind, signal};
+
+const BATCH: usize = 8;
+type DatagramBuffers = [[u8; UDP_BUFFER_LEN]; BATCH];
+type Sources = [Option<(usize, SocketAddr)>; BATCH];
+
+// Drain only datagrams already ready. Keep the non-Send syscall descriptors
+// on their worker thread, never across an await. A UDP socket has one family.
+#[cfg(target_os = "linux")]
+fn receive_ready(sock: &UdpSocket, ipv6: bool, buffers: &mut DatagramBuffers) -> std::io::Result<Sources> {
+    use nix::sys::socket::{MsgFlags, MultiHeaders, SockaddrIn, SockaddrIn6, SockaddrLike, recvmmsg};
+    use std::{cell::RefCell, io::IoSliceMut, os::fd::AsRawFd};
+    thread_local! {
+        static V4: RefCell<MultiHeaders<SockaddrIn>> = RefCell::new(MultiHeaders::preallocate(BATCH, None));
+        static V6: RefCell<MultiHeaders<SockaddrIn6>> = RefCell::new(MultiHeaders::preallocate(BATCH, None));
+    }
+    fn drain<S: SockaddrLike + Copy + Into<SocketAddr>>(sock: &UdpSocket, buffers: &mut DatagramBuffers, headers: &mut MultiHeaders<S>) -> std::io::Result<Sources> {
+        let mut slices = buffers.each_mut().map(|b| [IoSliceMut::new(b)]);
+        let mut sources = [None; BATCH];
+        for (slot, msg) in sources.iter_mut().zip(recvmmsg(sock.as_raw_fd(), headers, &mut slices, MsgFlags::MSG_DONTWAIT, None)?) {
+            if !msg.flags.contains(MsgFlags::MSG_TRUNC) {
+                *slot = msg.address.map(|address| (msg.bytes, address.into()));
+            }
+        }
+        Ok(sources)
+    }
+    if ipv6 { V6.with_borrow_mut(|h| drain(sock, buffers, h)) } else { V4.with_borrow_mut(|h| drain(sock, buffers, h)) }
+}
+
+async fn receive_batch(sock: &UdpSocket, ipv6: bool, buffers: &mut DatagramBuffers) -> std::io::Result<Sources> {
+    #[cfg(target_os = "linux")]
+    if let Ok(sources) = sock.async_io(tokio::io::Interest::READABLE, || receive_ready(sock, ipv6, buffers)).await {
+        return Ok(sources);
+    }
+    let mut sources = [None; BATCH];
+    sources[0] = Some(sock.recv_from(&mut buffers[0]).await?);
+    Ok(sources)
+}
+
+async fn send_datagrams(sock: &UdpSocket, addr: SocketAddr, data: &[u8], parity: Option<&[u8]>) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(fec) = parity {
+        use rustix::net::{MMsgHdr, SendAncillaryBuffer, SendFlags, sendmmsg};
+        let sent = sock
+            .async_io(tokio::io::Interest::WRITABLE, || {
+                let target = addr.into();
+                let [a, b] = [data, fec].map(|v| [std::io::IoSlice::new(v)]);
+                let [mut ca, mut cb] = [SendAncillaryBuffer::default(), SendAncillaryBuffer::default()];
+                let mut headers = [MMsgHdr::new_with_addr(&target, &a, &mut ca), MMsgHdr::new_with_addr(&target, &b, &mut cb)];
+                sendmmsg(sock, &mut headers, SendFlags::DONTWAIT).map_err(Into::into)
+            })
+            .await;
+        match sent {
+            Ok(2) => return Ok(()),
+            Ok(1) => return sock.send_to(fec, addr).await.map(|_| ()),
+            _ => {} // Unsupported or filtered syscall. Neither packet was sent.
+        }
+    }
+    sock.send_to(data, addr).await?;
+    if let Some(fec) = parity {
+        sock.send_to(fec, addr).await?;
+    }
+    Ok(())
+}
 
 const PEER_TTL: Duration = Duration::from_secs(180);
 type Writer = Arc<tokio::sync::Mutex<OwnedWriteHalf>>;
@@ -82,7 +146,7 @@ async fn read_peer<F: std::future::Future<Output = ()>>(
     t: Arc<tokio::sync::Mutex<ServerTransport>>,
     stream: tokio::net::TcpStream,
     writers: Writers,
-    mut deliver: impl FnMut(Vec<u8>) -> F,
+    mut deliver: impl FnMut(BytesMut) -> F,
 ) {
     let cid = owner.cid;
     let (r, w) = stream.into_split();
@@ -116,12 +180,12 @@ async fn read_peer<F: std::future::Future<Output = ()>>(
             if fr.conn_id != cid {
                 break;
             }
-            let Ok(plain) = t.lock().await.open_tcp(cid, fr.seq, &fr.ciphertext) else { break };
+            let Ok(plain) = t.lock().await.open_tcp_frame(fr) else { break };
             if let Some(old) = owner.udp {
                 t.lock().await.touch(old);
             }
             if owner.allowed.allows_in(&plain, cid) && !blocked_packet(&plain) {
-                deliver(plain.to_vec()).await;
+                deliver(plain).await;
             }
         }
     }
@@ -210,7 +274,6 @@ async fn main() {
         }
         return;
     }
-    let _verbose = args.verbose;
     kestrel_cli::install_panic_hook("kestreld");
 
     let mut cfg = load_server(&args.config).unwrap_or_else(|e| die(e));
@@ -252,19 +315,17 @@ async fn main() {
     let t_udp = transport.clone();
     let a_udp = allowed.clone();
     let io_udp = tun.clone();
-    let tr_udp = transport.clone();
     let assigned_udp = assigned.clone();
     let writers_udp = tcp_writers.clone();
     tokio::spawn(async move {
-        let mut b = BytesMut::with_capacity(2048);
-        b.resize(2048, 0);
+        let mut buffers = [[0; UDP_BUFFER_LEN]; BATCH];
+        let sock = t_udp.lock().await.socket();
         loop {
-            let sock = t_udp.lock().await.socket();
-            if let Ok((n, from)) = sock.recv_from(&mut b).await {
-                let Some(raw) = b.get(..n).map(|v| v.to_vec()) else { continue };
-                // The MutexGuard temporary in an `if let` scrutinee lives until
-                // the end of the whole block: re-locking t_udp inside would deadlock.
-                let probe = { t_udp.lock().await.check_probe_from(&raw, from) };
+            let Ok(sources) = receive_batch(&sock, bind.is_ipv6(), &mut buffers).await else { continue };
+            for (b, source) in buffers.iter().zip(sources) {
+                let Some((n, from)) = source else { continue };
+                let received = { t_udp.lock().await.receive_datagram(&b[..n], from) };
+                let Ok((probe, packets)) = received else { continue };
                 if let Some(h) = probe {
                     activate_udp(&assigned_udp, &a_udp, h.conn_id);
                     let reply = { t_udp.lock().await.build_probe_reply(h) };
@@ -273,33 +334,23 @@ async fn main() {
                     }
                     continue;
                 }
-                let handled = { t_udp.lock().await.handle_datagram(&raw, from) };
                 let controls = { t_udp.lock().await.take_controls() };
                 for (socket, frame, addr) in controls {
                     let _ = socket.send_to(&frame, addr).await;
                 }
-                if let Ok(packets) = handled {
-                    for (cid, _, plain) in packets {
-                        t_udp.lock().await.touch(cid);
-                        // A valid UDP datagram means the client is back in UDP_ACTIVE:
-                        // drop its (possibly dead) TCP writer and re-bind the assigned
-                        // addresses to this conn_id before checking the source.
-                        if let Ok(mut m) = writers_udp.lock() {
-                            m.remove(&cid);
-                        }
-                        activate_udp(&assigned_udp, &a_udp, cid);
-                        if !a_udp.allows_in(&plain, cid) {
-                            continue;
-                        }
-                        if blocked_packet(&plain) {
-                            continue;
-                        }
-                        let _ = io_udp.send_packet(&plain).await;
+                for (cid, _, plain) in packets {
+                    // A valid UDP datagram means the client is back in UDP_ACTIVE:
+                    // drop its (possibly dead) TCP writer and re-bind the assigned
+                    // addresses to this conn_id before checking the source.
+                    if let Ok(mut m) = writers_udp.lock() {
+                        m.remove(&cid);
                     }
+                    activate_udp(&assigned_udp, &a_udp, cid);
+                    if !a_udp.allows_in(&plain, cid) || blocked_packet(&plain) {
+                        continue;
+                    }
+                    let _ = io_udp.send_packet(&plain).await;
                 }
-            }
-            if tr_udp.lock().await.inactive_since(PEER_TTL).len() > 64 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }
     });
@@ -307,32 +358,15 @@ async fn main() {
     let t_out = transport.clone();
     let a_out = allowed.clone();
     let io_block = tun.clone();
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-    tokio::spawn(async move {
-        let mut b = BytesMut::with_capacity(2048);
-        b.resize(2048, 0);
-        loop {
-            match io_block.recv_packet(&mut b).await {
-                Ok(n)
-                    if n > 0
-                        && let Some(p) = b.get(..n).map(|v| v.to_vec()) =>
-                {
-                    if tx.send(p).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(_) => continue,
-                Err(_) => break,
-            }
-        }
-    });
     let writers_out = tcp_writers.clone();
     tokio::spawn(async move {
-        while let Some(p) = rx.recv().await {
-            if blocked_packet(&p) {
+        let mut b = BytesMut::zeroed(UDP_BUFFER_LEN);
+        while let Ok(n) = io_block.recv_packet(&mut b).await {
+            let p = &b[..n];
+            if blocked_packet(p) {
                 continue;
             }
-            let Some(cid) = a_out.route_out(&p) else { continue };
+            let Some(cid) = a_out.route_out(p) else { continue };
             let writer = { writers_out.lock().ok().and_then(|m| m.get(&cid).cloned()) };
             if let Some(w) = writer {
                 let mut wg = w.lock().await;
@@ -349,30 +383,9 @@ async fn main() {
                 // Reply goes through this peer's TCP fallback.
                 let sess = { t_out.lock().await.session(cid) };
                 let Some(sess) = sess else { continue };
-                let mut b = alloc(p.len());
-                if let Some(dst) = b.get_mut(kestrel_crypto::HEADROOM..) {
-                    dst.copy_from_slice(&p);
-                }
-                let (seq, ct) = {
-                    let mut s = match sess.lock() {
-                        Ok(v) => v,
-                        Err(_) => continue,
-                    };
-                    let seq = s.tx_seq();
-                    let aad = seq.to_be_bytes();
-                    if s.seal(&aad, &mut b).is_err() {
-                        continue;
-                    }
-                    (
-                        seq,
-                        match b.get(kestrel_crypto::HEADROOM..) {
-                            Some(v) => v.to_vec(),
-                            None => continue,
-                        },
-                    )
-                };
-                if let Err(e) = tokio::time::timeout(Duration::from_secs(5), write_tcp_frame(&mut *wg, cid, seq, &ct)).await {
-                    eprintln!("tcp reply: {e:?}");
+                let Ok((seq, ct)) = seal_tcp(&sess, p) else { continue };
+                if !matches!(tokio::time::timeout(Duration::from_secs(5), write_tcp_frame(&mut *wg, cid, seq, &ct)).await, Ok(Ok(()))) {
+                    eprintln!("tcp reply failed");
                     drop(wg);
                     drop(w);
                     if let Ok(mut m) = writers_out.lock() {
@@ -388,16 +401,11 @@ async fn main() {
                         let _ = sock.send_to(&frame, dest).await;
                     }
                 }
-                let prepared = t_out.lock().await.prepare_send_with_fec(cid, &p);
+                let prepared = t_out.lock().await.prepare_send_with_fec(cid, p);
                 match prepared {
                     Ok(((sock, dg, addr), fec)) => {
-                        if let Err(e) = sock.send_to(&dg, addr).await {
+                        if let Err(e) = send_datagrams(&sock, addr, &dg, fec.as_ref().map(|(_, dg, _)| dg.as_ref())).await {
                             eprintln!("udp reply: {e:?}");
-                        }
-                        if let Some((sock, dg, addr)) = fec
-                            && let Err(e) = sock.send_to(&dg, addr).await
-                        {
-                            eprintln!("udp fec: {e:?}");
                         }
                     }
                     Err(e) => eprintln!("udp prepare: {e:?}"),
@@ -555,12 +563,15 @@ async fn main() {
             .await;
         });
     }
+    if args.verbose {
+        eprintln!("fec_recovered_total={}", kestrel_transport::fec_recovered_total());
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kestrel_crypto::{HandshakeInput, KemKeySet, KemKeypair, client_finish, client_offer, server_accept, server_offer};
+    use kestrel_crypto::{KemKeySet, KemKeypair, alloc, session_pair};
     use kestrel_transport::{ClientTransport, RecvEvent};
 
     fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
@@ -578,8 +589,8 @@ mod tests {
 
     async fn migration_case(legitimate: bool) {
         let (old, new) = (7, 77);
-        let (a, a_server) = session_pair();
-        let (mut b, b_server) = session_pair();
+        let (a, a_server) = ok(session_pair());
+        let (mut b, b_server) = ok(session_pair());
         let master = *if legitimate { a.master_secret() } else { b.master_secret() };
         let listener = ok(TcpListener::bind("127.0.0.1:0").await);
         let mut stream = ok(tokio::net::TcpStream::connect(ok(listener.local_addr())).await);
@@ -604,26 +615,16 @@ mod tests {
         ok(b.seal(&kestrel_transport::migrate_aad(old, new, seq), &mut body));
         ok(kestrel_transport::write_migration_frame(&mut stream, old, new, seq, &body[kestrel_crypto::HEADROOM..]).await);
         let packet = packet(ip, false, false);
-        let mut body = alloc(packet.len());
-        body[kestrel_crypto::HEADROOM..].copy_from_slice(&packet);
-        let seq = b.tx_seq();
-        ok(b.seal(&seq.to_be_bytes(), &mut body));
-        let _ = write_tcp_frame(&mut stream, new, seq, &body[kestrel_crypto::HEADROOM..]).await;
+        let (seq, body) = ok(seal_tcp(&Mutex::new(b), &packet));
+        let _ = write_tcp_frame(&mut stream, new, seq, &body).await;
         let delivered = ok(tokio::time::timeout(Duration::from_secs(1), rx.recv()).await);
-        assert_eq!(delivered, legitimate.then_some(packet));
+        assert_eq!(delivered.as_deref(), legitimate.then_some(packet.as_slice()));
         if legitimate {
             assert_eq!(ok(used.lock()).get(&ip), Some(&new));
         }
         drop(stream);
         ok(ok(tokio::time::timeout(Duration::from_secs(1), task).await));
         assert_eq!(ok(used.lock()).get(&ip), Some(&old));
-    }
-
-    fn session_pair() -> (kestrel_crypto::Session, kestrel_crypto::Session) {
-        let kp = KemKeypair::generate();
-        let offer = ok(client_offer(&kp.ek));
-        let acc = ok(server_accept(server_offer(), &KemKeySet::new(kp), HandshakeInput { ek_id: None, client_x_pk: &offer.x_pk, kem_ct: &offer.kem_ct, client_hello: &[], server_hello: &[], now: 0 }));
-        (ok(client_finish(offer, &acc.x_pk, &[], &[])), acc.session)
     }
 
     #[tokio::test]
@@ -639,12 +640,10 @@ mod tests {
     #[tokio::test]
     async fn failback_completes_without_failover_cycle() {
         let (udp, tcp, other) = (7, 77, 9);
-        let ip = Ipv4Addr::new(10, 0, 0, 2);
-        let ip_other = Ipv4Addr::new(10, 0, 0, 3);
-        let temporary = Ipv4Addr::new(10, 0, 0, 4);
+        let [ip, ip_other, temporary] = [2, 3, 4].map(|i| Ipv4Addr::new(10, 0, 0, i));
         let kp = KemKeypair::generate();
         let ek = kp.ek.clone();
-        let (client, server_session) = session_pair();
+        let (client, server_session) = ok(session_pair());
         let cfg = kestrel_stealth::StealthConfig { stealth_psk: [0x42; 32], ..Default::default() };
         let listener = ok(TcpListener::bind("127.0.0.1:0").await);
         let tcp_addr = ok(listener.local_addr());
@@ -676,9 +675,7 @@ mod tests {
                 .await;
             })
         };
-        for _ in 0..10 {
-            c.note_sent();
-        }
+        (0..10).for_each(|_| c.note_sent());
         tokio::time::sleep(Duration::from_millis(2010)).await;
         assert!(ok(c.maybe_failover(&ek, &cfg).await));
         for v6 in [false, true] {

@@ -1,4 +1,4 @@
-# Kestrel v3.2.0 — Technical Debt
+# Kestrel v3.2.2 — Technical Debt
 
 Reviewed **2026-12-13**. This register describes current implementation limits
 and deferred engineering work. The [release plan](ROADMAP_V325.md) owns the
@@ -6,9 +6,11 @@ v3.1.1–v3.2.5 sequence; the [optimization register](../ROADMAP.md),
 [protocol specification](../SPEC.md) and
 [threat model](../THREAT_MODEL.md) describe the shipped behavior.
 
-Stage 1 introduces **Wire v4**, incompatible with Wire v3 (`v3.1.x`), and targets
-**≤ 5120 production / ≤ 2150 test LoC** under unchanged **5200 / 2250** gates.
-Current counts and checks are recorded in the [v3.2.0 verification](VERIFICATION_V320.md).
+Stage 1 introduced **Wire v4**, incompatible with Wire v3 (`v3.1.x`). Stage 2
+preserves Wire v4 compatibility with v3.2.0 and closes at **4815 production /
+2199 test LoC**, within **≤ 5100 / ≤ 2200** under unchanged **5200 / 2250** gates.
+Current counts and checks are in the [v3.2.2 verification](VERIFICATION_V322.md);
+the [v3.2.0 verification](VERIFICATION_V320.md) records Stage 1.
 All seven confirmed V304 P0/P1 findings remain closed; the
 [v3.1.0 audit](../AUDIT.md) preserves their original verification history.
 
@@ -54,10 +56,10 @@ architectural concern in the [archived reports](audits/README.md).
   kill-switch allowances, including bounded neighbor discovery, are implemented
   (`MED-12` closed). Host resolver, RA
   and gateway behavior still depend on the deployment environment.
-- **Quality estimation.** `QualityMonitor` uses sent/received IP traffic as a
-  heuristic, rather than protocol acknowledgments. It waits for a two-second
-  recovery window and reserves one FEC group; asymmetric workloads and real
-  filtering networks still need validation.
+- **Quality estimation.** `QualityMonitor` now measures gaps in authenticated
+  inbound sequences and checks liveness with probes. The asymmetric traffic
+  regression passed and all six UDP downloads stayed on UDP. WAN validation
+  remains open.
 - **Owner/timing stress.** The production reader regression covers UDP ownership,
   changed ports, IPv4/IPv6, a second client and stale cleanup. Longer stress
   runs combining delayed FEC, repeated failover and concurrent ownership changes
@@ -93,11 +95,13 @@ Four AI-assisted audits have been performed. **No independent human security
 audit or external certification has been completed.** “Level 2” in the harness
 names a local scenario set; it is not third-party certification.
 
-The existing seven fuzz targets compile, and CI runs short fuzz sessions.
-Stateful migration, epoch synchronization and FEC ordering need broader coverage
-and longer campaigns. [BENCHMARKS.md](../BENCHMARKS.md) has no published tunnel
-throughput or latency results. Its `bench.sh` command measures a raw netns/veth
-baseline; combat QA exercises correctness rather than throughput.
+All **11 fuzz targets compile**. The four additions cover migration binding,
+rekey state transitions, FEC ordering/eviction and replay quotas/generations.
+CI runs short fuzz sessions. Longer campaigns remain open. Compatible Miri tests
+passed **15/15**. `cargo geiger` was unavailable in the v3.2.2 environment, so
+dependency unsafe-code reporting remains open. [BENCHMARKS.md](../BENCHMARKS.md)
+publishes repeated throughput, RTT, CPU and FEC measurements for direct and
+tunneled netns/veth profiles. Combat QA checks correctness.
 
 Real VPS and filtering-network validation, including repeated runs and packet
 captures, remains open. The final combat result supports the release scenarios
@@ -105,21 +109,25 @@ that were run; it does not establish reliability across every environment.
 
 ## Size budget and ecosystem scope
 
-The enforced ceilings remain **5,200 production / 2,250 test LoC**. Stage 1's
-stricter budget is **5,120 / 2,150**. The [verification](VERIFICATION_V320.md)
-records measured totals and headroom; future changes must budget for their
-implementation and meaningful regressions without raising these script limits.
+The unchanged script ceilings remain **5,200 production / 2,250 test LoC**.
+The measured totals of **4,815 / 2,199** meet the Stage 2 limits of **5,100 / 2,200**.
+The [verification](VERIFICATION_V322.md) records totals and headroom. Future
+changes must budget implementation and meaningful regressions without raising
+the script limits.
 
 SOCKS5/HTTP CONNECT, HTTPS/WebSocket transport, a Unix socket API, Prometheus
 metrics, a GUI and mobile/FFI integrations remain future work. They are not
-included in v3.2.0. The [release plan](ROADMAP_V325.md) schedules the core
+included in v3.2.2. The [release plan](ROADMAP_V325.md) schedules the core
 protocol, control-plane and ecosystem work; see
 [Future Features](../ROADMAP.md#future-features) for the wider proposal register.
 
 ## Resolved findings and superseded claims
 
-| Area | v3.2.0 state |
+| Area | v3.2.2 state |
 | :--- | :--- |
+| `OPT-T13`, `OPT-T16`, `OPT-X4` | Borrowed receive slices and FEC parity, reusable server buffers and safe `recvmmsg`/`sendmmsg` batching |
+| Asymmetric traffic | Adaptive `QualityMonitor` and pacing based on bytes sent over an active interval |
+| Performance and verification | [Five measured profiles](../BENCHMARKS.md#results), stateful fuzz coverage expanded from 7 to 11 targets, mixed Wire v4 combat passed in both directions |
 | `TRP-07` migration | Both IDs and sequence in new-session AAD; active old-master proof checked in constant time; CGNAT theft rejected and source-IP change accepted |
 | `HIGH-05` residual / `MED-11` | TLS-wrapped in-band TCP rekey, authenticated ACKs, RTT-based retry/overlap, current/grace hint indexing and epoch zeroization |
 | `CRIT-03` admission isolation | Personal `client_id` quotas with an optional allowlist and global safeguards; shared-PSK impersonation remains above |
@@ -140,7 +148,7 @@ protocol, control-plane and ecosystem work; see
 | `CON-11` failover cancellation | Migration owns the unsplit stream until the complete frame is written; error, timeout or cancellation closes both directions |
 | `LOW-14` socket overflow | Empty pools and overflowing fixed-port ranges fail before socket allocation; ephemeral binds remain distinct |
 | FEC/TCP allocation bounds | 256 KiB retained FEC payload plus 16-group cap per peer; record bodies over 16,384 bytes rejected before allocation |
-| Standalone installation | Built-in v3.2.0 default, URI-compatible `[58300, 58399]`, shell regression in CI |
+| Standalone installation | Built-in v3.2.2 default, URI-compatible `[58300, 58399]`, shell regression in CI |
 | Config permissions and subprocesses | Exact `0600`, effective UID/root ownership, symlink rejection, bounded blocking executor and synchronous rollback |
 
 The [changelog](../CHANGELOG.md) records release-by-release changes. The
